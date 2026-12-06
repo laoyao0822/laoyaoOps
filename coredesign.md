@@ -17,7 +17,10 @@
 3. **自研双栈清晰分工**：
    - **CuTe DSL（主力，AOT `.so`）**：吃满 Blackwell SM103 的 `tcgen05`（含原生 MXFP4/MXFP8 TensorCore）、TMA、Warp Specialization 与 PDL，负责 MoE Grouped GEMM、KDA 主计算、Sparse MLA / DSA、AttnRes TMA 融合与 Decode Skinny GEMM。
    - **Triton（轻量 / 访存）**：负责 elementwise、Norm、SiTU、量化/cache 写入 prologue、Router/Sampling 等显式选定由 Triton 承载的算子；热路径固定变体支持通过 `triton.tools.compile` 冻结 AOT，其余源码随包 + 共享持久化缓存。
-4. **严格遵守 `laoyaoInfer` 运行时契约**：全扁平 1D 变长输入、0 号槽位 padding sink、零 Host-Device 同步与全链路 CUDA Graph 兼容。
+4. **通用动态 Shape 优先，不限制长度范围与上层白名单**：
+   - 算子不得仅对少数写死的静态 shape 或人为长度范围（如 `M <= 64`）启用，避免向上层推理引擎转嫁 shape/长度判断复杂度。
+   - 离线 AOT 必须提供基于 `SymInt` 的通用动态核覆盖任意合法维度与任意长度（`T / M / B` 无截断）；面向特定模型热点的静态 shape 特化只能作为内部零分支加速路径，对上层完全透明。
+5. **严格遵守 `laoyaoInfer` 运行时契约**：全扁平 1D 变长输入、0 号槽位 padding sink、零 Host-Device 同步与全链路 CUDA Graph 兼容。
 
 ---
 
@@ -116,7 +119,7 @@ Attention、Linear Attention 与 MoE 在不同执行阶段与不同量化格式�
      - **KDA**：`prefill/` 走 TensorCore 块级 WY 算法（`chunk_kkt` / `chunk_h` / `chunk_o`），`decode/` 走单步带宽受限三合一融合递推（`fused_decode`），`verify/` 走 `replayssm_verify`；
      - **Sparse-MLA + DSA**：`prefill/` 走 ragged/chunked MHA + 大批量 causal Indexer，`decode/` 走权重吸收 MQA（`W_UK`/`W_UV`）+ split-KV + 小批量 Indexer；
      - **Full Attention**：`prefill/` 走 varlen FlashAttention，`decode/` 走 Paged Split-KV Decode。
-   - **MoE 与 GEMM**：对外保持统一语义接口，内部按 token 规模或 `ExecPhase` 路由到 `prefill/`（大 M 高吞吐 tile）或 `decode/`（小 M 低延迟 Skinny/Split-K tile）。
+   - **MoE 与 GEMM**：按调用方显式 `ExecPhase`（或独立阶段入口）路由到 `prefill/` 与 `decode/`，不以写死的 token 数阈值（如 `M <= 64`）硬切分阶段，确保大 batch Decode 与任意长度请求均可直接命中对应阶段核。
 2. **精度与物理格式：按微架构路径是否同构决定拆文件 vs 模板化**：
    - **路径不同构 → 拆独立核文件**（MMA 指令、Tile/Swizzle、TMA/TMEM 流水线或 Scale 处理不同时绝不硬揉在一个文件里用 `if const_expr` 堆分支）：
      - MLA KV 区分 `KVCacheFormat.BF16`、`FP8_E4M3`（576B/tok）、`FP8_DS_MLA`（656B/tok 打包格式），各自独立实现；

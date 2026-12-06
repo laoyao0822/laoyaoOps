@@ -115,6 +115,7 @@ def test_aot_loaded_without_cutlass() -> None:
     status = aot_status()
     print(f"[INFO] aot_status = {status}")
     assert status["loaded"], f"AOT bundle not loaded: {status}"
+    assert "attn_residual[dtype=bf16,hidden_size=dynamic]" in status["kernels"]
     assert "attn_residual[dtype=bf16,hidden_size=7168,phase=decode]" in status["kernels"]
     assert "attn_residual[dtype=bf16,hidden_size=7168,phase=prefill]" in status["kernels"]
 
@@ -190,6 +191,34 @@ def test_accuracy_matrix() -> None:
                     f"Zero/near-zero mismatch scale={scale}, phase={phase}, nvb={nvb}: "
                     f"max_abs={(got_z.float() - ref_z.float()).abs().max().item()}"
                 )
+
+    # Universal dynamic-H & nvb>8 verification (zero shape whitelist!).
+    for h_dyn, nb_dyn, nvb_dyn, wp_dyn in [
+        (64, 4, 2, True),
+        (512, 6, 4, False),
+        (2048, 8, 5, True),
+        (4096, 8, 7, True),
+        (8192, 16, 12, True),
+        (7168, 16, 12, True),
+    ]:
+        for t_dyn in (0, 1, 17, 129):
+            p_d = torch.randn((t_dyn, h_dyn), dtype=torch.bfloat16, device="cuda")
+            b_d = torch.randn((t_dyn, nb_dyn, h_dyn), dtype=torch.bfloat16, device="cuda")
+            cw_d = torch.randn((h_dyn,), dtype=torch.bfloat16, device="cuda") * 0.25
+            ow_d = 0.8 + 0.4 * torch.rand((h_dyn,), dtype=torch.bfloat16, device="cuda")
+            b_ref = b_d.clone()
+            b_got = b_d.clone()
+            ref_d = attn_residual_ref(p_d, b_ref, cw_d, ow_d, nvb=nvb_dyn, write_prefix=wp_dyn)
+            got_d = ops.attn_residual(p_d, b_got, cw_d, ow_d, nvb=nvb_dyn, write_prefix=wp_dyn)
+            if t_dyn > 0:
+                assert torch.allclose(got_d.float(), ref_d.float(), atol=2e-2, rtol=2e-2), (
+                    f"Dynamic AttnRes mismatch H={h_dyn} T={t_dyn} nvb={nvb_dyn}: "
+                    f"max_abs={(got_d.float() - ref_d.float()).abs().max().item()}"
+                )
+                if wp_dyn:
+                    assert torch.equal(b_got[:, nvb_dyn, :], p_d), (
+                        f"Dynamic AttnRes write_prefix mismatch H={h_dyn} nvb={nvb_dyn}"
+                    )
 
     print(
         f"[PASS] Full accuracy matrix + zero/near-zero regression passed "

@@ -39,7 +39,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
-from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
 
 from laoyao_ops._core.registry import CuteAotSpec, canonicalize_key
 from laoyao_ops.kernels.sm100._utils.ptx import (
@@ -624,6 +624,177 @@ class FusedAddRmsNormSm100:
 
 
 # ---------------------------------------------------------------------------
+# Generic Dynamic-H RMSNorm & Fused-Add-RMSNorm (any H > 0, H % 8 == 0, any T)
+# ---------------------------------------------------------------------------
+
+
+class RmsNormDynamicSm100:
+    """Universal SM100/SM103 CuTe DSL BF16 RMSNorm supporting any dynamic H (div by 8) & T."""
+
+    def __init__(self, *, threads: int = 256, use_pdl: bool = True) -> None:
+        assert threads % 32 == 0
+        self.threads = threads
+        self.num_warps = threads // 32
+        self.use_pdl = use_pdl
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        stream: cuda.CUstream,
+    ):
+        num_rows = Int32(cute.size(x, mode=[0]))
+        hidden_size = Int32(cute.size(x, mode=[1]))
+        if num_rows > Int32(0) and hidden_size > Int32(0):
+            self.kernel(x, weight, out, eps, num_rows, hidden_size).launch(
+                grid=(num_rows, 1, 1),
+                block=(self.threads, 1, 1),
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        num_rows: Int32,
+        hidden_size: Int32,
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        tid, _, _ = cute.arch.thread_idx()
+        row, _, _ = cute.arch.block_idx()
+
+        smem_alloc = cutlass.memory.SmemAllocator()
+        s_warp = smem_alloc.allocate_tensor(
+            Float32, cute.make_layout((self.num_warps,)), 16
+        )
+
+        row_off = Int64(row) * Int64(hidden_size) * Int64(2)
+        x_row_addr = ptr_to_i64(x.iterator) + row_off
+        w_base_addr = ptr_to_i64(weight.iterator)
+        o_row_addr = ptr_to_i64(out.iterator) + row_off
+
+        stride_elems = Int32(self.threads * 8)
+        acc0 = Float32(0.0)
+        acc1 = Float32(0.0)
+        col = tid * Int32(8)
+        while col < hidden_size:
+            col_bytes = Int64(col) * Int64(2)
+            xv = load_u32x4_addr(x_row_addr + col_bytes, policy="L2::256B")
+            acc0, acc1 = _accum_vec_squares(xv, 4, acc0, acc1)
+            col = col + stride_elems
+
+        total = _block_reduce_row(acc0 + acc1, tid, 32, self.num_warps, s_warp)
+        inv_rms = compute_inv_rms(total, eps, Float32(hidden_size))
+
+        col = tid * Int32(8)
+        while col < hidden_size:
+            col_bytes = Int64(col) * Int64(2)
+            xv = load_u32x4_addr(x_row_addr + col_bytes, policy="L2::256B")
+            wv = load_u32x4_addr(w_base_addr + col_bytes, policy="nc.L2::256B")
+            ov = tuple(norm_mul_bf16x2(xv[i], wv[i], inv_rms) for i in range(4))
+            store_u32x4_addr(o_row_addr + col_bytes, ov)
+            col = col + stride_elems
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
+
+class FusedAddRmsNormDynamicSm100:
+    """Universal SM100/SM103 CuTe DSL BF16 Fused-Add-RMSNorm supporting any dynamic H (div by 8) & T."""
+
+    def __init__(self, *, threads: int = 256, use_pdl: bool = True) -> None:
+        assert threads % 32 == 0
+        self.threads = threads
+        self.num_warps = threads // 32
+        self.use_pdl = use_pdl
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        residual: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        stream: cuda.CUstream,
+    ):
+        num_rows = Int32(cute.size(x, mode=[0]))
+        hidden_size = Int32(cute.size(x, mode=[1]))
+        if num_rows > Int32(0) and hidden_size > Int32(0):
+            self.kernel(x, residual, weight, out, eps, num_rows, hidden_size).launch(
+                grid=(num_rows, 1, 1),
+                block=(self.threads, 1, 1),
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        x: cute.Tensor,
+        residual: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        num_rows: Int32,
+        hidden_size: Int32,
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        tid, _, _ = cute.arch.thread_idx()
+        row, _, _ = cute.arch.block_idx()
+
+        smem_alloc = cutlass.memory.SmemAllocator()
+        s_warp = smem_alloc.allocate_tensor(
+            Float32, cute.make_layout((self.num_warps,)), 16
+        )
+
+        row_off = Int64(row) * Int64(hidden_size) * Int64(2)
+        x_row_addr = ptr_to_i64(x.iterator) + row_off
+        r_row_addr = ptr_to_i64(residual.iterator) + row_off
+        w_base_addr = ptr_to_i64(weight.iterator)
+        o_row_addr = ptr_to_i64(out.iterator) + row_off
+
+        stride_elems = Int32(self.threads * 8)
+        acc0 = Float32(0.0)
+        acc1 = Float32(0.0)
+        col = tid * Int32(8)
+        while col < hidden_size:
+            col_bytes = Int64(col) * Int64(2)
+            xv = load_u32x4_addr(x_row_addr + col_bytes, policy="L2::256B")
+            rv = load_u32x4_addr(r_row_addr + col_bytes, policy="L2::256B")
+            sv = tuple(add_bf16x2(xv[i], rv[i]) for i in range(4))
+            store_u32x4_addr(r_row_addr + col_bytes, sv)
+            acc0, acc1 = _accum_vec_squares(sv, 4, acc0, acc1)
+            col = col + stride_elems
+
+        total = _block_reduce_row(acc0 + acc1, tid, 32, self.num_warps, s_warp)
+        inv_rms = compute_inv_rms(total, eps, Float32(hidden_size))
+
+        col = tid * Int32(8)
+        while col < hidden_size:
+            col_bytes = Int64(col) * Int64(2)
+            sv = load_u32x4_addr(r_row_addr + col_bytes, policy="L2::256B")
+            wv = load_u32x4_addr(w_base_addr + col_bytes, policy="nc.L2::256B")
+            ov = tuple(norm_mul_bf16x2(sv[i], wv[i], inv_rms) for i in range(4))
+            store_u32x4_addr(o_row_addr + col_bytes, ov)
+            col = col + stride_elems
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
+
+# ---------------------------------------------------------------------------
 # AOT Compilation & Spec Registration Helpers
 # ---------------------------------------------------------------------------
 
@@ -690,6 +861,66 @@ def compile_fused_add_rmsnorm_sm100(
     )
 
 
+def compile_rmsnorm_dynamic_sm100(
+    arch_tag: str,
+    *,
+    threads: int = 256,
+    use_pdl: bool = True,
+) -> Any:
+    """Compile RmsNormDynamicSm100 with TVM-FFI ABI and dynamic SymInt (T, H % 8 == 0)."""
+    num_rows = cute.sym_int32()
+    hidden_size = cute.sym_int32(divisibility=8)
+    fake_x = make_fake_compact_tensor(
+        cutlass.BFloat16, (num_rows, hidden_size), stride_order=(1, 0), assumed_align=16
+    )
+    fake_w = make_fake_compact_tensor(cutlass.BFloat16, (hidden_size,), assumed_align=16)
+    fake_o = make_fake_compact_tensor(
+        cutlass.BFloat16, (num_rows, hidden_size), stride_order=(1, 0), assumed_align=16
+    )
+    fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+    return cute.compile(
+        RmsNormDynamicSm100(threads=threads, use_pdl=use_pdl),
+        fake_x,
+        fake_w,
+        fake_o,
+        Float32(1e-5),
+        fake_stream,
+        options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
+    )
+
+
+def compile_fused_add_rmsnorm_dynamic_sm100(
+    arch_tag: str,
+    *,
+    threads: int = 256,
+    use_pdl: bool = True,
+) -> Any:
+    """Compile FusedAddRmsNormDynamicSm100 with TVM-FFI ABI and dynamic SymInt (T, H % 8 == 0)."""
+    num_rows = cute.sym_int32()
+    hidden_size = cute.sym_int32(divisibility=8)
+    fake_x = make_fake_compact_tensor(
+        cutlass.BFloat16, (num_rows, hidden_size), stride_order=(1, 0), assumed_align=16
+    )
+    fake_r = make_fake_compact_tensor(
+        cutlass.BFloat16, (num_rows, hidden_size), stride_order=(1, 0), assumed_align=16
+    )
+    fake_w = make_fake_compact_tensor(cutlass.BFloat16, (hidden_size,), assumed_align=16)
+    fake_o = make_fake_compact_tensor(
+        cutlass.BFloat16, (num_rows, hidden_size), stride_order=(1, 0), assumed_align=16
+    )
+    fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+    return cute.compile(
+        FusedAddRmsNormDynamicSm100(threads=threads, use_pdl=use_pdl),
+        fake_x,
+        fake_r,
+        fake_w,
+        fake_o,
+        Float32(1e-5),
+        fake_stream,
+        options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
+    )
+
+
 def _compile_rms_spec(arch_tag: str, hidden_size: int, use_pdl: bool) -> Any:
     return compile_rmsnorm_sm100(arch_tag, hidden_size, use_pdl=use_pdl)
 
@@ -703,8 +934,24 @@ def get_aot_specs(
     *,
     use_pdl: bool = True,
 ) -> list[CuteAotSpec]:
-    """Return `CuteAotSpec` entries for RMSNorm and Fused-Add-RMSNorm across `hidden_sizes`."""
-    specs: list[CuteAotSpec] = []
+    """Return `CuteAotSpec` entries for static hot-path H plus universal dynamic-H RMSNorm."""
+    specs: list[CuteAotSpec] = [
+        CuteAotSpec(
+            op_name="rmsnorm",
+            static_key=canonicalize_key(dtype="bf16", hidden_size="dynamic"),
+            compile_fn=lambda arch: compile_rmsnorm_dynamic_sm100(arch, use_pdl=use_pdl),
+            description="Blackwell SM100/SM103 CuTe DSL BF16 RMSNorm (universal dynamic H % 8 == 0 & T, PDL)",
+        ),
+        CuteAotSpec(
+            op_name="fused_add_rmsnorm",
+            static_key=canonicalize_key(dtype="bf16", hidden_size="dynamic"),
+            compile_fn=lambda arch: compile_fused_add_rmsnorm_dynamic_sm100(arch, use_pdl=use_pdl),
+            description=(
+                "Blackwell SM100/SM103 CuTe DSL BF16 Fused-Add-RMSNorm "
+                "(universal dynamic H % 8 == 0 & T, PDL)"
+            ),
+        ),
+    ]
     for h in hidden_sizes:
         h_int = int(h)
         specs.append(

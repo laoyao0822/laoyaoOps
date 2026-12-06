@@ -35,12 +35,18 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.cutlass_dsl import dsl_user_op
 
 from laoyao_ops._core.registry import CuteAotSpec, canonicalize_key
+from laoyao_ops.kernels.sm100._utils.ptx import (
+    load_u32x4_addr,
+    ptr_to_i64,
+    store_u32x4_addr,
+)
 
 HIDDEN_SIZE: int = 7168
 MAX_NVB: int = 8
+DYNAMIC_MAX_NVB: int = 255
 LOG2_E: float = 1.4426950408889634
 INV_HIDDEN_SIZE: float = 1.0 / 7168.0
-# Default Decode/Prefill dispatch crossover (tuned on B300 SM103).
+# Default Decode/Prefill dispatch crossover when caller omits explicit phase (tuned on B300 SM103).
 DECODE_MAX_TOKENS: int = 64
 
 
@@ -1073,6 +1079,289 @@ class AttnResPrefillTmaSm100:
 
 
 # ---------------------------------------------------------------------------
+# Kernel 3: Universal Dynamic-H AttnRes (any H > 0, H % 8 == 0, any T, nvb <= 255)
+# ---------------------------------------------------------------------------
+
+
+class AttnResDynamicSm100:
+    """Universal SM100/SM103 CuTe DSL AttnRes supporting any dynamic (T, NB, H % 8 == 0)."""
+
+    def __init__(self, *, threads: int = 256, use_pdl: bool = True) -> None:
+        assert threads == 256
+        self.threads = threads
+        self.num_warps = threads // 32
+        self.use_pdl = use_pdl
+
+    @cute.jit
+    def __call__(
+        self,
+        prefix: cute.Tensor,
+        bank: cute.Tensor,
+        cw: cute.Tensor,
+        out_norm_w: cute.Tensor,
+        out: cute.Tensor,
+        nvb: Int32,
+        eps: Float32,
+        write_prefix: Int32,
+        stream: cuda.CUstream,
+    ):
+        num_tokens = Int32(prefix.shape[0])
+        hidden_size = Int32(prefix.shape[1])
+        if num_tokens > Int32(0) and hidden_size > Int32(0):
+            self.kernel(
+                prefix, bank, cw, out_norm_w, out, nvb, eps, write_prefix, hidden_size
+            ).launch(
+                grid=(num_tokens, 1, 1),
+                block=(self.threads, 1, 1),
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
+
+    @cute.kernel
+    def kernel(
+        self,
+        prefix: cute.Tensor,
+        bank: cute.Tensor,
+        cw: cute.Tensor,
+        out_norm_w: cute.Tensor,
+        out: cute.Tensor,
+        nvb: Int32,
+        eps: Float32,
+        write_prefix: Int32,
+        hidden_size: Int32,
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        tid, _, _ = cute.arch.thread_idx()
+        tok, _, _ = cute.arch.block_idx()
+        wid = tid // Int32(32)
+        lane = tid % Int32(32)
+
+        smem = _make_smem_allocator()
+        s_wsq = _alloc_smem(smem, Float32, 8, align=16)
+        s_wdot = _alloc_smem(smem, Float32, 8, align=16)
+        s_weights = _alloc_smem(smem, Float32, DYNAMIC_MAX_NVB + 1, align=16)
+        s_scalar = _alloc_smem(smem, Float32, 4, align=16)
+
+        h_bytes = Int64(hidden_size) * Int64(2)
+        bank_tok_bytes = Int64(tok) * Int64(bank.stride[0]) * Int64(2)
+        tok_row_bytes = Int64(tok) * h_bytes
+
+        prefix_tok_addr = ptr_to_i64(prefix.iterator) + tok_row_bytes
+        bank_tok_addr = ptr_to_i64(bank.iterator) + bank_tok_bytes
+        cw_base_addr = ptr_to_i64(cw.iterator)
+        ow_base_addr = ptr_to_i64(out_norm_w.iterator)
+        out_tok_addr = ptr_to_i64(out.iterator) + tok_row_bytes
+
+        inv_h = Float32(1.0) / Float32(hidden_size)
+        stride_elems = Int32(self.threads * 8)
+
+        # Pass 1: score every source row r in 0..nvb (and optional prefix snapshot when r == nvb).
+        r = Int32(0)
+        while r <= nvb:
+            row_addr = (
+                prefix_tok_addr
+                if r == nvb
+                else (bank_tok_addr + Int64(r) * h_bytes)
+            )
+            sq0 = Float32(0.0)
+            sq1 = Float32(0.0)
+            dt0 = Float32(0.0)
+            dt1 = Float32(0.0)
+
+            col = tid * Int32(8)
+            while col < hidden_size:
+                col_bytes = Int64(col) * Int64(2)
+                w0, w1, w2, w3 = load_u32x4_addr(row_addr + col_bytes, policy="cg")
+                if (r == nvb) and (write_prefix != Int32(0)):
+                    store_u32x4_addr(
+                        bank_tok_addr + Int64(nvb) * h_bytes + col_bytes,
+                        (w0, w1, w2, w3),
+                    )
+                c0, c1, c2, c3 = load_u32x4_addr(cw_base_addr + col_bytes, policy="nc")
+                x0, x1 = unpack_bf16x2(w0)
+                q0, q1 = unpack_bf16x2(c0)
+                sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
+                dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
+
+                x0, x1 = unpack_bf16x2(w1)
+                q0, q1 = unpack_bf16x2(c1)
+                sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
+                dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
+
+                x0, x1 = unpack_bf16x2(w2)
+                q0, q1 = unpack_bf16x2(c2)
+                sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
+                dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
+
+                x0, x1 = unpack_bf16x2(w3)
+                q0, q1 = unpack_bf16x2(c3)
+                sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
+                dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
+
+                col = col + stride_elems
+
+            ws = _warp_sum_f32(sq0 + sq1)
+            wd = _warp_sum_f32(dt0 + dt1)
+            if lane == Int32(0):
+                s_wsq[wid] = ws
+                s_wdot[wid] = wd
+            cute.arch.sync_threads()
+
+            if tid == Int32(0):
+                tsq = (
+                    (s_wsq[0] + s_wsq[1]) + (s_wsq[2] + s_wsq[3])
+                ) + (
+                    (s_wsq[4] + s_wsq[5]) + (s_wsq[6] + s_wsq[7])
+                )
+                tdot = (
+                    (s_wdot[0] + s_wdot[1]) + (s_wdot[2] + s_wdot[3])
+                ) + (
+                    (s_wdot[4] + s_wdot[5]) + (s_wdot[6] + s_wdot[7])
+                )
+                s_weights[r] = tdot * rsqrt_f32(tsq * inv_h + eps)
+            cute.arch.sync_threads()
+            r = r + Int32(1)
+
+        # Softmax over 0..nvb into normalized probabilities s_weights[0..nvb].
+        if tid == Int32(0):
+            max_s = s_weights[0]
+            k = Int32(1)
+            while k <= nvb:
+                max_s = cute.arch.fmax(max_s, s_weights[k])
+                k = k + Int32(1)
+            sum_e = Float32(0.0)
+            k = Int32(0)
+            while k <= nvb:
+                ev = exp2_f32((s_weights[k] - max_s) * Float32(LOG2_E))
+                s_weights[k] = ev
+                sum_e = sum_e + ev
+                k = k + Int32(1)
+            inv_sum = Float32(1.0) / sum_e
+            k = Int32(0)
+            while k <= nvb:
+                s_weights[k] = s_weights[k] * inv_sum
+                k = k + Int32(1)
+        cute.arch.sync_threads()
+
+        # Pass 2: compute mixed vector and sum-of-squares across H.
+        acc = cute.make_rmem_tensor(8, Float32)
+        for i in cutlass.range_constexpr(8):
+            acc[i] = Float32(0.0)
+        as0 = Float32(0.0)
+        as1 = Float32(0.0)
+
+        col = tid * Int32(8)
+        while col < hidden_size:
+            col_bytes = Int64(col) * Int64(2)
+            for i in cutlass.range_constexpr(8):
+                acc[i] = Float32(0.0)
+            rr = Int32(0)
+            while rr <= nvb:
+                wr = s_weights[rr]
+                row_addr = (
+                    prefix_tok_addr
+                    if rr == nvb
+                    else (bank_tok_addr + Int64(rr) * h_bytes)
+                )
+                w0, w1, w2, w3 = load_u32x4_addr(row_addr + col_bytes, policy="cg")
+                x0, x1 = unpack_bf16x2(w0)
+                acc[0], acc[1] = fma_f32x2(x0, x1, wr, wr, acc[0], acc[1])
+                x0, x1 = unpack_bf16x2(w1)
+                acc[2], acc[3] = fma_f32x2(x0, x1, wr, wr, acc[2], acc[3])
+                x0, x1 = unpack_bf16x2(w2)
+                acc[4], acc[5] = fma_f32x2(x0, x1, wr, wr, acc[4], acc[5])
+                x0, x1 = unpack_bf16x2(w3)
+                acc[6], acc[7] = fma_f32x2(x0, x1, wr, wr, acc[6], acc[7])
+                rr = rr + Int32(1)
+
+            for j in cutlass.range_constexpr(4):
+                as0, as1 = fma_f32x2(
+                    acc[2 * j], acc[2 * j + 1], acc[2 * j], acc[2 * j + 1], as0, as1
+                )
+            col = col + stride_elems
+
+        w_as = _warp_sum_f32(as0 + as1)
+        if lane == Int32(0):
+            s_wsq[wid] = w_as
+        cute.arch.sync_threads()
+
+        if tid == Int32(0):
+            tot_as = (
+                (s_wsq[0] + s_wsq[1]) + (s_wsq[2] + s_wsq[3])
+            ) + (
+                (s_wsq[4] + s_wsq[5]) + (s_wsq[6] + s_wsq[7])
+            )
+            s_scalar[0] = rsqrt_f32(tot_as * inv_h + eps)
+        cute.arch.sync_threads()
+        out_scale = s_scalar[0]
+
+        # Pass 3: output RMSNorm * out_norm_w & store (skip re-mix when H <= stride_elems).
+        if hidden_size <= stride_elems:
+            col = tid * Int32(8)
+            if col < hidden_size:
+                col_bytes = Int64(col) * Int64(2)
+                ow0, ow1, ow2, ow3 = load_u32x4_addr(ow_base_addr + col_bytes, policy="nc")
+                n0, n1 = mul_f32x2(acc[0], acc[1], out_scale, out_scale)
+                n2, n3 = mul_f32x2(acc[2], acc[3], out_scale, out_scale)
+                n4, n5 = mul_f32x2(acc[4], acc[5], out_scale, out_scale)
+                n6, n7 = mul_f32x2(acc[6], acc[7], out_scale, out_scale)
+                store_u32x4_addr(
+                    out_tok_addr + col_bytes,
+                    (
+                        pack_bf16x2_mul(n0, n1, ow0),
+                        pack_bf16x2_mul(n2, n3, ow1),
+                        pack_bf16x2_mul(n4, n5, ow2),
+                        pack_bf16x2_mul(n6, n7, ow3),
+                    ),
+                )
+        else:
+            col = tid * Int32(8)
+            while col < hidden_size:
+                col_bytes = Int64(col) * Int64(2)
+                for i in cutlass.range_constexpr(8):
+                    acc[i] = Float32(0.0)
+                rr = Int32(0)
+                while rr <= nvb:
+                    wr = s_weights[rr]
+                    row_addr = (
+                        prefix_tok_addr
+                        if rr == nvb
+                        else (bank_tok_addr + Int64(rr) * h_bytes)
+                    )
+                    w0, w1, w2, w3 = load_u32x4_addr(row_addr + col_bytes, policy="cg")
+                    x0, x1 = unpack_bf16x2(w0)
+                    acc[0], acc[1] = fma_f32x2(x0, x1, wr, wr, acc[0], acc[1])
+                    x0, x1 = unpack_bf16x2(w1)
+                    acc[2], acc[3] = fma_f32x2(x0, x1, wr, wr, acc[2], acc[3])
+                    x0, x1 = unpack_bf16x2(w2)
+                    acc[4], acc[5] = fma_f32x2(x0, x1, wr, wr, acc[4], acc[5])
+                    x0, x1 = unpack_bf16x2(w3)
+                    acc[6], acc[7] = fma_f32x2(x0, x1, wr, wr, acc[6], acc[7])
+                    rr = rr + Int32(1)
+
+                ow0, ow1, ow2, ow3 = load_u32x4_addr(ow_base_addr + col_bytes, policy="nc")
+                n0, n1 = mul_f32x2(acc[0], acc[1], out_scale, out_scale)
+                n2, n3 = mul_f32x2(acc[2], acc[3], out_scale, out_scale)
+                n4, n5 = mul_f32x2(acc[4], acc[5], out_scale, out_scale)
+                n6, n7 = mul_f32x2(acc[6], acc[7], out_scale, out_scale)
+                store_u32x4_addr(
+                    out_tok_addr + col_bytes,
+                    (
+                        pack_bf16x2_mul(n0, n1, ow0),
+                        pack_bf16x2_mul(n2, n3, ow1),
+                        pack_bf16x2_mul(n4, n5, ow2),
+                        pack_bf16x2_mul(n6, n7, ow3),
+                    ),
+                )
+                col = col + stride_elems
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
+
+# ---------------------------------------------------------------------------
 # AOT Compilation Entry Points & CuteAotSpec Helpers
 # ---------------------------------------------------------------------------
 
@@ -1143,9 +1432,53 @@ def compile_attn_res_prefill_sm100(
     )
 
 
+def compile_attn_res_dynamic_sm100(
+    arch_tag: str,
+    *,
+    use_pdl: bool = True,
+) -> Any:
+    """Compile Universal Dynamic-H AttnRes with TVM-FFI ABI and dynamic (T, NB, H % 8 == 0)."""
+    sym_t = cute.sym_int32()
+    sym_nb = cute.sym_int32()
+    sym_h = cute.sym_int32(divisibility=8)
+    fake_prefix = make_fake_compact_tensor(
+        cutlass.BFloat16, (sym_t, sym_h), stride_order=(1, 0), assumed_align=16
+    )
+    fake_bank = make_fake_compact_tensor(
+        cutlass.BFloat16, (sym_t, sym_nb, sym_h), stride_order=(2, 1, 0), assumed_align=16
+    )
+    fake_cw = make_fake_compact_tensor(cutlass.BFloat16, (sym_h,), assumed_align=16)
+    fake_ow = make_fake_compact_tensor(cutlass.BFloat16, (sym_h,), assumed_align=16)
+    fake_out = make_fake_compact_tensor(
+        cutlass.BFloat16, (sym_t, sym_h), stride_order=(1, 0), assumed_align=16
+    )
+    fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+    return cute.compile(
+        AttnResDynamicSm100(use_pdl=use_pdl),
+        fake_prefix,
+        fake_bank,
+        fake_cw,
+        fake_ow,
+        fake_out,
+        Int32(1),
+        Float32(1e-5),
+        Int32(0),
+        fake_stream,
+        options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
+    )
+
+
 def get_attn_res_aot_specs() -> list[CuteAotSpec]:
     """Return CuteAotSpec entries for aot/profiles/kimi_k31p_sm103.py."""
     return [
+        CuteAotSpec(
+            op_name="attn_residual",
+            static_key=canonicalize_key(dtype="bf16", hidden_size="dynamic"),
+            compile_fn=lambda arch: compile_attn_res_dynamic_sm100(arch, use_pdl=True),
+            description=(
+                "Kimi-K3 AttnRes Universal Dynamic-H (any H % 8 == 0, dynamic T/NB/nvb<=255/write_prefix, PDL)"
+            ),
+        ),
         CuteAotSpec(
             op_name="attn_residual",
             static_key=canonicalize_key(dtype="bf16", hidden_size=HIDDEN_SIZE, phase="decode"),

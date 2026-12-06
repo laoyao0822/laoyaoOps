@@ -76,15 +76,20 @@ def test_aot_load_and_zero_cutlass() -> None:
             f"fused_add_rmsnorm[dtype=bf16,hidden_size={h}]" in status["kernels"]
         ), f"Missing fused_add_rmsnorm H={h}"
 
-    # Fail-fast checks: unsupported H, wrong dtype, non-contiguous, missing bundle (zero silent fallback).
-    x_bad_h = torch.randn((4, 256), dtype=torch.bfloat16, device="cuda")
-    w_bad_h = torch.ones((256,), dtype=torch.bfloat16, device="cuda")
+    assert "rmsnorm[dtype=bf16,hidden_size=dynamic]" in status["kernels"], "Missing dynamic rmsnorm"
+    assert (
+        "fused_add_rmsnorm[dtype=bf16,hidden_size=dynamic]" in status["kernels"]
+    ), "Missing dynamic fused_add_rmsnorm"
+
+    # Fail-fast checks: non-multiple-of-8 H and wrong dtype (zero silent fallback).
+    x_bad_h = torch.randn((4, 12), dtype=torch.bfloat16, device="cuda")
+    w_bad_h = torch.ones((12,), dtype=torch.bfloat16, device="cuda")
     try:
         ops.rmsnorm(x_bad_h, w_bad_h)
-    except RuntimeError:
+    except ValueError:
         pass
     else:
-        raise AssertionError("Expected RuntimeError for uncompiled hidden_size=256")
+        raise AssertionError("Expected ValueError for non-mult-8 hidden_size=12")
 
     x_fp32 = torch.randn((4, 128), dtype=torch.float32, device="cuda")
     w_fp32 = torch.ones((128,), dtype=torch.float32, device="cuda")
@@ -166,6 +171,21 @@ def test_numerical_exactness() -> None:
         ops.fused_add_rmsnorm(x_alias, r_alias, w, eps=1e-6, out=x_alias)
         assert torch.equal(r_alias, ref_ar), f"in-place residual mismatch H={h}"
         _assert_bf16_exactness(x_alias, ref_an, label=f"in-place out=x (H={h})")
+
+    # Universal dynamic-H CuTe DSL AOT path: arbitrary H % 8 == 0 outside static hot-path list!
+    for h_dyn in (8, 24, 256, 1024, 2048, 4096, 8192, 16384):
+        w_d = 0.8 + 0.4 * torch.rand((h_dyn,), dtype=torch.bfloat16, device="cuda")
+        for t_d in (0, 1, 17, 257):
+            x_d = torch.randn((t_d, h_dyn), dtype=torch.bfloat16, device="cuda") * 1.5
+            o_d = ops.rmsnorm(x_d, w_d, eps=1e-5)
+            _assert_bf16_exactness(o_d, rmsnorm_ref(x_d, w_d, eps=1e-5), label=f"dyn rmsnorm({t_d},{h_dyn})")
+
+            r_d = torch.randn((t_d, h_dyn), dtype=torch.bfloat16, device="cuda") * 1.5
+            r_got = r_d.clone()
+            o_fd, r_out = ops.fused_add_rmsnorm(x_d, r_got, w_d, eps=1e-5)
+            ref_fn, ref_fr = fused_add_rmsnorm_ref(x_d, r_d, w_d, eps=1e-5)
+            assert torch.equal(r_out, ref_fr), f"dyn residual mismatch ({t_d}, {h_dyn})"
+            _assert_bf16_exactness(o_fd, ref_fn, label=f"dyn fused_add({t_d},{h_dyn})")
 
     assert "cutlass" not in sys.modules, "Runtime AOT execution must NOT import cutlass!"
     print(
