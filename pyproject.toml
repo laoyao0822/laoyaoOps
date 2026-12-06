@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "laoyao-ops"
+version = "0.1.0"
+description = "Standalone CuTe DSL (AOT) + Triton GPU kernel library for laoyaoInfer (Kimi K3.1 Pro @ Blackwell SM103)"
+requires-python = ">=3.12"
+dependencies = [
+    "torch",
+    "triton",
+    "apache-tvm-ffi",
+]
+
+[project.optional-dependencies]
+aot = [
+    "nvidia-cutlass-dsl>=4.6.0",
+]
+dev = [
+    "pytest",
+]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["laoyao_ops*"]
+
+[tool.setuptools.package-data]
+laoyao_ops = ["_compiled/**/*.so", "_compiled/**/*.json"]
