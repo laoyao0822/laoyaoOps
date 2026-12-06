@@ -377,7 +377,7 @@ def main() -> int:
     default_dir = Path(
         os.environ.get(
             "LAOYAO_OPS_COMPILED_DIR",
-            str(Path(__file__).resolve().parents[1] / "python" / "laoyao_ops" / "_compiled"),
+            str(Path(ops.__file__).resolve().parent / "_compiled"),
         )
     )
     compiled_dir = (args.compiled_dir or default_dir).resolve()

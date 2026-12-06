@@ -35,7 +35,7 @@ def _default_compiled_root() -> Path:
     env = os.environ.get("LAOYAO_OPS_COMPILED_DIR")
     if env:
         return Path(env).expanduser().resolve()
-    return Path(__file__).resolve().parents[1] / "python" / "laoyao_ops" / "_compiled"
+    return Path(ops.__file__).resolve().parent / "_compiled"
 
 
 def ensure_aot_bundle(compiled_root: Path, arch_tag: str, *, rebuild: bool = False) -> Path:

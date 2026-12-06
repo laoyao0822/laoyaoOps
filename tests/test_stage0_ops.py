@@ -163,6 +163,10 @@ def test_cuda_graph_capture_and_replay() -> None:
     ar_ow = torch.ones((7168,), dtype=torch.bfloat16, device="cuda")
     ar_out = torch.empty_like(ar_prefix)
 
+    gemm_w = torch.randn((1536, 7168), dtype=torch.bfloat16, device="cuda") * (7168 ** -0.5)
+    gemm_out = torch.empty((bs, 1536), dtype=torch.bfloat16, device="cuda")
+    am_out = torch.empty((bs,), dtype=torch.int32, device="cuda")
+
     graph_stream = torch.cuda.Stream()
     with torch.cuda.stream(graph_stream):
         for _ in range(2):
@@ -170,6 +174,8 @@ def test_cuda_graph_capture_and_replay() -> None:
             ops.situ_and_mul(gu, beta=4.0, linear_beta=25.0, out=o_situ)
             ops.fused_add_rmsnorm(x_norm, res_norm.clone(), w_norm, eps=1e-5, out=o_norm)
             ops.attn_residual(ar_prefix, ar_bank.clone(), ar_cw, ar_ow, nvb=4, write_prefix=True, out=ar_out)
+            ops.bf16_gemm_decode(o_norm, gemm_w, out=gemm_out)
+            ops.argmax_sample(gemm_out, out=am_out)
     torch.cuda.synchronize()
 
     g = torch.cuda.CUDAGraph()
@@ -178,6 +184,8 @@ def test_cuda_graph_capture_and_replay() -> None:
         ops.situ_and_mul(gu, beta=4.0, linear_beta=25.0, out=o_situ)
         ops.fused_add_rmsnorm(x_norm, res_norm, w_norm, eps=1e-5, out=o_norm)
         ops.attn_residual(ar_prefix, ar_bank, ar_cw, ar_ow, nvb=4, write_prefix=True, out=ar_out)
+        ops.bf16_gemm_decode(o_norm, gemm_w, out=gemm_out)
+        ops.argmax_sample(gemm_out, out=am_out)
     torch.cuda.synchronize()
 
     for step in range(2):
@@ -214,6 +222,11 @@ def test_cuda_graph_capture_and_replay() -> None:
         ref_ar = attn_residual_ref(new_ap, new_ab.clone(), ar_cw, ar_ow, nvb=4, write_prefix=True)
         assert torch.equal(ar_bank[:, 4, :], new_ap), f"Graph replay step {step}: attn_residual write_prefix mismatch"
         _assert_close(ar_out, ref_ar, atol=2e-2, rtol=2e-2, label=f"Graph replay step {step}: attn_residual")
+        ref_gemm = torch.nn.functional.linear(o_norm.float(), gemm_w.float()).to(torch.bfloat16)
+        _assert_close(gemm_out, ref_gemm, atol=2.5e-2, rtol=2.5e-2, label=f"Graph replay step {step}: bf16_gemm_decode")
+        assert torch.equal(am_out, gemm_out.argmax(dim=-1).to(torch.int32)), (
+            f"Graph replay step {step}: argmax_sample mismatch"
+        )
 
     assert "cutlass" not in sys.modules, "Runtime AOT execution must NOT import cutlass compiler!"
     print("[PASS] CUDA Graph capture & replay (all CuTe DSL AOT .so ops, zero cutlass)")

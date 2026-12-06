@@ -8,6 +8,8 @@ from laoyao_ops._core.loader import aot_status
 from laoyao_ops.api import (
     argmax_sample,
     attn_residual,
+    bf16_gemm,
+    bf16_gemm_decode,
     fused_add_rmsnorm,
     mla_output_gate,
     rmsnorm,
@@ -26,6 +28,8 @@ __all__ = [
     "aot_status",
     "argmax_sample",
     "attn_residual",
+    "bf16_gemm",
+    "bf16_gemm_decode",
     "fused_add_rmsnorm",
     "get_arch_tag",
     "get_device_arch",

@@ -15,6 +15,7 @@ def _compile_mla_output_gate_bf16(arch: str):
 def kimi_k31p_sm103_specs() -> list[CuteAotSpec]:
     """Static CuTe DSL kernel specialization matrix for Kimi K3.1 Pro @ SM103."""
     from laoyao_ops.kernels.sm100.basic.activation import get_activation_aot_specs
+    from laoyao_ops.kernels.sm100.basic.bf16_gemm import get_bf16_gemm_decode_aot_specs
     from laoyao_ops.kernels.sm100.basic.rmsnorm import get_rmsnorm_aot_specs
     from laoyao_ops.kernels.sm100.basic.sampling import get_sampling_aot_specs
     from laoyao_ops.kernels.sm100.kimi_k3.attn_res import get_attn_res_aot_specs
@@ -34,4 +35,5 @@ def kimi_k31p_sm103_specs() -> list[CuteAotSpec]:
     specs.extend(get_activation_aot_specs())
     specs.extend(get_attn_res_aot_specs())
     specs.extend(get_sampling_aot_specs())
+    specs.extend(get_bf16_gemm_decode_aot_specs())
     return specs
