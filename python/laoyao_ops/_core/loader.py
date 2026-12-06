@@ -1,7 +1,8 @@
 """Runtime loader for precompiled AOT TVM-FFI shared libraries (`liblaoyao_ops.so`).
 
-Zero compiler dependency at runtime: only `tvm_ffi` is imported to dlopen the
-packaged shared library and resolve `__tvm_ffi_<symbol>` callables.
+Zero compiler dependency and zero silent fallback at runtime: only `tvm_ffi` is
+imported to dlopen the packaged shared library and resolve `__tvm_ffi_<symbol>`
+callables. Missing bundles or symbols fail fast with explicit errors.
 """
 
 from __future__ import annotations
@@ -35,14 +36,8 @@ def _compiled_root() -> Path:
     return Path(__file__).resolve().parents[1] / "_compiled"
 
 
-def _aot_disabled() -> bool:
-    return os.environ.get("LAOYAO_OPS_DISABLE_AOT", "0").strip().lower() in ("1", "true", "yes")
-
-
 def load_arch_bundle(arch_tag: Optional[str] = None) -> Optional[LoadedArchBundle]:
     """Load and cache the precompiled bundle for `arch_tag` if present."""
-    if _aot_disabled():
-        return None
     tag = arch_tag or get_arch_tag()
     if tag in _BUNDLE_CACHE:
         return _BUNDLE_CACHE[tag]
@@ -79,39 +74,45 @@ def load_arch_bundle(arch_tag: Optional[str] = None) -> Optional[LoadedArchBundl
     return bundle
 
 
-def get_aot_kernel(
+def require_aot_kernel(
     op_name: str,
     static_key: StaticKey = (),
     *,
     device_index: Optional[int] = None,
-) -> Optional[Any]:
-    """Look up a precompiled AOT TVM-FFI function for `(op_name, static_key)` on the current device."""
-    if _aot_disabled():
-        return None
+) -> Any:
+    """Resolve a precompiled AOT TVM-FFI kernel or fail fast with a clear RuntimeError."""
     tag = get_arch_tag(device_index)
     bundle = load_arch_bundle(tag)
+    mkey = key_to_manifest_str(op_name, static_key)
     if bundle is None:
-        return None
-    return bundle.symbols.get(key_to_manifest_str(op_name, static_key))
+        arch_dir = _compiled_root() / tag
+        raise RuntimeError(
+            f"AOT bundle for arch {tag!r} not found at {arch_dir} while resolving {mkey!r}. "
+            f"Build it first with `python -m laoyao_ops.aot build --profile <profile> --arch {tag}`."
+        )
+    fn = bundle.symbols.get(mkey)
+    if fn is None:
+        avail = ", ".join(sorted(bundle.symbols)) or "<none>"
+        raise RuntimeError(
+            f"AOT kernel {mkey!r} is not compiled in {bundle.lib_path} (arch={tag}). "
+            f"Available kernels: {avail}"
+        )
+    return fn
 
 
 def aot_status(device_index: Optional[int] = None) -> dict[str, Any]:
     """Diagnostic summary of loaded AOT bundle and symbols for the active GPU."""
     tag = get_arch_tag(device_index)
-    if _aot_disabled():
-        return {"arch": tag, "enabled": False, "loaded": False, "kernels": []}
     bundle = load_arch_bundle(tag)
     if bundle is None:
         return {
             "arch": tag,
-            "enabled": True,
             "loaded": False,
             "compiled_dir": str(_compiled_root() / tag),
             "kernels": [],
         }
     return {
         "arch": tag,
-        "enabled": True,
         "loaded": True,
         "lib_path": str(bundle.lib_path),
         "cuda_version": bundle.manifest.get("cuda_version"),

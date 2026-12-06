@@ -13,10 +13,10 @@
 2. **离线 AOT 优先，运行期零编译开销**：
    - CuTe DSL 算子在构建期按「模型 × GPU 架构」Profile 离线编译并导出为标准 ELF `.o`，链接为独立共享库 `liblaoyao_ops.so`（TVM-FFI ABI）随 wheel 分发。
    - 推理运行环境只需极轻量的 `tvm_ffi` 运行时即可直接加载 `.so` 并零拷贝接收 PyTorch Tensor，无需安装 `nvidia-cutlass-dsl` 编译器链，消除启动期几十秒的 MLIR/PTX 编译卡顿。
-   - 开发态或未命中预编译静态变体时，自动平滑回退到 Triton 或本地 CuTe JIT（若环境可用）。
+   - **严禁静默回退（Fail-Fast）**：内部绝不提供任何隐式 fallback（既不从 CuTe DSL AOT 静默降级到 Triton/PyTorch，也不因对齐/形状/架构不匹配而偷偷走慢路径）；未命中预编译符号或违反张量契约时直接抛异常暴露问题。
 3. **自研双栈清晰分工**：
    - **CuTe DSL（主力，AOT `.so`）**：吃满 Blackwell SM103 的 `tcgen05`（含原生 MXFP4/MXFP8 TensorCore）、TMA、Warp Specialization 与 PDL，负责 MoE Grouped GEMM、KDA 主计算、Sparse MLA / DSA、AttnRes TMA 融合与 Decode Skinny GEMM。
-   - **Triton（轻量 / 访存 / 快速闭环）**：负责 elementwise、Norm、SiTU、量化/cache 写入 prologue、Router/Sampling 及重型算子的跨代 fallback；热路径固定变体支持通过 `triton.tools.compile` 冻结 AOT，其余源码随包 + 共享持久化缓存。
+   - **Triton（轻量 / 访存）**：负责 elementwise、Norm、SiTU、量化/cache 写入 prologue、Router/Sampling 等显式选定由 Triton 承载的算子；热路径固定变体支持通过 `triton.tools.compile` 冻结 AOT，其余源码随包 + 共享持久化缓存。
 4. **严格遵守 `laoyaoInfer` 运行时契约**：全扁平 1D 变长输入、0 号槽位 padding sink、零 Host-Device 同步与全链路 CUDA Graph 兼容。
 
 ---
@@ -29,10 +29,10 @@
                                        ▼  稳定语义调用（零感知硬件与后端）
 ┌────────────────────────────────────────────────────────────────────────────┐
 │  api/（对外接口与分发层）                                                    │
-│  · 统一签名与张量契约校验 · 按 runtime SM 架构 + 静态 key 路由               │
-│  · 优先级：预编译 AOT (.so)  ──►  Triton / 本地 JIT fallback                │
+│  · 统一签名与张量契约校验 · 按 runtime SM 架构 + 静态 key 确定性路由         │
+│  · 严禁静默回退：未命中预编译符号或契约不符直接报错（Fail-Fast）              │
 └───────────────────┬────────────────────────────────────┬───────────────────┘
-                    │ 命中 manifest                       │ 开发态 
+                    │ AOT 算子（精确查 manifest）         │ Triton 算子（显式路由）
                     ▼                                    ▼
 ┌─────────────────────────────────────┐  ┌───────────────────────────────────┐
 │  _core/ + _compiled/<arch>/         │  │  kernels/（内部实现，按硬件隔离）   │
@@ -84,11 +84,11 @@ laoyaoOps/
 │   │   │   ├── mla_dsa.py
 │   │   │   ├── moe.py
 │   │   │   └── kimi_k3.py
-│   │   ├── triton/                      # 跨代通用 Triton 实现
+│   │   ├── triton/                      # 显式由 Triton 承载的算子实现
 │   │   │   ├── basic/                   # rmsnorm / situ_and_mul / quant / sampling
-│   │   │   ├── kda/                     # prologue / conv1d / fallback
+│   │   │   ├── kda/                     # prologue / conv1d
 │   │   │   ├── mla_dsa/                 # indexer_prologue / kv_cache_insert
-│   │   │   ├── moe/                     # routing / fallback
+│   │   │   ├── moe/                     # routing
 │   │   │   └── kimi_k3/                 # attn_res_triton
 │   │   ├── sm100/                       # Blackwell (SM100/SM103) CuTe DSL 实现
 │   │   │   ├── _utils/                  # Blackwell 公共原语（tcgen05 / TMA / PDL / swizzle）
@@ -137,7 +137,7 @@ Attention、Linear Attention 与 MoE 在不同执行阶段与不同量化格式�
    - `compiled.export_to_c(object_file_path=..., function_name=symbol)` 导出含 `cubin + host stub + __tvm_ffi_<symbol>` 的 ELF `.o`。
    - 将所有 `.o` 与 `libcuda_dialect_runtime_static.a`（~35 KB 静态库）、`libtvm_ffi.so`、CUDA driver/runtime 链接为单一 **`liblaoyao_ops.so`**。
    - **运行期价值**：推理节点调用 `tvm_ffi.load_module("liblaoyao_ops.so")` 直接通过标准 `dlopen` 载入，**完全不需要安装 `nvidia-cutlass-dsl` / MLIR / LLVM**。
-4. **ABI 与架构指纹**：`manifest.json` 记录 `arch`（如 `sm_103a`）、`cuda_version`、`tvm_ffi_version`、`cutlass_version` 及每个 `(op_name, static_key) → symbol` 映射；运行期精确匹配 `sm_XXa`（Blackwell `tcgen05` 指令强绑定小版本架构），不匹配时报错或按配置降级至 Triton。
+4. **ABI 与架构指纹**：`manifest.json` 记录 `arch`（如 `sm_103a`）、`cuda_version`、`tvm_ffi_version`、`cutlass_version` 及每个 `(op_name, static_key) → symbol` 映射；运行期精确匹配 `sm_XXa`（Blackwell `tcgen05` 指令强绑定小版本架构），不匹配或缺失符号时直接报错，绝不静默降级。
 
 ### 2. CUDA 工具链兼容规范
 - **发布构建基准**：分发预编译 wheel 时，以**目标运行集群的最低 CUDA 工具链版本**编译对应 `sm_XXa` cubin，确保高版本驱动节点天然向下兼容。

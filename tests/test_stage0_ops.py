@@ -1,4 +1,4 @@
-"""Stage 0 GPU verification suite: numerical exactness, zero-compiler AOT loading, and CUDA Graph capture/replay."""
+"""Stage 0 GPU verification suite: numerical exactness, fail-fast AOT loading, and CUDA Graph capture/replay."""
 
 from __future__ import annotations
 
@@ -24,6 +24,14 @@ def _assert_close(got: torch.Tensor, ref: torch.Tensor, *, atol: float, rtol: fl
         raise AssertionError(f"{label} mismatch: max_abs={max_abs:.6g} (atol={atol}, rtol={rtol})")
 
 
+def _assert_raises(exc_type: type[BaseException], fn, label: str) -> None:
+    try:
+        fn()
+    except exc_type:
+        return
+    raise AssertionError(f"{label}: expected {exc_type.__name__} to be raised (no silent fallback)")
+
+
 def test_aot_loaded_without_cutlass() -> None:
     """Verify AOT .so loads and executes without importing nvidia-cutlass-dsl."""
     status = ops.aot_status()
@@ -43,66 +51,65 @@ def test_aot_loaded_without_cutlass() -> None:
     print("[PASS] AOT .so loaded and executed bit-exact without importing cutlass")
 
 
-def test_mla_output_gate_shapes_and_fallback() -> None:
+def test_mla_output_gate_shapes_and_fail_fast() -> None:
     torch.manual_seed(2026)
-    # Kimi K3.1 Pro realistic shapes: TP8=1536, TP4=3072, TP1=12288, plus T=0 and odd T.
     shapes = [(0, 1536), (1, 1536), (7, 1536), (64, 1536), (257, 3072), (32, 12288), (13, 128)]
     for t, h in shapes:
         x = torch.randn((t, h), dtype=torch.bfloat16, device="cuda") * 2.0
         g = torch.randn((t, h), dtype=torch.bfloat16, device="cuda") * 4.0
         ref = mla_output_gate_ref(x, g)
 
-        # 1. AOT path (pre-allocated out=)
         out = torch.empty_like(x)
         ret = ops.mla_output_gate(x, g, out=out)
         assert ret.data_ptr() == out.data_ptr()
         assert torch.equal(out, ref), f"AOT mla_output_gate mismatch for shape {(t, h)}"
 
-        # 2. Triton fallback path
-        os.environ["LAOYAO_OPS_DISABLE_AOT"] = "1"
-        clear_loader_cache()
-        try:
-            out_triton = ops.mla_output_gate(x, g)
-            _assert_close(out_triton, ref, atol=1e-2, rtol=1e-2, label=f"Triton mla_output_gate {(t, h)}")
-        finally:
-            os.environ.pop("LAOYAO_OPS_DISABLE_AOT", None)
-            clear_loader_cache()
+    # Fail-fast checks: no silent fallback on unsupported dtype, indivisible length, or missing AOT bundle.
+    x_fp32 = torch.randn((4, 16), dtype=torch.float32, device="cuda")
+    _assert_raises(ValueError, lambda: ops.mla_output_gate(x_fp32, x_fp32), "fp32 mla_output_gate")
 
-    print("[PASS] mla_output_gate (AOT bit-exact + Triton fallback across K3.1p shapes)")
+    x_odd = torch.randn((1, 12), dtype=torch.bfloat16, device="cuda")
+    _assert_raises(ValueError, lambda: ops.mla_output_gate(x_odd, x_odd), "non-mult-8 mla_output_gate")
+
+    x_ok = torch.randn((2, 16), dtype=torch.bfloat16, device="cuda")
+    os.environ["LAOYAO_OPS_COMPILED_DIR"] = "/nonexistent/laoyao_ops_compiled"
+    clear_loader_cache()
+    try:
+        _assert_raises(RuntimeError, lambda: ops.mla_output_gate(x_ok, x_ok), "missing AOT bundle")
+    finally:
+        os.environ.pop("LAOYAO_OPS_COMPILED_DIR", None)
+        clear_loader_cache()
+
+    print("[PASS] mla_output_gate (AOT bit-exact + fail-fast with zero silent fallback)")
 
 
 def test_situ_and_silu() -> None:
     torch.manual_seed(2027)
-    # K3.1p Dense MLP inter=33792 (TP8=4224), Shared=6144 (TP8=768), MoE Expert inter=3072
     shapes = [(0, 3072), (1, 768), (7, 3072), (64, 4224), (257, 6144)]
     for t, d in shapes:
         gate_up = torch.randn((t, 2 * d), dtype=torch.bfloat16, device="cuda") * 3.0
-        # SiTU with K3.1p beta=4.0, linear_beta=25.0
         out = torch.empty((t, d), dtype=torch.bfloat16, device="cuda")
         ret = ops.situ_and_mul(gate_up, beta=4.0, linear_beta=25.0, out=out)
         assert ret.data_ptr() == out.data_ptr()
         ref = situ_and_mul_ref(gate_up, beta=4.0, linear_beta=25.0)
         _assert_close(out, ref, atol=2e-2, rtol=2e-2, label=f"situ_and_mul {(t, d)}")
 
-        # SiTU without linear_beta
         out_nob = ops.situ_and_mul(gate_up, beta=4.0, linear_beta=None)
         ref_nob = situ_and_mul_ref(gate_up, beta=4.0, linear_beta=None)
         _assert_close(out_nob, ref_nob, atol=2e-2, rtol=2e-2, label=f"situ_and_mul(linear_beta=None) {(t, d)}")
 
-        # Standard SwiGLU (silu_and_mul)
         out_silu = ops.silu_and_mul(gate_up)
         ref_silu = silu_and_mul_ref(gate_up)
         _assert_close(out_silu, ref_silu, atol=2e-2, rtol=2e-2, label=f"silu_and_mul {(t, d)}")
 
-    print("[PASS] situ_and_mul (K3.1p beta=4.0/25.0) and silu_and_mul")
+    print("[PASS] situ_and_mul (beta=4.0/25.0) and silu_and_mul")
 
 
 def test_rmsnorm_and_fused_add() -> None:
     torch.manual_seed(2028)
-    # K3.1p hidden=7168, latent=3584, q_lora=1536, kv_lora=512, head_dim=128
     for t, h in [(0, 7168), (1, 7168), (7, 7168), (64, 7168), (19, 3584), (33, 1536), (16, 512), (5, 128)]:
         x = torch.randn((t, h), dtype=torch.bfloat16, device="cuda")
-        w = (0.8 + 0.4 * torch.rand((h,), dtype=torch.bfloat16, device="cuda"))
+        w = 0.8 + 0.4 * torch.rand((h,), dtype=torch.bfloat16, device="cuda")
 
         out = torch.empty_like(x)
         ret = ops.rmsnorm(x, w, eps=1e-5, out=out)
@@ -120,7 +127,7 @@ def test_rmsnorm_and_fused_add() -> None:
         assert torch.equal(updated_res, ref_res), f"fused_add_rmsnorm residual mismatch {(t, h)}"
         _assert_close(normed, ref_norm, atol=1.5e-2, rtol=1.5e-2, label=f"fused_add_rmsnorm {(t, h)}")
 
-    print("[PASS] rmsnorm and fused_add_rmsnorm (K3.1p H=7168/3584/1536/512/128)")
+    print("[PASS] rmsnorm and fused_add_rmsnorm (H=7168/3584/1536/512/128)")
 
 
 def test_cuda_graph_capture_and_replay() -> None:
@@ -139,7 +146,6 @@ def test_cuda_graph_capture_and_replay() -> None:
     w_norm = torch.ones((7168,), dtype=torch.bfloat16, device="cuda")
     o_norm = torch.empty_like(x_norm)
 
-    # Warmup on side stream before CUDA Graph capture (matching laoyaoInfer cuda-graph.md).
     graph_stream = torch.cuda.Stream()
     with torch.cuda.stream(graph_stream):
         for _ in range(2):
@@ -148,7 +154,6 @@ def test_cuda_graph_capture_and_replay() -> None:
             ops.fused_add_rmsnorm(x_norm, res_norm.clone(), w_norm, eps=1e-5, out=o_norm)
     torch.cuda.synchronize()
 
-    # Capture static execution graph.
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g, stream=graph_stream):
         ops.mla_output_gate(x_gate, g_gate, out=o_gate)
@@ -156,7 +161,6 @@ def test_cuda_graph_capture_and_replay() -> None:
         ops.fused_add_rmsnorm(x_norm, res_norm, w_norm, eps=1e-5, out=o_norm)
     torch.cuda.synchronize()
 
-    # Mutate static inputs in place and replay twice to confirm stream binding & fixed-address updates.
     for step in range(2):
         new_x = torch.randn_like(x_gate) * (step + 1)
         new_g = torch.randn_like(g_gate) * (step + 1)
@@ -192,7 +196,7 @@ def main() -> int:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU is required for Stage 0 tests")
     test_aot_loaded_without_cutlass()
-    test_mla_output_gate_shapes_and_fallback()
+    test_mla_output_gate_shapes_and_fail_fast()
     test_situ_and_silu()
     test_rmsnorm_and_fused_add()
     test_cuda_graph_capture_and_replay()
