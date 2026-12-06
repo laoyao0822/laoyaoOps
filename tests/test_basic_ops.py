@@ -18,6 +18,8 @@ from laoyao_ops._core.loader import clear_loader_cache
 from laoyao_ops.kernels.ref import (
     attn_residual_ref,
     fused_add_rmsnorm_ref,
+    fused_rmsnorm_gated_ref,
+    layernorm_fp32_ref,
     mla_output_gate_ref,
     rmsnorm_ref,
     silu_and_mul_ref,
@@ -45,7 +47,7 @@ def _assert_raises(exc_type: type[BaseException], fn, label: str) -> None:
 def test_aot_bundle_zero_cutlass() -> None:
     status = ops.aot_status()
     assert status["loaded"], f"Expected precompiled AOT bundle: {status}"
-    assert len(status["kernels"]) == 46, f"Expected 46 AOT kernels, got {len(status['kernels'])}"
+    assert len(status["kernels"]) == 76, f"Expected 76 AOT kernels, got {len(status['kernels'])}"
     assert "cutlass" not in sys.modules, "Runtime AOT load must NOT import cutlass!"
     print(f"[PASS] AOT bundle loaded ({status['arch']}, {len(status['kernels'])} kernels, zero cutlass)")
 
@@ -106,6 +108,91 @@ def test_rmsnorm_and_fused_add() -> None:
     r_alias = torch.randn_like(x3)
     _assert_raises(ValueError, lambda: ops.fused_add_rmsnorm(x3, r_alias, w3, out=r_alias), "out aliases residual")
     print("[PASS] rmsnorm & fused_add_rmsnorm (static + dynamic H + subwarp tail + fail-fast)")
+
+
+def test_layernorm_fp32() -> None:
+    torch.manual_seed(250)
+    dev = torch.device("cuda")
+    for in_dt in (torch.bfloat16, torch.float32):
+        for out_dt in (torch.bfloat16, torch.float32):
+            tol = 3.5e-2 if out_dt == torch.bfloat16 else 1e-4
+            for t, d in [(0, 128), (1, 128), (64, 128), (7, 12), (17, 720), (11, 724), (16, 7168)]:
+                x = torch.randn((t, d), dtype=in_dt, device=dev) * 2.0
+                w = torch.randn((d,), dtype=torch.float32, device=dev)
+                b = torch.randn((d,), dtype=torch.float32, device=dev)
+                for use_w, use_b in [(True, True), (True, False), (False, True), (False, False)]:
+                    ww = w if use_w else None
+                    bb = b if use_b else None
+                    got = ops.layernorm_fp32(x, ww, bb, eps=1e-5, out_dtype=out_dt)
+                    ref = layernorm_fp32_ref(x, ww, bb, eps=1e-5, out_dtype=out_dt)
+                    assert got.dtype == out_dt
+                    _assert_close(got, ref, atol=tol, rtol=tol, label=f"ln {in_dt}->{out_dt} {(t, d)}")
+                if in_dt == out_dt:
+                    xi = x.clone()
+                    ops.layernorm_fp32(xi, w, b, eps=1e-5, out=xi)
+                    _assert_close(xi, layernorm_fp32_ref(x, w, b, eps=1e-5), atol=tol, rtol=tol, label="ln inplace")
+
+    # Numerical stability: large offset 1e4 + noise (must NOT suffer E[x^2]-E[x]^2 cancellation)
+    x_hi = 1e4 + torch.randn((8, 128), dtype=torch.float32, device=dev)
+    w_hi = torch.ones((128,), dtype=torch.float32, device=dev)
+    b_hi = torch.zeros((128,), dtype=torch.float32, device=dev)
+    ref64 = torch.nn.functional.layer_norm(x_hi.double(), (128,), w_hi.double(), b_hi.double(), 1e-5).float()
+    _assert_close(ops.layernorm_fp32(x_hi, w_hi, b_hi, eps=1e-5), ref64, atol=5e-3, rtol=5e-3, label="ln 1e4")
+
+    # Fail-fast contracts
+    x_bad = torch.randn((4, 128), dtype=torch.bfloat16, device=dev)
+    _assert_raises(ValueError, lambda: ops.layernorm_fp32(x_bad, torch.ones(128, dtype=torch.bfloat16, device=dev)), "bf16 weight")
+    _assert_raises(ValueError, lambda: ops.layernorm_fp32(x_bad[:, :10].contiguous()), "D%4!=0")
+    print("[PASS] layernorm_fp32 (bf16/fp32 I/O, D=128 + dynamic D%4, optional affine, 1e4 stability + fail-fast)")
+
+
+def test_fused_rmsnorm_gated() -> None:
+    torch.manual_seed(260)
+    dev = torch.device("cuda")
+    for act in ("sigmoid", "silu", "swish"):
+        for w_dt in (torch.bfloat16, torch.float32):
+            for t, h, d in [(0, 12, 128), (1, 12, 128), (64, 12, 128), (7, 4, 64), (5, 2, 512), (3, 1, 7168)]:
+                x = torch.randn((t, h, d), dtype=torch.bfloat16, device=dev)
+                g = torch.randn((t, h, d), dtype=torch.bfloat16, device=dev) * 2.0
+                w = 0.8 + 0.4 * torch.rand((d,), dtype=w_dt, device=dev)
+                got = ops.fused_rmsnorm_gated(x, g, w, eps=1e-5, activation=act)
+                ref = fused_rmsnorm_gated_ref(x, g, w, eps=1e-5, activation=act)
+                _assert_close(got, ref, atol=2.5e-2, rtol=2.5e-2, label=f"rmsnorm_gated {act} {w_dt} {(t, h, d)}")
+
+            # Strided 3D KDA gate slice + in-place out is x
+            x3 = torch.randn((17, 12, 128), dtype=torch.bfloat16, device=dev)
+            g_wide = torch.randn((17, 12, 256), dtype=torch.bfloat16, device=dev)
+            g_slice = g_wide[:, :, 128:]
+            w128 = torch.ones((128,), dtype=w_dt, device=dev)
+            got_s = ops.fused_rmsnorm_gated(x3, g_slice, w128, eps=1e-5, activation=act)
+            ref_s = fused_rmsnorm_gated_ref(x3, g_slice, w128, eps=1e-5, activation=act)
+            _assert_close(got_s, ref_s, atol=2.5e-2, rtol=2.5e-2, label=f"rmsnorm_gated strided 3D {act}")
+
+            xi = x3.clone()
+            ops.fused_rmsnorm_gated(xi, g_slice, w128, eps=1e-5, activation=act, out=xi)
+            _assert_close(xi, ref_s, atol=2.5e-2, rtol=2.5e-2, label=f"rmsnorm_gated inplace {act}")
+
+    # Prefill (N = 1536 > 1024) in-place out is x (P1-4 non-.nc streaming load contract)
+    x_pre = torch.randn((128, 12, 128), dtype=torch.bfloat16, device=dev)
+    g_pre = torch.randn((128, 12, 128), dtype=torch.bfloat16, device=dev)
+    w_pre = torch.ones((128,), dtype=torch.bfloat16, device=dev)
+    ref_pre = fused_rmsnorm_gated_ref(x_pre, g_pre, w_pre, eps=1e-5, activation="sigmoid")
+    x_pre_ip = x_pre.clone()
+    ops.fused_rmsnorm_gated(x_pre_ip, g_pre, w_pre, eps=1e-5, activation="sigmoid", out=x_pre_ip)
+    _assert_close(x_pre_ip, ref_pre, atol=2.5e-2, rtol=2.5e-2, label="rmsnorm_gated prefill inplace")
+
+    # Fail-fast contracts (incl. strided overlap & FP32 scalar bounds)
+    x2 = torch.randn((4, 128), dtype=torch.bfloat16, device=dev)
+    w2 = torch.ones((128,), dtype=torch.bfloat16, device=dev)
+    _assert_raises(ValueError, lambda: ops.fused_rmsnorm_gated(x2, x2, w2, activation="gelu"), "bad act")
+    _assert_raises(ValueError, lambda: ops.fused_rmsnorm_gated(x2, x2, w2, eps=-1e-5), "neg eps")
+    _assert_raises(ValueError, lambda: ops.fused_rmsnorm_gated(x2, x2, w2, eps=1e300), "eps>FLT_MAX")
+    _assert_raises(ValueError, lambda: ops.fused_rmsnorm_gated(x2, x2, w2, eps=True), "bool eps")  # type: ignore[arg-type]
+    g_big = torch.randn((8, 4, 256), dtype=torch.bfloat16, device=dev)
+    g_sl = g_big[:, :, :128]
+    o_alias = g_big[4:8, :, :].view(8, 4, 128)
+    _assert_raises(ValueError, lambda: ops.fused_rmsnorm_gated(torch.randn((8, 4, 128), dtype=torch.bfloat16, device=dev), g_sl, w2, out=o_alias), "strided gate overlap")
+    print("[PASS] fused_rmsnorm_gated (sigmoid/silu/swish, bf16/fp32 weight, strided 3D gate, inplace + fail-fast)")
 
 
 def test_activations() -> None:
@@ -214,6 +301,14 @@ def test_unified_cuda_graph() -> None:
     gw = torch.randn((1536, 7168), dtype=torch.bfloat16, device=dev) * (7168 ** -0.5)
     go = torch.empty((bs, 1536), dtype=torch.bfloat16, device=dev)
     am = torch.empty((bs,), dtype=torch.int32, device=dev)
+    ln_x = torch.randn((bs, 128), dtype=torch.bfloat16, device=dev)
+    ln_w = torch.ones((128,), dtype=torch.float32, device=dev)
+    ln_b = torch.zeros((128,), dtype=torch.float32, device=dev)
+    ln_o = torch.empty_like(ln_x)
+    rg_x = torch.randn((bs, 12, 128), dtype=torch.bfloat16, device=dev)
+    rg_g = torch.randn((bs, 12, 256), dtype=torch.bfloat16, device=dev)[:, :, :128]
+    rg_w = torch.ones((128,), dtype=torch.bfloat16, device=dev)
+    rg_o = torch.empty_like(rg_x)
 
     # Test capture on default ephemeral stream (no warmup) -> verifies workspace graph-pool isolation!
     g = torch.cuda.CUDAGraph()
@@ -221,6 +316,8 @@ def test_unified_cuda_graph() -> None:
         ops.mla_output_gate(x_gate, g_gate, out=o_gate)
         ops.situ_and_mul(gu, beta=4.0, linear_beta=25.0, out=o_situ)
         ops.fused_add_rmsnorm(x_norm, res_norm, w_norm, eps=1e-5, out=o_norm)
+        ops.layernorm_fp32(ln_x, ln_w, ln_b, eps=1e-5, out=ln_o)
+        ops.fused_rmsnorm_gated(rg_x, rg_g, rg_w, eps=1e-5, activation="sigmoid", out=rg_o)
         ops.attn_residual(ar_p, ar_b, ar_cw, ar_ow, nvb=4, write_prefix=True, out=ar_o)
         ops.bf16_gemm_decode(o_norm, gw, out=go)
         ops.argmax_sample(go, out=am)
@@ -230,8 +327,10 @@ def test_unified_cuda_graph() -> None:
         nx, ng, ngu = torch.randn_like(x_gate), torch.randn_like(g_gate), torch.randn_like(gu) * 2.0
         nxn, nrn = torch.randn_like(x_norm), torch.randn_like(res_norm)
         nap, nab = torch.randn_like(ar_p), torch.randn_like(ar_b)
+        nlnx, nrgx, nrgg = torch.randn_like(ln_x), torch.randn_like(rg_x), torch.randn_like(rg_g)
         x_gate.copy_(nx); g_gate.copy_(ng); gu.copy_(ngu)
         x_norm.copy_(nxn); res_norm.copy_(nrn); ar_p.copy_(nap); ar_b.copy_(nab)
+        ln_x.copy_(nlnx); rg_x.copy_(nrgx); rg_g.copy_(nrgg)
         g.replay()
         torch.cuda.synchronize()
 
@@ -240,6 +339,8 @@ def test_unified_cuda_graph() -> None:
         ref_n, ref_r = fused_add_rmsnorm_ref(nxn, nrn, w_norm, eps=1e-5)
         assert torch.equal(res_norm, ref_r)
         _assert_close(o_norm, ref_n, atol=1.5e-2, rtol=1.5e-2, label=f"g norm {step}")
+        _assert_close(ln_o, layernorm_fp32_ref(nlnx, ln_w, ln_b, eps=1e-5), atol=3e-2, rtol=3e-2, label=f"g ln {step}")
+        _assert_close(rg_o, fused_rmsnorm_gated_ref(nrgx, nrgg, rg_w, eps=1e-5, activation="sigmoid"), atol=2.5e-2, rtol=2.5e-2, label=f"g rg {step}")
         ref_ar = attn_residual_ref(nap, nab.clone(), ar_cw, ar_ow, nvb=4, write_prefix=True)
         assert torch.equal(ar_b[:, 4, :], nap)
         _assert_close(ar_o, ref_ar, atol=2e-2, rtol=2e-2, label=f"g attn_res {step}")
@@ -270,6 +371,8 @@ def main() -> int:
     test_aot_bundle_zero_cutlass()
     test_mla_output_gate()
     test_rmsnorm_and_fused_add()
+    test_layernorm_fp32()
+    test_fused_rmsnorm_gated()
     test_activations()
     test_attn_residual()
     test_unified_cuda_graph()
