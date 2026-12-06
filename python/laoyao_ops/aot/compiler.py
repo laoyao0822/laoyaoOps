@@ -135,6 +135,7 @@ def build_profile(
         raise RuntimeError(f"C++ linker {cxx!r} not found in PATH")
 
     manifest_kernels: dict[str, dict[str, str]] = {}
+    seen_symbols: set[str] = set()
     t_start = time.monotonic()
 
     with tempfile.TemporaryDirectory(prefix=f"laoyao_aot_{profile_name}_") as td:
@@ -142,6 +143,11 @@ def build_profile(
         obj_files: list[Path] = []
 
         for idx, spec in enumerate(specs, start=1):
+            if spec.manifest_key in manifest_kernels:
+                raise ValueError(f"Duplicate AOT manifest key in profile {profile_name!r}: {spec.manifest_key}")
+            if spec.symbol_name in seen_symbols:
+                raise ValueError(f"Duplicate AOT C symbol in profile {profile_name!r}: {spec.symbol_name}")
+            seen_symbols.add(spec.symbol_name)
             t0 = time.monotonic()
             if verbose:
                 print(f"[{idx}/{len(specs)}] Compiling {spec.manifest_key} -> {spec.symbol_name} ({tag}) ...")

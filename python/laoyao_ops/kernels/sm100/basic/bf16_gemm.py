@@ -16,7 +16,6 @@ Architectural contracts:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Optional, Union
 
 import torch
@@ -160,6 +159,16 @@ SM103_DECODE_VARIANTS: tuple[DecodeVariantSpec, ...] = (
 _VARIANT_KEYS: dict[str, StaticKey] = {
     spec.variant: spec.static_key for spec in SM103_DECODE_VARIANTS
 }
+_VARIANT_TILE_M: dict[str, int] = {
+    spec.variant: (
+        0
+        if spec.kind == "skinny_n"
+        else dict(spec.params)["token_tile"]
+        if spec.kind == "warp_splitk"
+        else dict(spec.params)["cta_n"]
+    )
+    for spec in SM103_DECODE_VARIANTS
+}
 
 
 def select_bf16_gemm_decode_variant(
@@ -301,6 +310,65 @@ def get_bf16_gemm_decode_aot_specs() -> list[CuteAotSpec]:
     ]
 
 
+_INT32_MAX = (1 << 31) - 1
+_CUDA_MAX_GRID_Y = 65535
+
+
+def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    a_start = a.data_ptr()
+    a_end = a_start + a.numel() * a.element_size()
+    b_start = b.data_ptr()
+    b_end = b_start + b.numel() * b.element_size()
+    return a_start < b_end and b_start < a_end
+
+
+def _prepare_gemm_2d(
+    op_name: str,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Validate and zero-copy flatten `x [..., K]` and `out [..., N]` into canonical 2D views."""
+    if x.ndim < 2 or weight.ndim != 2:
+        raise ValueError(
+            f"{op_name} requires x with ndim >= 2 and 2D weight, "
+            f"got {tuple(x.shape)} and {tuple(weight.shape)}"
+        )
+    if not x.is_cuda or not weight.is_cuda or x.device != weight.device:
+        raise ValueError(f"{op_name} requires x and weight on the same CUDA device")
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise ValueError(f"{op_name} requires bfloat16, got {x.dtype} and {weight.dtype}")
+    if not (x.is_contiguous() and weight.is_contiguous()):
+        raise ValueError(f"{op_name} requires contiguous row-major x and weight")
+
+    k = x.shape[-1]
+    n, wk = weight.shape
+    if k != wk:
+        raise ValueError(f"K mismatch: x has K={k}, weight has K={wk}")
+
+    out_shape = (*x.shape[:-1], n)
+    if out is None:
+        out_buf = torch.empty(out_shape, dtype=torch.bfloat16, device=x.device)
+    else:
+        if out.shape != out_shape or out.dtype != torch.bfloat16 or out.device != x.device:
+            raise ValueError(
+                f"out mismatch: expected {out_shape} bfloat16 on {x.device}, "
+                f"got {tuple(out.shape)} {out.dtype} on {out.device}"
+            )
+        if not out.is_contiguous():
+            raise ValueError(f"{op_name} requires contiguous row-major out")
+        out_buf = out
+
+    # Zero-copy view canonicalizes stride(0) even for M == 1 slices and flattens [..., K] -> [M, K].
+    x_2d = x.view(-1, k)
+    out_2d = out_buf.view(-1, n)
+    if x_2d.shape[0] > 0 and (_buffers_overlap(out_2d, x_2d) or _buffers_overlap(out_2d, weight)):
+        raise ValueError(f"{op_name} out must not alias or overlap x or weight")
+    return x_2d, weight, out_2d, out_buf
+
+
 def bf16_gemm_decode_aot(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -308,51 +376,45 @@ def bf16_gemm_decode_aot(
 ) -> torch.Tensor:
     """Execute precompiled SM103 CuTe DSL AOT Decode BF16 GEMM for ANY `(M, N, K)`.
 
-    Computes ``out[M, N] = x[M, K] @ weight[N, K]^T``.
+    Computes ``out[..., N] = x[..., K] @ weight[N, K]^T``.
     Contract: ``M >= 0``, ``N % 8 == 0``, ``K % 8 == 0``, contiguous row-major
     BF16 CUDA tensors, 16-byte aligned. Fail-fast, zero silent fallback, zero
     runtime ``cutlass`` import.
     """
-    if x.dim() != 2 or weight.dim() != 2:
-        raise ValueError(f"Expected 2D x and weight, got {tuple(x.shape)} and {tuple(weight.shape)}")
-    if not x.is_cuda or not weight.is_cuda or x.device != weight.device:
-        raise ValueError("bf16_gemm_decode requires x and weight on the same CUDA device")
-    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
-        raise ValueError(f"bf16_gemm_decode requires bfloat16, got {x.dtype} and {weight.dtype}")
-
-    m, k = x.shape
-    n, wk = weight.shape
-    if k != wk:
-        raise ValueError(f"K mismatch: x has K={k}, weight has K={wk}")
-
-    if out is None:
-        out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
-    else:
-        if out.shape != (m, n) or out.dtype != torch.bfloat16 or out.device != x.device:
-            raise ValueError(
-                f"out mismatch: expected ({m}, {n}) bfloat16 on {x.device}, "
-                f"got {tuple(out.shape)} {out.dtype} on {out.device}"
-            )
+    x_2d, w_2d, out_2d, out_buf = _prepare_gemm_2d("bf16_gemm_decode", x, weight, out)
+    m, k = x_2d.shape
+    n = w_2d.shape[0]
 
     if n == 0 or k == 0 or n % 8 != 0 or k % 8 != 0:
         raise ValueError(
             f"bf16_gemm_decode requires N, K > 0 and divisible by 8 (16-byte TMA/vector alignment), "
             f"got N={n}, K={k}"
         )
-    if not (x.is_contiguous() and weight.is_contiguous() and out.is_contiguous()):
-        raise ValueError("bf16_gemm_decode requires contiguous row-major x, weight, and out")
+    if m > _INT32_MAX or n > _INT32_MAX or k > _INT32_MAX:
+        raise ValueError(
+            f"bf16_gemm_decode dimensions must be <= {_INT32_MAX}, got M={m}, N={n}, K={k}"
+        )
 
-    align_32b = ((x.data_ptr() & 31) == 0) and ((weight.data_ptr() & 31) == 0)
-    skey = select_bf16_gemm_decode_key(max(m, 1), n, k, align_32b=align_32b)
-    aot_fn = require_aot_kernel(DECODE_OP_NAME, skey, device_index=x.device.index)
+    align_32b = ((x_2d.data_ptr() & 31) == 0) and ((w_2d.data_ptr() & 31) == 0)
+    variant = select_bf16_gemm_decode_variant(max(m, 1), n, k, align_32b=align_32b)
+    tile_m = _VARIANT_TILE_M[variant]
+    if m > 0 and tile_m > 0:
+        grid_y = (m + tile_m - 1) // tile_m
+        if grid_y > _CUDA_MAX_GRID_Y:
+            raise ValueError(
+                f"bf16_gemm_decode M={m} exceeds CUDA gridDim.y limit "
+                f"({grid_y} > {_CUDA_MAX_GRID_Y} for tile_m={tile_m}); use phase=ExecPhase.PREFILL"
+            )
+
+    aot_fn = require_aot_kernel(DECODE_OP_NAME, _VARIANT_KEYS[variant], device_index=x_2d.device.index)
     if m == 0:
-        return out
+        return out_buf
 
-    if (x.data_ptr() & 15) != 0 or (weight.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0:
+    if (x_2d.data_ptr() & 15) != 0 or (w_2d.data_ptr() & 15) != 0 or (out_2d.data_ptr() & 15) != 0:
         raise ValueError("bf16_gemm_decode requires 16-byte aligned x, weight, and out")
 
-    aot_fn(x, weight, out)
-    return out
+    aot_fn(x_2d, w_2d, out_2d)
+    return out_buf
 
 
 def bf16_gemm_aot(
@@ -364,53 +426,17 @@ def bf16_gemm_aot(
 ) -> torch.Tensor:
     """Phase-dispatched BF16 GEMM (`Y = X @ W^T`):
 
-    - ``ExecPhase.DECODE`` (default): 100% precompiled dynamic CuTe DSL AOT ``.so``
-      for ANY ``(M, N, K)`` (no ``M`` cap, zero fallback).
-    - ``ExecPhase.PREFILL``: ``torch.mm(x, weight.t(), out=out)`` (cuBLASLt).
+    - ``ExecPhase.DECODE`` / ``ExecPhase.VERIFY`` (default): 100% precompiled dynamic
+      CuTe DSL AOT ``.so`` for ANY ``(M, N, K)`` (no ``M`` cap, zero fallback).
+    - ``ExecPhase.PREFILL``: ``torch.mm(x_2d, weight.t(), out=out_2d)`` (cuBLASLt).
     """
     phase_norm = ExecPhase(phase.lower()) if isinstance(phase, str) else phase
-    if phase_norm == ExecPhase.DECODE:
+    if phase_norm in (ExecPhase.DECODE, ExecPhase.VERIFY):
         return bf16_gemm_decode_aot(x, weight, out=out)
     if phase_norm == ExecPhase.PREFILL:
-        if x.dim() != 2 or weight.dim() != 2:
-            raise ValueError(f"Expected 2D x and weight, got {tuple(x.shape)} and {tuple(weight.shape)}")
-        if not x.is_cuda or not weight.is_cuda or x.device != weight.device:
-            raise ValueError("bf16_gemm requires x and weight on the same CUDA device")
-        if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
-            raise ValueError(f"bf16_gemm requires bfloat16, got {x.dtype} and {weight.dtype}")
-        m, k = x.shape
-        n, wk = weight.shape
-        if k != wk:
-            raise ValueError(f"K mismatch: x has K={k}, weight has K={wk}")
-        if out is None:
-            out = torch.empty((m, n), dtype=x.dtype, device=x.device)
-        elif out.shape != (m, n) or out.dtype != x.dtype or out.device != x.device:
-            raise ValueError(
-                f"out mismatch: expected ({m}, {n}) {x.dtype} on {x.device}, "
-                f"got {tuple(out.shape)} {out.dtype} on {out.device}"
-            )
-        if m == 0 or n == 0:
-            return out
-        return torch.mm(x, weight.t(), out=out)
+        x_2d, w_2d, out_2d, out_buf = _prepare_gemm_2d("bf16_gemm", x, weight, out)
+        if x_2d.shape[0] == 0 or w_2d.shape[0] == 0:
+            return out_buf
+        torch.mm(x_2d, w_2d.t(), out=out_2d)
+        return out_buf
     raise ValueError(f"Unsupported phase for bf16_gemm: {phase!r}")
-
-
-def build_standalone_decode_aot(
-    output_root: Path,
-    *,
-    arch_tag: str = "sm_103a",
-    verbose: bool = True,
-) -> Path:
-    """Build a standalone `liblaoyao_ops.so` + `manifest.json` with all 21 Decode specs."""
-    from laoyao_ops._core.registry import PROFILE_REGISTRY
-    from laoyao_ops.aot.compiler import build_profile
-
-    profile_name = "_bf16_gemm_decode_standalone"
-    if profile_name not in PROFILE_REGISTRY.list_profiles():
-        PROFILE_REGISTRY.register(profile_name)(get_bf16_gemm_decode_aot_specs)
-    return build_profile(
-        profile_name,
-        arch_tag=arch_tag,
-        output_root=output_root,
-        verbose=verbose,
-    )

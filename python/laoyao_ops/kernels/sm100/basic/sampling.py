@@ -8,13 +8,13 @@ Provides two core primitives compiled AOT via TVM-FFI (`--enable-tvm-ffi`):
    - 128-bit vectorized loads (`8 x bf16` via `uint32x4` + native SIMD `max.bf16x2`,
      or `4 x fp32` via `max.f32`) with 4x vector unrolling (64 B/thread/iter) and
      chunk-max fast filtering (skips per-element index tracking on ~97% of chunks).
-   - High-occupancy single-launch Split-V (`threads=512`, `target_ctas=592`) with
+   - High-occupancy single-launch Split-V (`threads=256`, `target_ctas=1024`) with
      self-resetting arrival counters, transitioning cleanly to S=1 at large B.
 
 2. `TopPSampleSm100`:
    - Fused logits-to-token top-p (and optional top-k + top-p) sampler directly
      from BF16 or FP32 logits without materializing `[B, V]` probability tensors,
-     with ZERO shared-memory atomics and minimal SMEM footprint for max occupancy.
+     with minimal SMEM footprint for max occupancy.
    - Pure `top_p_sample` (`has_top_k=False`):
      * Chunk-Accelerated Fused Dual-Pivot Rejection Sampling (exact for any
        distribution including flat Gaussian & 163,840-way uniform ties!).
@@ -34,10 +34,10 @@ Provides two core primitives compiled AOT via TVM-FFI (`--enable-tvm-ffi`):
        (`use_pdl=True`) across 148 SMs; `B >= 64` runs 1 single CTA/row launch
        (`threads=512`) with zero global workspace traffic.
    - Optional `top_k_top_p_sample` (`has_top_k=True`):
-     * Zero-atomic 8-pivot octary ladder (parallelized across all S CTAs on small
-       B!) narrows the exact k-th logit bracket by 9x per pass (<= 2 passes),
-       then collects & bitonic-sorts `<= 512` candidates in SMEM for instant
-       exact top-k + top-p sampling (with exact dual-pivot fallback for `k > 512`).
+     * 8-pivot octary ladder (parallelized across all S CTAs on small B!) narrows
+       the exact k-th logit bracket in ordered uint32 space, collecting & bitonic-
+       sorting `<= 512` candidates in SMEM for instant exact top-k + top-p sampling
+       (with rank-exact tie-bound + dual-pivot fallback for `k > 512` or large ties).
 """
 
 from __future__ import annotations
@@ -251,6 +251,52 @@ def _warp_max_i32(val: cutlass.Int32) -> cutlass.Int32:
 
 
 @cute.jit
+def _row_tensor_64(logits: cute.Tensor, row_id: cutlass.Int32, vec_size: cutlass.Constexpr[int]):
+    """64-bit byte-safe 1D row view of contiguous 2D `[B, V]` logits (avoids 32-bit B*V overflow)."""
+    V = logits.shape[1]
+    row_off = cute.assume(cutlass.Int64(row_id) * cutlass.Int64(V), divby=vec_size)
+    return cute.make_tensor(logits.iterator + row_off, cute.make_layout((V,), stride=(1,)))
+
+
+@cute.jit
+def _f32_to_ordered_u32(val: cutlass.Float32) -> cutlass.Uint32:
+    """Monotone order-preserving mapping from finite FP32 (with -0.0 -> +0.0) to Uint32."""
+    bits = _f32_to_u32(val + cutlass.Float32(0.0))
+    sign_bit = bits & cutlass.Uint32(0x80000000)
+    mask = cutlass.Uint32(0xFFFFFFFF) if sign_bit != cutlass.Uint32(0) else cutlass.Uint32(0x80000000)
+    return bits ^ mask
+
+
+@cute.jit
+def _ordered_u32_to_f32(ord_bits: cutlass.Uint32) -> cutlass.Float32:
+    """Inverse of `_f32_to_ordered_u32`."""
+    sign_bit = ord_bits & cutlass.Uint32(0x80000000)
+    mask = cutlass.Uint32(0x80000000) if sign_bit != cutlass.Uint32(0) else cutlass.Uint32(0xFFFFFFFF)
+    return _u32_to_f32(ord_bits ^ mask)
+
+
+@cute.jit
+def _warp_min_i32(val: cutlass.Int32) -> cutlass.Int32:
+    cur = val
+    for offset in cutlass.range_constexpr(5):
+        shift = 16 >> offset
+        other = cute.arch.shuffle_sync_bfly(cur, offset=shift)
+        cur = other if other < cur else cur
+    return cur
+
+
+@cute.jit
+def _warp_inclusive_scan_i32(val: cutlass.Int32, lane: cutlass.Int32) -> cutlass.Int32:
+    cur = val
+    for step in cutlass.range_constexpr(5):
+        d = 1 << step
+        other = cute.arch.shuffle_sync_up(cur, offset=d)
+        if lane >= cutlass.Int32(d):
+            cur = cur + other
+    return cur
+
+
+@cute.jit
 def _warp_inclusive_scan_f32(val: cutlass.Float32, lane: cutlass.Int32) -> cutlass.Float32:
     cur = val
     for step in cutlass.range_constexpr(5):
@@ -367,7 +413,7 @@ class ArgmaxSampleSm100:
                     splits = cutlass.Int32(1)
 
             self.kernel(logits, out_tokens, ws_partials, ws_counters, splits).launch(
-                grid=(splits, B, 1),
+                grid=(B, splits, 1),
                 block=(self.threads, 1, 1),
                 stream=stream,
                 use_pdl=self.use_pdl,
@@ -392,7 +438,7 @@ class ArgmaxSampleSm100:
         s_flag = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1,)), byte_alignment=4)
 
         tidx, _, _ = cute.arch.thread_idx()
-        split_id, row_id, _ = cute.arch.block_idx()
+        row_id, split_id, _ = cute.arch.block_idx()
         lane = tidx & cutlass.Int32(31)
         wid = tidx >> cutlass.Int32(5)
 
@@ -401,7 +447,7 @@ class ArgmaxSampleSm100:
 
         if cutlass.const_expr(self.is_bf16):
             # Reinterpret bf16 row as uint32 (packed bf16x2) for native SIMD max.bf16x2!
-            u32_row = cute.recast_tensor(logits[row_id, None], cutlass.Uint32)
+            u32_row = cute.recast_tensor(_row_tensor_64(logits, row_id, self.vec_size), cutlass.Uint32)
             gRow = cute.zipped_divide(u32_row, (4,))  # 4 x uint32 = 128 bits = 8 bf16
             n_vecs = cute.size(gRow, mode=[1])
 
@@ -502,7 +548,7 @@ class ArgmaxSampleSm100:
                             best_idx = base + cutlass.Int32(2 * k + 1)
                 v = v + cutlass.Int32(self.threads)
         else:
-            gRow = cute.zipped_divide(logits[row_id, None], (4,))
+            gRow = cute.zipped_divide(_row_tensor_64(logits, row_id, self.vec_size), (4,))
             n_vecs = cute.size(gRow, mode=[1])
 
             vecs_per_split = (n_vecs + splits - cutlass.Int32(1)) // splits
@@ -637,7 +683,7 @@ class ArgmaxSampleSm100:
 
 
 class TopPSampleSm100:
-    """Zero-atomic fused NaN-safe top-p (and optional top-k + top-p) sampler on SM100/SM103."""
+    """Fused NaN-safe top-p (and optional top-k + top-p) sampler on SM100/SM103."""
 
     def __init__(
         self,
@@ -650,6 +696,14 @@ class TopPSampleSm100:
         target_ctas: int = TOPP_SPLIT_TARGET_CTAS,
         use_pdl: bool = True,
     ) -> None:
+        if split_threshold < 1 or split_threshold > TOPP_SPLIT_THRESHOLD:
+            raise ValueError(
+                f"split_threshold={split_threshold} must be in [1, {TOPP_SPLIT_THRESHOLD}]"
+            )
+        if max_splits < 1 or max_splits > TOPP_SPLIT_MAX_SPLITS:
+            raise ValueError(f"max_splits={max_splits} must be in [1, {TOPP_SPLIT_MAX_SPLITS}]")
+        if threads % 32 != 0 or threads // 32 > 32:
+            raise ValueError(f"threads={threads} must be a multiple of 32 and <= 1024")
         self.elem_dtype = elem_dtype
         self.is_bf16 = elem_dtype is cutlass.BFloat16
         self.vec_size = vec_size
@@ -795,7 +849,7 @@ class TopPSampleSm100:
         gRow: cute.Tensor,
         v_start: cutlass.Int32,
         v_end: cutlass.Int32,
-        M: cutlass.Float32,
+        M_raw: cutlass.Float32,
         scale: cutlass.Float32,
         low_raw: cutlass.Float32,
         low_idx: cutlass.Int32,
@@ -812,6 +866,8 @@ class TopPSampleSm100:
         wid = tidx >> cutlass.Int32(5)
         rVec = cute.make_rmem_tensor((self.vec_size,), self.elem_dtype)
 
+        # Ensure all threads finish reading caller metadata from s_out_* before clearing.
+        cute.arch.sync_threads()
         if tidx == cutlass.Int32(0):
             s_out_i[0] = cutlass.Int32(-1)
             s_out_f[0] = cutlass.Float32(-float("inf"))
@@ -838,13 +894,17 @@ class TopPSampleSm100:
                     for kk in cutlass.range_constexpr(self.vec_size):
                         raw = cutlass.Float32(rVec[kk])
                         idx = base + cutlass.Int32(kk)
-                        if (raw > low_raw) or ((raw == low_raw) and (idx < low_idx)):
-                            t_mass = t_mass + cute.arch.exp2(raw * scale - M)
+                        if (raw > cutlass.Float32(-float("inf"))) and (
+                            (raw > low_raw) or ((raw == low_raw) and (idx < low_idx))
+                        ):
+                            t_mass = t_mass + cute.arch.exp2((raw - M_raw) * scale)
                             t_last_i = idx
                             t_last_r = raw
 
+            # Exact monotone exclusive warp prefix via shuffle_sync_up (no FP32 subtraction gap/overlap).
             w_incl = _warp_inclusive_scan_f32(t_mass, lane)
-            w_excl = w_incl - t_mass
+            w_prev = cute.arch.shuffle_sync_up(w_incl, offset=1)
+            w_excl = w_prev if lane > cutlass.Int32(0) else cutlass.Float32(0.0)
             if lane == cutlass.Int32(31):
                 s_warp_f[wid] = w_incl
 
@@ -866,8 +926,10 @@ class TopPSampleSm100:
             if wid == cutlass.Int32(0):
                 wv = s_warp_f[lane] if lane < cutlass.Int32(self.num_warps) else cutlass.Float32(0.0)
                 ws = _warp_inclusive_scan_f32(wv, lane)
+                ws_prev = cute.arch.shuffle_sync_up(ws, offset=1)
+                ws_excl = ws_prev if lane > cutlass.Int32(0) else cutlass.Float32(0.0)
                 if lane < cutlass.Int32(self.num_warps):
-                    s_warp_f[lane] = ws - wv
+                    s_warp_f[lane] = ws_excl
                 if lane == cutlass.Int32(self.num_warps - 1):
                     s_warp_f[self.num_warps] = ws
 
@@ -896,9 +958,38 @@ class TopPSampleSm100:
                 last_raw = tile_lr
 
             if (running + tile_total) > target_mass:
+                # Select the UNIQUE first thread whose monotone thr_incl crosses target_mass.
                 thr_excl = running + s_warp_f[wid] + w_excl
-                thr_incl = thr_excl + t_mass
-                if (thr_excl <= target_mass) and (thr_incl > target_mass) and (v < v_end):
+                thr_incl = running + s_warp_f[wid] + w_incl
+                is_hit = (v < v_end) and (t_last_i >= cutlass.Int32(0)) and (thr_incl > target_mass)
+                hit_mask = cute.arch.vote_ballot_sync(is_hit)
+                w_first_tid = cutlass.Int32(_MAX_I32)
+                if hit_mask != cutlass.Int32(0):
+                    rev = cute.arch.inline_ptx(
+                        "brev.b32 $0, $1;",
+                        write_only_types=[cutlass.Uint32],
+                        read_only_args=[cutlass.Uint32(hit_mask)],
+                    )
+                    fl = cute.arch.inline_ptx(
+                        "clz.b32 $0, $1;",
+                        write_only_types=[cutlass.Int32],
+                        read_only_args=[rev],
+                    )
+                    w_first_tid = wid * cutlass.Int32(32) + fl
+                cute.arch.sync_threads()
+                if lane == cutlass.Int32(0):
+                    s_warp_i[wid] = w_first_tid
+                cute.arch.sync_threads()
+
+                if wid == cutlass.Int32(0):
+                    wt = s_warp_i[lane] if lane < cutlass.Int32(self.num_warps) else cutlass.Int32(_MAX_I32)
+                    wt = _warp_min_i32(wt)
+                    if lane == cutlass.Int32(0):
+                        s_out_i[1] = wt
+                cute.arch.sync_threads()
+
+                win_tid = s_out_i[1]
+                if tidx == win_tid:
                     acc = thr_excl
                     picked = cutlass.Int32(-1)
                     picked_r = cutlass.Float32(-float("inf"))
@@ -906,20 +997,20 @@ class TopPSampleSm100:
                     for kk in cutlass.range_constexpr(self.vec_size):
                         raw = cutlass.Float32(rVec[kk])
                         idx = base + cutlass.Int32(kk)
-                        if (raw > low_raw) or ((raw == low_raw) and (idx < low_idx)):
-                            acc = acc + cute.arch.exp2(raw * scale - M)
+                        if (raw > cutlass.Float32(-float("inf"))) and (
+                            (raw > low_raw) or ((raw == low_raw) and (idx < low_idx))
+                        ):
+                            acc = acc + cute.arch.exp2((raw - M_raw) * scale)
                             if (picked < cutlass.Int32(0)) and (acc > target_mass):
                                 picked = idx
                                 picked_r = raw
-                    if picked >= cutlass.Int32(0):
-                        s_out_i[0] = picked
-                        s_out_f[0] = picked_r
+                    s_out_i[0] = picked if picked >= cutlass.Int32(0) else t_last_i
+                    s_out_f[0] = picked_r if picked >= cutlass.Int32(0) else t_last_r
                 cute.arch.sync_threads()
-                if s_out_i[0] < cutlass.Int32(0):
-                    if tidx == cutlass.Int32(0):
-                        s_out_i[0] = last_idx
-                        s_out_f[0] = last_raw
-                    cute.arch.sync_threads()
+                if (tidx == cutlass.Int32(0)) and (s_out_i[0] < cutlass.Int32(0)):
+                    s_out_i[0] = last_idx
+                    s_out_f[0] = last_raw
+                cute.arch.sync_threads()
                 found = cutlass.Int32(1)
             else:
                 running = running + tile_total
@@ -983,15 +1074,19 @@ class TopPSampleSm100:
                 for kk in cutlass.range_constexpr(self.vec_size):
                     raw = cutlass.Float32(rVec0[kk])
                     idx = base0 + cutlass.Int32(kk)
-                    if (raw > low_raw) or ((raw == low_raw) and (idx < low_idx)):
-                        w_mass = w_mass + cute.arch.exp2(raw * scale - M)
+                    if (raw > cutlass.Float32(-float("inf"))) and (
+                        (raw > low_raw) or ((raw == low_raw) and (idx < low_idx))
+                    ):
+                        w_mass = w_mass + cute.arch.exp2((raw - M) * scale)
             if (vm1 >= low_raw) and (vm1 > cutlass.Float32(-float("inf"))):
                 base1 = v1 * cutlass.Int32(self.vec_size)
                 for kk in cutlass.range_constexpr(self.vec_size):
                     raw = cutlass.Float32(rVec1[kk])
                     idx = base1 + cutlass.Int32(kk)
-                    if (raw > low_raw) or ((raw == low_raw) and (idx < low_idx)):
-                        w_mass = w_mass + cute.arch.exp2(raw * scale - M)
+                    if (raw > cutlass.Float32(-float("inf"))) and (
+                        (raw > low_raw) or ((raw == low_raw) and (idx < low_idx))
+                    ):
+                        w_mass = w_mass + cute.arch.exp2((raw - M) * scale)
             v = v + cutlass.Int32(64)
 
         while v < w_end:
@@ -1004,8 +1099,10 @@ class TopPSampleSm100:
                 for kk in cutlass.range_constexpr(self.vec_size):
                     raw = cutlass.Float32(rVec0[kk])
                     idx = base0 + cutlass.Int32(kk)
-                    if (raw > low_raw) or ((raw == low_raw) and (idx < low_idx)):
-                        w_mass = w_mass + cute.arch.exp2(raw * scale - M)
+                    if (raw > cutlass.Float32(-float("inf"))) and (
+                        (raw > low_raw) or ((raw == low_raw) and (idx < low_idx))
+                    ):
+                        w_mass = w_mass + cute.arch.exp2((raw - M) * scale)
             v = v + cutlass.Int32(32)
 
         w_mass = _warp_sum_f32(w_mass)
@@ -1074,7 +1171,7 @@ class TopPSampleSm100:
         m1 = cutlass.Float32(0.0)
 
         if cutlass.const_expr(self.is_bf16):
-            u32_row = cute.recast_tensor(logits[row_id, None], cutlass.Uint32)
+            u32_row = cute.recast_tensor(_row_tensor_64(logits, row_id, self.vec_size), cutlass.Uint32)
             gRow = cute.zipped_divide(u32_row, (4,))
             r0 = cute.make_rmem_tensor((4,), cutlass.Uint32)
             r1 = cute.make_rmem_tensor((4,), cutlass.Uint32)
@@ -1107,7 +1204,7 @@ class TopPSampleSm100:
                             if raw_lo >= piv0_raw:
                                 idx_lo = base + cutlass.Int32(2 * kk)
                                 if (raw_lo > piv0_raw) or (idx_lo < piv0_idx):
-                                    e = cute.arch.exp2(raw_lo * scale - M)
+                                    e = cute.arch.exp2((raw_lo - M) * scale)
                                     m0 = m0 + e
                                     if raw_lo > piv1_raw:
                                         m1 = m1 + e
@@ -1115,7 +1212,7 @@ class TopPSampleSm100:
                             if raw_hi >= piv0_raw:
                                 idx_hi = base + cutlass.Int32(2 * kk + 1)
                                 if (raw_hi > piv0_raw) or (idx_hi < piv0_idx):
-                                    e = cute.arch.exp2(raw_hi * scale - M)
+                                    e = cute.arch.exp2((raw_hi - M) * scale)
                                     m0 = m0 + e
                                     if raw_hi > piv1_raw:
                                         m1 = m1 + e
@@ -1126,7 +1223,7 @@ class TopPSampleSm100:
                             if raw_lo >= piv0_raw:
                                 idx_lo = base + cutlass.Int32(2 * kk)
                                 if (raw_lo > piv0_raw) or (idx_lo < piv0_idx):
-                                    e = cute.arch.exp2(raw_lo * scale - M)
+                                    e = cute.arch.exp2((raw_lo - M) * scale)
                                     m0 = m0 + e
                                     if raw_lo > piv1_raw:
                                         m1 = m1 + e
@@ -1134,7 +1231,7 @@ class TopPSampleSm100:
                             if raw_hi >= piv0_raw:
                                 idx_hi = base + cutlass.Int32(2 * kk + 1)
                                 if (raw_hi > piv0_raw) or (idx_hi < piv0_idx):
-                                    e = cute.arch.exp2(raw_hi * scale - M)
+                                    e = cute.arch.exp2((raw_hi - M) * scale)
                                     m0 = m0 + e
                                     if raw_hi > piv1_raw:
                                         m1 = m1 + e
@@ -1145,7 +1242,7 @@ class TopPSampleSm100:
                             if raw_lo >= piv0_raw:
                                 idx_lo = base + cutlass.Int32(2 * kk)
                                 if (raw_lo > piv0_raw) or (idx_lo < piv0_idx):
-                                    e = cute.arch.exp2(raw_lo * scale - M)
+                                    e = cute.arch.exp2((raw_lo - M) * scale)
                                     m0 = m0 + e
                                     if raw_lo > piv1_raw:
                                         m1 = m1 + e
@@ -1153,7 +1250,7 @@ class TopPSampleSm100:
                             if raw_hi >= piv0_raw:
                                 idx_hi = base + cutlass.Int32(2 * kk + 1)
                                 if (raw_hi > piv0_raw) or (idx_hi < piv0_idx):
-                                    e = cute.arch.exp2(raw_hi * scale - M)
+                                    e = cute.arch.exp2((raw_hi - M) * scale)
                                     m0 = m0 + e
                                     if raw_hi > piv1_raw:
                                         m1 = m1 + e
@@ -1164,7 +1261,7 @@ class TopPSampleSm100:
                             if raw_lo >= piv0_raw:
                                 idx_lo = base + cutlass.Int32(2 * kk)
                                 if (raw_lo > piv0_raw) or (idx_lo < piv0_idx):
-                                    e = cute.arch.exp2(raw_lo * scale - M)
+                                    e = cute.arch.exp2((raw_lo - M) * scale)
                                     m0 = m0 + e
                                     if raw_lo > piv1_raw:
                                         m1 = m1 + e
@@ -1172,7 +1269,7 @@ class TopPSampleSm100:
                             if raw_hi >= piv0_raw:
                                 idx_hi = base + cutlass.Int32(2 * kk + 1)
                                 if (raw_hi > piv0_raw) or (idx_hi < piv0_idx):
-                                    e = cute.arch.exp2(raw_hi * scale - M)
+                                    e = cute.arch.exp2((raw_hi - M) * scale)
                                     m0 = m0 + e
                                     if raw_hi > piv1_raw:
                                         m1 = m1 + e
@@ -1188,7 +1285,7 @@ class TopPSampleSm100:
                         if raw_lo >= piv0_raw:
                             idx_lo = base + cutlass.Int32(2 * kk)
                             if (raw_lo > piv0_raw) or (idx_lo < piv0_idx):
-                                e = cute.arch.exp2(raw_lo * scale - M)
+                                e = cute.arch.exp2((raw_lo - M) * scale)
                                 m0 = m0 + e
                                 if raw_lo > piv1_raw:
                                     m1 = m1 + e
@@ -1196,13 +1293,13 @@ class TopPSampleSm100:
                         if raw_hi >= piv0_raw:
                             idx_hi = base + cutlass.Int32(2 * kk + 1)
                             if (raw_hi > piv0_raw) or (idx_hi < piv0_idx):
-                                e = cute.arch.exp2(raw_hi * scale - M)
+                                e = cute.arch.exp2((raw_hi - M) * scale)
                                 m0 = m0 + e
                                 if raw_hi > piv1_raw:
                                     m1 = m1 + e
                 v = v + cutlass.Int32(self.threads)
         else:
-            gRow = cute.zipped_divide(logits[row_id, None], (4,))
+            gRow = cute.zipped_divide(_row_tensor_64(logits, row_id, self.vec_size), (4,))
             r0 = cute.make_rmem_tensor((4,), cutlass.Float32)
             r1 = cute.make_rmem_tensor((4,), cutlass.Float32)
             r2 = cute.make_rmem_tensor((4,), cutlass.Float32)
@@ -1234,7 +1331,7 @@ class TopPSampleSm100:
                             if raw >= piv0_raw:
                                 idx = base + cutlass.Int32(kk)
                                 if (raw > piv0_raw) or (idx < piv0_idx):
-                                    e = cute.arch.exp2(raw * scale - M)
+                                    e = cute.arch.exp2((raw - M) * scale)
                                     m0 = m0 + e
                                     if raw > piv1_raw:
                                         m1 = m1 + e
@@ -1245,7 +1342,7 @@ class TopPSampleSm100:
                             if raw >= piv0_raw:
                                 idx = base + cutlass.Int32(kk)
                                 if (raw > piv0_raw) or (idx < piv0_idx):
-                                    e = cute.arch.exp2(raw * scale - M)
+                                    e = cute.arch.exp2((raw - M) * scale)
                                     m0 = m0 + e
                                     if raw > piv1_raw:
                                         m1 = m1 + e
@@ -1256,7 +1353,7 @@ class TopPSampleSm100:
                             if raw >= piv0_raw:
                                 idx = base + cutlass.Int32(kk)
                                 if (raw > piv0_raw) or (idx < piv0_idx):
-                                    e = cute.arch.exp2(raw * scale - M)
+                                    e = cute.arch.exp2((raw - M) * scale)
                                     m0 = m0 + e
                                     if raw > piv1_raw:
                                         m1 = m1 + e
@@ -1267,7 +1364,7 @@ class TopPSampleSm100:
                             if raw >= piv0_raw:
                                 idx = base + cutlass.Int32(kk)
                                 if (raw > piv0_raw) or (idx < piv0_idx):
-                                    e = cute.arch.exp2(raw * scale - M)
+                                    e = cute.arch.exp2((raw - M) * scale)
                                     m0 = m0 + e
                                     if raw > piv1_raw:
                                         m1 = m1 + e
@@ -1283,7 +1380,7 @@ class TopPSampleSm100:
                         if raw >= piv0_raw:
                             idx = base + cutlass.Int32(kk)
                             if (raw > piv0_raw) or (idx < piv0_idx):
-                                e = cute.arch.exp2(raw * scale - M)
+                                e = cute.arch.exp2((raw - M) * scale)
                                 m0 = m0 + e
                                 if raw > piv1_raw:
                                     m1 = m1 + e
@@ -1361,7 +1458,7 @@ class TopPSampleSm100:
         rnd = start_round
 
         while (accepted == cutlass.Int32(0)) and (rnd < cutlass.Int32(32)):
-            u_r = _next_u01(u0_bits, rnd)
+            u_r = _u32_to_f32(u0_bits) if rnd == cutlass.Int32(0) else _next_u01(u0_bits, rnd)
             self._sample_active_full_row_fast(
                 gRow, n_vecs, M, scale, low_raw, low_idx, u_r,
                 s_warp_f, s_warp_i, s_warp_f2, s_out_i, s_out_f, tidx,
@@ -1374,6 +1471,8 @@ class TopPSampleSm100:
                 accepted = cutlass.Int32(1)
             else:
                 piv1_raw = cutlass.Float32(0.5) * (c_raw + high_raw)
+                if c_raw >= high_raw:
+                    piv1_raw = c_raw
                 self._dual_pivot_verify_full_row(
                     logits, row_id, n_vecs, M, scale, c_raw, c_idx, piv1_raw,
                     s_warp_f, s_warp_f2, s_out_f, tidx,
@@ -1435,13 +1534,13 @@ class TopPSampleSm100:
             u = u_max
         u0_bits = _f32_to_u32(u)
 
-        is_greedy = (temp <= cutlass.Float32(0.0)) or (p_val <= cutlass.Float32(0.0))
-        scale = cutlass.Float32(_LOG2E) / temp if temp > cutlass.Float32(0.0) else cutlass.Float32(1.0)
+        is_greedy = (not (temp > cutlass.Float32(0.0))) or (not (p_val > cutlass.Float32(0.0)))
+        scale = cutlass.Float32(_LOG2E) / temp if temp > cutlass.Float32(0.0) else cutlass.Float32(0.0)
 
-        gRow = cute.zipped_divide(logits[row_id, None], (self.vec_size,))
+        gRow = cute.zipped_divide(_row_tensor_64(logits, row_id, self.vec_size), (self.vec_size,))
         n_vecs = cute.size(gRow, mode=[1])
 
-        # Pass 1: Warp-partitioned online exp2 softmax (16 contiguous chunks, ZERO inner barriers!)
+        # Pass 1: Warp-partitioned online exp2 softmax tracking bit-exact M_raw = max(raw).
         vecs_per_warp = (n_vecs + cutlass.Int32(self.num_warps - 1)) // cutlass.Int32(self.num_warps)
         w_start = wid * vecs_per_warp
         w_end = w_start + vecs_per_warp
@@ -1465,10 +1564,9 @@ class TopPSampleSm100:
             for kk in cutlass.range_constexpr(self.vec_size):
                 raw = cutlass.Float32(rVec[kk])
                 if raw > cutlass.Float32(-float("inf")):
-                    yv = raw * scale
-                    yVec[kk] = yv
-                    if yv > v_max:
-                        v_max = yv
+                    yVec[kk] = raw
+                    if raw > v_max:
+                        v_max = raw
                         v_idx = base + cutlass.Int32(kk)
                 else:
                     yVec[kk] = cutlass.Float32(-float("inf"))
@@ -1476,21 +1574,21 @@ class TopPSampleSm100:
             if v_max > cutlass.Float32(-float("inf")):
                 if v_max > m_loc:
                     if m_loc > cutlass.Float32(-float("inf")):
-                        z_loc = z_loc * cute.arch.exp2(m_loc - v_max)
+                        z_loc = z_loc * cute.arch.exp2((m_loc - v_max) * scale)
                     m_loc = v_max
                     idx_loc = v_idx
                 if not is_greedy:
                     if m_loc < cutlass.Float32(float("inf")):
                         for kk in cutlass.range_constexpr(self.vec_size):
-                            yv = yVec[kk]
-                            if yv > cutlass.Float32(-float("inf")):
-                                z_loc = z_loc + cute.arch.exp2(yv - m_loc)
+                            rv = yVec[kk]
+                            if rv > cutlass.Float32(-float("inf")):
+                                z_loc = z_loc + cute.arch.exp2((rv - m_loc) * scale)
             v = v + cutlass.Int32(32)
 
         p64 = _warp_max_u64(_pack_val_idx(m_loc, idx_loc))
         m_w = _unpack_val(p64)
         z_scaled = (
-            z_loc * cute.arch.exp2(m_loc - m_w)
+            z_loc * cute.arch.exp2((m_loc - m_w) * scale)
             if (m_loc > cutlass.Float32(-float("inf"))) and (m_w < cutlass.Float32(float("inf")))
             else cutlass.Float32(0.0)
         )
@@ -1510,7 +1608,7 @@ class TopPSampleSm100:
             wm = s_warp_m[lane] if lane < cutlass.Int32(self.num_warps) else cutlass.Float32(-float("inf"))
             wz = s_warp_z[lane] if lane < cutlass.Int32(self.num_warps) else cutlass.Float32(0.0)
             chunk_m = (
-                wz * cute.arch.exp2(wm - M_g)
+                wz * cute.arch.exp2((wm - M_g) * scale)
                 if (lane < cutlass.Int32(self.num_warps))
                 and (wm > cutlass.Float32(-float("inf")))
                 and (M_g < cutlass.Float32(float("inf")))
@@ -1577,8 +1675,10 @@ class TopPSampleSm100:
                     out_tokens[row_id] = c_idx if c_idx >= cutlass.Int32(0) else argmax_idx
             else:
                 P_target = p_val * Z
-                M_raw = M / scale
+                M_raw = M
                 piv1_raw = cutlass.Float32(0.5) * (c_raw + M_raw)
+                if c_raw >= M_raw:
+                    piv1_raw = c_raw
                 self._dual_pivot_verify_full_row(
                     logits, row_id, n_vecs, M, scale, c_raw, c_idx, piv1_raw,
                     s_warp_z, s_warp_f2, s_out_f, tidx,
@@ -1648,10 +1748,10 @@ class TopPSampleSm100:
         if u > u_max:
             u = u_max
 
-        is_greedy = (temp <= cutlass.Float32(0.0)) or (p_val <= cutlass.Float32(0.0))
-        scale = cutlass.Float32(_LOG2E) / temp if temp > cutlass.Float32(0.0) else cutlass.Float32(1.0)
+        is_greedy = (not (temp > cutlass.Float32(0.0))) or (not (p_val > cutlass.Float32(0.0)))
+        scale = cutlass.Float32(_LOG2E) / temp if temp > cutlass.Float32(0.0) else cutlass.Float32(0.0)
 
-        gRow = cute.zipped_divide(logits[row_id, None], (self.vec_size,))
+        gRow = cute.zipped_divide(_row_tensor_64(logits, row_id, self.vec_size), (self.vec_size,))
         n_vecs = cute.size(gRow, mode=[1])
 
         vecs_per_split = (n_vecs + splits - cutlass.Int32(1)) // splits
@@ -1677,10 +1777,9 @@ class TopPSampleSm100:
             for kk in cutlass.range_constexpr(self.vec_size):
                 raw = cutlass.Float32(rVec[kk])
                 if raw > cutlass.Float32(-float("inf")):
-                    yv = raw * scale
-                    yVec[kk] = yv
-                    if yv > v_max:
-                        v_max = yv
+                    yVec[kk] = raw
+                    if raw > v_max:
+                        v_max = raw
                         v_idx = base + cutlass.Int32(kk)
                 else:
                     yVec[kk] = cutlass.Float32(-float("inf"))
@@ -1688,15 +1787,15 @@ class TopPSampleSm100:
             if v_max > cutlass.Float32(-float("inf")):
                 if v_max > m_loc:
                     if m_loc > cutlass.Float32(-float("inf")):
-                        z_loc = z_loc * cute.arch.exp2(m_loc - v_max)
+                        z_loc = z_loc * cute.arch.exp2((m_loc - v_max) * scale)
                     m_loc = v_max
                     idx_loc = v_idx
                 if not is_greedy:
                     if m_loc < cutlass.Float32(float("inf")):
                         for kk in cutlass.range_constexpr(self.vec_size):
-                            yv = yVec[kk]
-                            if yv > cutlass.Float32(-float("inf")):
-                                z_loc = z_loc + cute.arch.exp2(yv - m_loc)
+                            rv = yVec[kk]
+                            if rv > cutlass.Float32(-float("inf")):
+                                z_loc = z_loc + cute.arch.exp2((rv - m_loc) * scale)
             v = v + cutlass.Int32(self.threads)
 
         p64 = _warp_max_u64(_pack_val_idx(m_loc, idx_loc))
@@ -1716,7 +1815,7 @@ class TopPSampleSm100:
         idx_s = _unpack_idx(slice_p64)
 
         z_scaled = (
-            z_loc * cute.arch.exp2(m_loc - m_s)
+            z_loc * cute.arch.exp2((m_loc - m_s) * scale)
             if (m_loc > cutlass.Float32(-float("inf"))) and (m_s < cutlass.Float32(float("inf")))
             else cutlass.Float32(0.0)
         )
@@ -1789,7 +1888,7 @@ class TopPSampleSm100:
                             scope="gpu",
                         )
                         if ms0 > cutlass.Float32(-float("inf")):
-                            z_lo = zs0 * cute.arch.exp2(ms0 - M_g)
+                            z_lo = zs0 * cute.arch.exp2((ms0 - M_g) * scale)
                     s1 = lane + cutlass.Int32(32)
                     if s1 < splits:
                         slot1 = row_id * splits + s1
@@ -1806,7 +1905,7 @@ class TopPSampleSm100:
                             scope="gpu",
                         )
                         if ms1 > cutlass.Float32(-float("inf")):
-                            z_hi = zs1 * cute.arch.exp2(ms1 - M_g)
+                            z_hi = zs1 * cute.arch.exp2((ms1 - M_g) * scale)
 
                 cdf_lo = _warp_inclusive_scan_f32(z_lo, lane)
                 tot_lo = cute.arch.shuffle_sync(cdf_lo, cutlass.Int32(31))
@@ -1859,7 +1958,7 @@ class TopPSampleSm100:
                         or ((cutlass.Float32(1.0) >= (p_val * Z_g)) and (p_val < cutlass.Float32(1.0)))
                     )
                     ws_f32[cutlass.Int32(_WS_F32_META_M) + row_id] = M_g
-                    ws_f32[cutlass.Int32(_WS_F32_META_MRAW) + row_id] = M_g / scale
+                    ws_f32[cutlass.Int32(_WS_F32_META_MRAW) + row_id] = M_g
                     ws_f32[cutlass.Int32(_WS_F32_META_Z) + row_id] = Z_g
                     ws_i32[cutlass.Int32(_WS_I32_META_ARGMAX) + row_id] = am_g
                     ws_counters[row_id] = cutlass.Int32(0)
@@ -1947,10 +2046,12 @@ class TopPSampleSm100:
 
             temp = temperatures[row_id]
             p_val = top_p[row_id]
-            scale = cutlass.Float32(_LOG2E) / temp
+            scale = cutlass.Float32(_LOG2E) / temp if temp > cutlass.Float32(0.0) else cutlass.Float32(0.0)
             piv1_raw = cutlass.Float32(0.5) * (c_raw + M_raw)
+            if c_raw >= M_raw:
+                piv1_raw = c_raw
 
-            gRow = cute.zipped_divide(logits[row_id, None], (self.vec_size,))
+            gRow = cute.zipped_divide(_row_tensor_64(logits, row_id, self.vec_size), (self.vec_size,))
             n_vecs = cute.size(gRow, mode=[1])
 
             vecs_per_split = (n_vecs + splits - cutlass.Int32(1)) // splits
@@ -2046,7 +2147,7 @@ class TopPSampleSm100:
             cute.arch.griddepcontrol_launch_dependents()
 
     # -----------------------------------------------------------------------
-    # Path C: Fast 8-Pivot Octary Top-K + Top-P (zero SMEM atomics, max 2 passes!)
+    # Path C: Fast 8-Pivot Octary Top-K + Top-P (ordered-u32 exact fallback)
     # -----------------------------------------------------------------------
 
     @cute.jit
@@ -2094,10 +2195,10 @@ class TopPSampleSm100:
             for kk in cutlass.range_constexpr(1, self.vec_size):
                 vm0 = _fmax_nan_safe(vm0, cutlass.Float32(rVec0[kk]))
                 vm1 = _fmax_nan_safe(vm1, cutlass.Float32(rVec1[kk]))
-            if vm0 >= p7:
+            if (vm0 >= p7) and (vm0 > cutlass.Float32(-float("inf"))):
                 for kk in cutlass.range_constexpr(self.vec_size):
                     raw = cutlass.Float32(rVec0[kk])
-                    if raw >= p7:
+                    if (raw >= p7) and (raw > cutlass.Float32(-float("inf"))):
                         c7 = c7 + cutlass.Int32(1)
                         if raw >= p6:
                             c6 = c6 + cutlass.Int32(1)
@@ -2113,10 +2214,10 @@ class TopPSampleSm100:
                                                 c1 = c1 + cutlass.Int32(1)
                                                 if raw >= p0:
                                                     c0 = c0 + cutlass.Int32(1)
-            if vm1 >= p7:
+            if (vm1 >= p7) and (vm1 > cutlass.Float32(-float("inf"))):
                 for kk in cutlass.range_constexpr(self.vec_size):
                     raw = cutlass.Float32(rVec1[kk])
-                    if raw >= p7:
+                    if (raw >= p7) and (raw > cutlass.Float32(-float("inf"))):
                         c7 = c7 + cutlass.Int32(1)
                         if raw >= p6:
                             c6 = c6 + cutlass.Int32(1)
@@ -2139,10 +2240,10 @@ class TopPSampleSm100:
             vm0 = cutlass.Float32(rVec0[0])
             for kk in cutlass.range_constexpr(1, self.vec_size):
                 vm0 = _fmax_nan_safe(vm0, cutlass.Float32(rVec0[kk]))
-            if vm0 >= p7:
+            if (vm0 >= p7) and (vm0 > cutlass.Float32(-float("inf"))):
                 for kk in cutlass.range_constexpr(self.vec_size):
                     raw = cutlass.Float32(rVec0[kk])
-                    if raw >= p7:
+                    if (raw >= p7) and (raw > cutlass.Float32(-float("inf"))):
                         c7 = c7 + cutlass.Int32(1)
                         if raw >= p6:
                             c6 = c6 + cutlass.Int32(1)
@@ -2187,13 +2288,126 @@ class TopPSampleSm100:
         cute.arch.sync_threads()
 
     @cute.jit
+    def _find_kth_tie_idx_bound(
+        self,
+        gRow: cute.Tensor,
+        n_vecs: cutlass.Int32,
+        tau_k: cutlass.Float32,
+        rem_k: cutlass.Int32,
+        s_warp_i: cute.Tensor,
+        s_out_i: cute.Tensor,
+        tidx: cutlass.Int32,
+    ) -> cutlass.Int32:
+        """Return `kth_idx + 1` where `kth_idx` is the `rem_k`-th (1-based) token with `raw == tau_k`."""
+        lane = tidx & cutlass.Int32(31)
+        wid = tidx >> cutlass.Int32(5)
+        vecs_per_warp = (n_vecs + cutlass.Int32(self.num_warps - 1)) // cutlass.Int32(self.num_warps)
+        w_start = wid * vecs_per_warp
+        w_end = w_start + vecs_per_warp
+        if w_end > n_vecs:
+            w_end = n_vecs
+
+        rVec = cute.make_rmem_tensor((self.vec_size,), self.elem_dtype)
+        w_cnt = cutlass.Int32(0)
+        v = w_start + lane
+        while v < w_end:
+            cute.autovec_copy(gRow[None, v], rVec)
+            for kk in cutlass.range_constexpr(self.vec_size):
+                if cutlass.Float32(rVec[kk]) == tau_k:
+                    w_cnt = w_cnt + cutlass.Int32(1)
+            v = v + cutlass.Int32(32)
+        w_cnt = _warp_sum_i32(w_cnt)
+        if lane == cutlass.Int32(0):
+            s_warp_i[wid] = w_cnt
+        cute.arch.sync_threads()
+
+        if wid == cutlass.Int32(0):
+            wc = s_warp_i[lane] if lane < cutlass.Int32(self.num_warps) else cutlass.Int32(0)
+            cdf = _warp_inclusive_scan_i32(wc, lane)
+            w_win = cutlass.Int32(self.num_warps - 1)
+            mask = cute.arch.vote_ballot_sync((lane < cutlass.Int32(self.num_warps)) and (cdf >= rem_k))
+            if mask != cutlass.Int32(0):
+                rev = cute.arch.inline_ptx(
+                    "brev.b32 $0, $1;",
+                    write_only_types=[cutlass.Uint32],
+                    read_only_args=[cutlass.Uint32(mask)],
+                )
+                w_win = cute.arch.inline_ptx(
+                    "clz.b32 $0, $1;",
+                    write_only_types=[cutlass.Int32],
+                    read_only_args=[rev],
+                )
+            prev_c = cute.arch.shuffle_sync(cdf, w_win - cutlass.Int32(1)) if w_win > cutlass.Int32(0) else cutlass.Int32(0)
+            if lane == cutlass.Int32(0):
+                s_out_i[0] = cutlass.Int32(_MAX_I32)
+                s_out_i[1] = w_win
+                s_out_i[2] = rem_k - prev_c
+        cute.arch.sync_threads()
+
+        w_win = s_out_i[1]
+        target = s_out_i[2]
+        cw_s = w_win * vecs_per_warp
+        cw_e = cw_s + vecs_per_warp
+        if cw_e > n_vecs:
+            cw_e = n_vecs
+
+        running = cutlass.Int32(0)
+        found = cutlass.Int32(0)
+        tile = cw_s
+        while (tile < cw_e) and (found == cutlass.Int32(0)):
+            vt = tile + tidx
+            t_cnt = cutlass.Int32(0)
+            if vt < cw_e:
+                cute.autovec_copy(gRow[None, vt], rVec)
+                for kk in cutlass.range_constexpr(self.vec_size):
+                    if cutlass.Float32(rVec[kk]) == tau_k:
+                        t_cnt = t_cnt + cutlass.Int32(1)
+            w_incl = _warp_inclusive_scan_i32(t_cnt, lane)
+            w_prev = cute.arch.shuffle_sync_up(w_incl, offset=1)
+            w_excl = w_prev if lane > cutlass.Int32(0) else cutlass.Int32(0)
+            if lane == cutlass.Int32(31):
+                s_warp_i[wid] = w_incl
+            cute.arch.sync_threads()
+
+            if wid == cutlass.Int32(0):
+                wc = s_warp_i[lane] if lane < cutlass.Int32(self.num_warps) else cutlass.Int32(0)
+                ws = _warp_inclusive_scan_i32(wc, lane)
+                ws_prev = cute.arch.shuffle_sync_up(ws, offset=1)
+                ws_excl = ws_prev if lane > cutlass.Int32(0) else cutlass.Int32(0)
+                if lane < cutlass.Int32(self.num_warps):
+                    s_warp_i[lane] = ws_excl
+                if lane == cutlass.Int32(self.num_warps - 1):
+                    s_warp_i[self.num_warps] = ws
+            cute.arch.sync_threads()
+
+            tile_tot = s_warp_i[self.num_warps]
+            if (running + tile_tot) >= target:
+                thr_excl = running + s_warp_i[wid] + w_excl
+                thr_incl = running + s_warp_i[wid] + w_incl
+                if (thr_excl < target) and (thr_incl >= target) and (vt < cw_e):
+                    acc = thr_excl
+                    base = vt * cutlass.Int32(self.vec_size)
+                    for kk in cutlass.range_constexpr(self.vec_size):
+                        if cutlass.Float32(rVec[kk]) == tau_k:
+                            acc = acc + cutlass.Int32(1)
+                            if acc == target:
+                                s_out_i[0] = base + cutlass.Int32(kk) + cutlass.Int32(1)
+                cute.arch.sync_threads()
+                found = cutlass.Int32(1)
+            else:
+                running = running + tile_tot
+            tile = tile + cutlass.Int32(self.threads)
+
+        cute.arch.sync_threads()
+        return s_out_i[0]
+
+    @cute.jit
     def _finish_topk_from_piv0(
         self,
         logits: cute.Tensor,
         row_id: cutlass.Int32,
         gRow: cute.Tensor,
         n_vecs: cutlass.Int32,
-        M: cutlass.Float32,
         M_raw: cutlass.Float32,
         Z_full: cutlass.Float32,
         scale: cutlass.Float32,
@@ -2201,6 +2415,7 @@ class TopPSampleSm100:
         k_val: cutlass.Int32,
         u: cutlass.Float32,
         argmax_idx: cutlass.Int32,
+        round0_valid: cutlass.Int32,
         s_cand_val: cute.Tensor,
         s_cand_idx: cute.Tensor,
         s_warp_f: cute.Tensor,
@@ -2212,12 +2427,11 @@ class TopPSampleSm100:
         s_out_f: cute.Tensor,
         tidx: cutlass.Int32,
     ) -> cutlass.Int32:
-        """Given Round-0 8-pivot thresholds in s_piv_m[0..7] & counts in s_piv_c[0..7], resolve & sample."""
+        """Resolve exact top-k + top-p using Round-0 counts (if valid) + ordered-uint32 octary search."""
         lane = tidx & cutlass.Int32(31)
         wid = tidx >> cutlass.Int32(5)
         u0_bits = _f32_to_u32(u)
         V_total = n_vecs * cutlass.Int32(self.vec_size)
-        inv_s = cutlass.Float32(1.0) / scale
 
         res_tok = argmax_idx
         done = cutlass.Int32(0)
@@ -2225,52 +2439,99 @@ class TopPSampleSm100:
         if (k_val <= cutlass.Int32(0)) or (k_val >= V_total):
             if p_val >= cutlass.Float32(1.0):
                 self._sample_active_full_row_fast(
-                    gRow, n_vecs, M, scale,
+                    gRow, n_vecs, M_raw, scale,
                     cutlass.Float32(-float("inf")), cutlass.Int32(_MAX_I32), u,
                     s_warp_f, s_warp_i, s_warp_f2, s_out_i, s_out_f, tidx,
                 )
                 res_tok = s_out_i[0] if s_out_i[0] >= cutlass.Int32(0) else argmax_idx
             else:
                 res_tok = self._rejection_loop_from_bracket(
-                    logits, row_id, gRow, n_vecs, M, scale, p_val * Z_full, argmax_idx, u0_bits,
+                    logits, row_id, gRow, n_vecs, M_raw, scale, p_val * Z_full, argmax_idx, u0_bits,
                     cutlass.Float32(-float("inf")), cutlass.Int32(_MAX_I32), M_raw, cutlass.Int32(0),
                     s_warp_f, s_warp_f2, s_warp_i, s_out_i, s_out_f, tidx,
                 )
             done = cutlass.Int32(1)
 
         if done == cutlass.Int32(0):
-            # Up to 3 octary (8-pivot) refinement rounds to narrow [lo_r, hi_r] until <= 512 elements!
-            # Round 0 counts are ALREADY in s_piv_c[0..7] and pivots in s_piv_m[0..7]!
-            lo_r = M_raw - cutlass.Float32(100.0) * inv_s
-            hi_r = M_raw
+            # Ordered-uint32 exact octary search:
+            # 0x00800000 = -FLT_MAX (smallest finite FP32), hi_u = ordered(M_raw).
+            lo_u = cutlass.Uint32(0x00800000)
+            hi_u = _f32_to_ordered_u32(M_raw)
             found_fast = cutlass.Int32(0)
             fast_thresh = M_raw
-            oct_it = cutlass.Int32(0)
 
-            while (found_fast == cutlass.Int32(0)) and (oct_it < cutlass.Int32(4)):
-                if oct_it > cutlass.Int32(0):
-                    # 8 linearly spaced pivots inside (lo_r, hi_r) (descending p0 > p1 > ... > p7)
-                    step = (hi_r - lo_r) * cutlass.Float32(1.0 / 9.0)
-                    p0 = hi_r - step * cutlass.Float32(1.0)
-                    p1 = hi_r - step * cutlass.Float32(2.0)
-                    p2 = hi_r - step * cutlass.Float32(3.0)
-                    p3 = hi_r - step * cutlass.Float32(4.0)
-                    p4 = hi_r - step * cutlass.Float32(5.0)
-                    p5 = hi_r - step * cutlass.Float32(6.0)
-                    p6 = hi_r - step * cutlass.Float32(7.0)
-                    p7 = hi_r - step * cutlass.Float32(8.0)
-                    if tidx == cutlass.Int32(0):
-                        s_piv_m[0] = p0
-                        s_piv_m[1] = p1
-                        s_piv_m[2] = p2
-                        s_piv_m[3] = p3
-                        s_piv_m[4] = p4
-                        s_piv_m[5] = p5
-                        s_piv_m[6] = p6
-                        s_piv_m[7] = p7
-                    self._count_8_pivots_slice(
-                        gRow, cutlass.Int32(0), n_vecs, p0, p1, p2, p3, p4, p5, p6, p7, s_piv_c, tidx
-                    )
+            # Consume Round-0 heuristic 8-pivot counts if caller ran them.
+            if round0_valid != cutlass.Int32(0):
+                if tidx == cutlass.Int32(0):
+                    sel_j = cutlass.Int32(-1)
+                    for j in cutlass.range_constexpr(8):
+                        if (sel_j < cutlass.Int32(0)) and (s_piv_c[j] >= k_val):
+                            sel_j = cutlass.Int32(j)
+                    if (sel_j >= cutlass.Int32(0)) and (s_piv_c[sel_j] <= cutlass.Int32(TOPP_MAX_TOPK_SMEM)):
+                        s_out_i[0] = cutlass.Int32(1)
+                        s_out_f[0] = s_piv_m[sel_j]
+                    else:
+                        s_out_i[0] = cutlass.Int32(0)
+                        if sel_j == cutlass.Int32(0):
+                            pm = s_piv_m[0]
+                            s_out_i[1] = cutlass.Int32(_f32_to_ordered_u32(pm)) if pm > cutlass.Float32(-float("inf")) else cutlass.Int32(0x00800000)
+                            s_out_i[2] = cutlass.Int32(hi_u)
+                        elif sel_j > cutlass.Int32(0):
+                            pm_lo = s_piv_m[sel_j]
+                            pm_hi = s_piv_m[sel_j - cutlass.Int32(1)]
+                            s_out_i[1] = cutlass.Int32(_f32_to_ordered_u32(pm_lo)) if pm_lo > cutlass.Float32(-float("inf")) else cutlass.Int32(0x00800000)
+                            s_out_i[2] = cutlass.Int32(_f32_to_ordered_u32(pm_hi)) if pm_hi > cutlass.Float32(-float("inf")) else cutlass.Int32(hi_u)
+                        else:
+                            pm7 = s_piv_m[7]
+                            s_out_i[1] = cutlass.Int32(0x00800000)
+                            s_out_i[2] = cutlass.Int32(_f32_to_ordered_u32(pm7)) if pm7 > cutlass.Float32(-float("inf")) else cutlass.Int32(hi_u)
+                cute.arch.sync_threads()
+
+                if s_out_i[0] == cutlass.Int32(1):
+                    found_fast = cutlass.Int32(1)
+                    fast_thresh = s_out_f[0]
+                else:
+                    lo_u = cutlass.Uint32(s_out_i[1])
+                    hi_u = cutlass.Uint32(s_out_i[2])
+                    if lo_u > hi_u:
+                        lo_u = hi_u
+
+            # Exact ordered-uint32 octary refinement (9^10 > 2^32, guaranteed hi_u - lo_u <= 1).
+            oct_it = cutlass.Int32(0)
+            while (found_fast == cutlass.Int32(0)) and (hi_u > (lo_u + cutlass.Uint32(1))) and (oct_it < cutlass.Int32(11)):
+                span = hi_u - lo_u
+                step = span // cutlass.Uint32(9)
+                if step == cutlass.Uint32(0):
+                    step = cutlass.Uint32(1)
+                u0 = hi_u - step if (hi_u - lo_u) > step else lo_u
+                u1 = u0 - step if (u0 - lo_u) > step else lo_u
+                u2 = u1 - step if (u1 - lo_u) > step else lo_u
+                u3 = u2 - step if (u2 - lo_u) > step else lo_u
+                u4 = u3 - step if (u3 - lo_u) > step else lo_u
+                u5 = u4 - step if (u4 - lo_u) > step else lo_u
+                u6 = u5 - step if (u5 - lo_u) > step else lo_u
+                u7 = u6 - step if (u6 - lo_u) > step else lo_u
+
+                p0 = _ordered_u32_to_f32(u0)
+                p1 = _ordered_u32_to_f32(u1)
+                p2 = _ordered_u32_to_f32(u2)
+                p3 = _ordered_u32_to_f32(u3)
+                p4 = _ordered_u32_to_f32(u4)
+                p5 = _ordered_u32_to_f32(u5)
+                p6 = _ordered_u32_to_f32(u6)
+                p7 = _ordered_u32_to_f32(u7)
+                if tidx == cutlass.Int32(0):
+                    s_piv_m[0] = p0
+                    s_piv_m[1] = p1
+                    s_piv_m[2] = p2
+                    s_piv_m[3] = p3
+                    s_piv_m[4] = p4
+                    s_piv_m[5] = p5
+                    s_piv_m[6] = p6
+                    s_piv_m[7] = p7
+                self._count_8_pivots_slice(
+                    gRow, cutlass.Int32(0), n_vecs, p0, p1, p2, p3, p4, p5, p6, p7, s_piv_c, tidx
+                )
 
                 if tidx == cutlass.Int32(0):
                     sel_j = cutlass.Int32(-1)
@@ -2283,24 +2544,43 @@ class TopPSampleSm100:
                     else:
                         s_out_i[0] = cutlass.Int32(0)
                         if sel_j == cutlass.Int32(0):
-                            s_out_f[0] = s_piv_m[0]
-                            s_out_f[1] = hi_r
+                            s_out_i[1] = cutlass.Int32(u0)
+                            s_out_i[2] = cutlass.Int32(hi_u)
                         elif sel_j > cutlass.Int32(0):
-                            s_out_f[0] = s_piv_m[sel_j]
-                            s_out_f[1] = s_piv_m[sel_j - cutlass.Int32(1)]
+                            # Pick u[sel_j]..u[sel_j - 1]
+                            new_lo = u7
+                            new_hi = u6
+                            if sel_j == cutlass.Int32(1):
+                                new_lo = u1
+                                new_hi = u0
+                            elif sel_j == cutlass.Int32(2):
+                                new_lo = u2
+                                new_hi = u1
+                            elif sel_j == cutlass.Int32(3):
+                                new_lo = u3
+                                new_hi = u2
+                            elif sel_j == cutlass.Int32(4):
+                                new_lo = u4
+                                new_hi = u3
+                            elif sel_j == cutlass.Int32(5):
+                                new_lo = u5
+                                new_hi = u4
+                            elif sel_j == cutlass.Int32(6):
+                                new_lo = u6
+                                new_hi = u5
+                            s_out_i[1] = cutlass.Int32(new_lo)
+                            s_out_i[2] = cutlass.Int32(new_hi)
                         else:
-                            s_out_f[0] = lo_r
-                            s_out_f[1] = s_piv_m[7]
+                            s_out_i[1] = cutlass.Int32(lo_u)
+                            s_out_i[2] = cutlass.Int32(u7)
                 cute.arch.sync_threads()
 
                 if s_out_i[0] == cutlass.Int32(1):
                     found_fast = cutlass.Int32(1)
                     fast_thresh = s_out_f[0]
                 else:
-                    lo_r = s_out_f[0]
-                    hi_r = s_out_f[1]
-                    if (hi_r - lo_r) <= cutlass.Float32(1e-6):
-                        oct_it = cutlass.Int32(4)
+                    lo_u = cutlass.Uint32(s_out_i[1])
+                    hi_u = cutlass.Uint32(s_out_i[2])
                 oct_it = oct_it + cutlass.Int32(1)
 
             rVec = cute.make_rmem_tensor((self.vec_size,), self.elem_dtype)
@@ -2316,11 +2596,11 @@ class TopPSampleSm100:
                     vm = cutlass.Float32(rVec[0])
                     for kk in cutlass.range_constexpr(1, self.vec_size):
                         vm = _fmax_nan_safe(vm, cutlass.Float32(rVec[kk]))
-                    if vm >= fast_thresh:
+                    if (vm >= fast_thresh) and (vm > cutlass.Float32(-float("inf"))):
                         base = v * cutlass.Int32(self.vec_size)
                         for kk in cutlass.range_constexpr(self.vec_size):
                             raw = cutlass.Float32(rVec[kk])
-                            if raw >= fast_thresh:
+                            if (raw >= fast_thresh) and (raw > cutlass.Float32(-float("inf"))):
                                 pos = cute.arch.atomic_add(s_out_i.iterator + cutlass.Int32(2), cutlass.Int32(1))
                                 if pos < cutlass.Int32(TOPP_MAX_TOPK_SMEM):
                                     s_cand_val[pos] = raw
@@ -2339,7 +2619,7 @@ class TopPSampleSm100:
                     z_tk = cutlass.Float32(0.0)
                     jj = cutlass.Int32(0)
                     while jj < eff_k:
-                        e_j = cute.arch.exp2(s_cand_val[jj] * scale - M)
+                        e_j = cute.arch.exp2((s_cand_val[jj] - M_raw) * scale)
                         s_cand_val[jj] = e_j
                         z_tk = z_tk + e_j
                         jj = jj + cutlass.Int32(1)
@@ -2369,47 +2649,99 @@ class TopPSampleSm100:
                 cute.arch.sync_threads()
                 res_tok = s_out_i[3]
             else:
-                # Large top_k (> 512) or exact tie at lo_r: compute Z_topk + Dual-Pivot Rejection Sampling!
-                z_gt = cutlass.Float32(0.0)
-                cnt_gt = cutlass.Int32(0)
+                # Exact bracket hi_u - lo_u <= 1: determine exact tau_k in {hi_r, lo_r} + exact tie bound.
+                lo_r = _ordered_u32_to_f32(lo_u)
+                hi_r = _ordered_u32_to_f32(hi_u)
+                z_gt_hi = cutlass.Float32(0.0)
+                c_gt_hi = cutlass.Int32(0)
+                c_eq_hi = cutlass.Int32(0)
+                c_eq_lo = cutlass.Int32(0)
                 v = tidx
                 while v < n_vecs:
                     cute.autovec_copy(gRow[None, v], rVec)
                     vm = cutlass.Float32(rVec[0])
                     for kk in cutlass.range_constexpr(1, self.vec_size):
                         vm = _fmax_nan_safe(vm, cutlass.Float32(rVec[kk]))
-                    if vm > lo_r:
+                    if (vm >= lo_r) and (vm > cutlass.Float32(-float("inf"))):
                         for kk in cutlass.range_constexpr(self.vec_size):
                             raw = cutlass.Float32(rVec[kk])
-                            if raw > lo_r:
-                                z_gt = z_gt + cute.arch.exp2(raw * scale - M)
-                                cnt_gt = cnt_gt + cutlass.Int32(1)
+                            if raw > hi_r:
+                                z_gt_hi = z_gt_hi + cute.arch.exp2((raw - M_raw) * scale)
+                                c_gt_hi = c_gt_hi + cutlass.Int32(1)
+                            elif raw == hi_r:
+                                c_eq_hi = c_eq_hi + cutlass.Int32(1)
+                            elif (raw == lo_r) and (raw > cutlass.Float32(-float("inf"))):
+                                c_eq_lo = c_eq_lo + cutlass.Int32(1)
                     v = v + cutlass.Int32(self.threads)
-                z_gt = _warp_sum_f32(z_gt)
-                cnt_gt = _warp_sum_i32(cnt_gt)
+
+                z_gt_hi = _warp_sum_f32(z_gt_hi)
+                c_gt_hi = _warp_sum_i32(c_gt_hi)
+                c_eq_hi = _warp_sum_i32(c_eq_hi)
+                c_eq_lo = _warp_sum_i32(c_eq_lo)
                 if lane == cutlass.Int32(0):
-                    s_warp_f[wid] = z_gt
-                    s_warp_i[wid] = cnt_gt
+                    s_warp_f[wid] = z_gt_hi
+                    s_piv_c[wid * cutlass.Int32(4) + cutlass.Int32(0)] = c_gt_hi
+                    s_piv_c[wid * cutlass.Int32(4) + cutlass.Int32(1)] = c_eq_hi
+                    s_piv_c[wid * cutlass.Int32(4) + cutlass.Int32(2)] = c_eq_lo
                 cute.arch.sync_threads()
+
                 if wid == cutlass.Int32(0):
                     wf = s_warp_f[lane] if lane < cutlass.Int32(self.num_warps) else cutlass.Float32(0.0)
-                    wc = s_warp_i[lane] if lane < cutlass.Int32(self.num_warps) else cutlass.Int32(0)
+                    w_gt = s_piv_c[lane * cutlass.Int32(4) + cutlass.Int32(0)] if lane < cutlass.Int32(self.num_warps) else cutlass.Int32(0)
+                    w_eh = s_piv_c[lane * cutlass.Int32(4) + cutlass.Int32(1)] if lane < cutlass.Int32(self.num_warps) else cutlass.Int32(0)
+                    w_el = s_piv_c[lane * cutlass.Int32(4) + cutlass.Int32(2)] if lane < cutlass.Int32(self.num_warps) else cutlass.Int32(0)
                     tf = _warp_sum_f32(wf)
-                    tc = _warp_sum_i32(wc)
+                    t_gt = _warp_sum_i32(w_gt)
+                    t_eh = _warp_sum_i32(w_eh)
+                    t_el = _warp_sum_i32(w_el)
                     if lane == cutlass.Int32(0):
                         s_out_f[2] = tf
-                        s_out_i[2] = tc
+                        s_out_i[0] = t_gt
+                        s_out_i[1] = t_eh
+                        s_out_i[2] = t_el
                 cute.arch.sync_threads()
-                z_eff = s_out_f[2]
-                c_gt = s_out_i[2]
-                if c_gt < k_val:
-                    z_eff = z_eff + cutlass.Float32(k_val - c_gt) * cute.arch.exp2(lo_r * scale - M)
-                P_target = p_val * z_eff if p_val < cutlass.Float32(1.0) else (z_eff * cutlass.Float32(2.0))
-                res_tok = self._rejection_loop_from_bracket(
-                    logits, row_id, gRow, n_vecs, M, scale, P_target, argmax_idx, u0_bits,
-                    lo_r, cutlass.Int32(_MAX_I32), M_raw, cutlass.Int32(0),
-                    s_warp_f, s_warp_f2, s_warp_i, s_out_i, s_out_f, tidx,
-                )
+
+                t_z_gt_hi = s_out_f[2]
+                t_c_gt_hi = s_out_i[0]
+                t_c_eq_hi = s_out_i[1]
+                t_c_eq_lo = s_out_i[2]
+
+                tau_k = hi_r
+                c_gt = t_c_gt_hi
+                z_gt = t_z_gt_hi
+                c_eq = t_c_eq_hi
+                if (t_c_gt_hi + t_c_eq_hi) < k_val:
+                    tau_k = lo_r
+                    c_gt = t_c_gt_hi + t_c_eq_hi
+                    z_gt = t_z_gt_hi + cutlass.Float32(t_c_eq_hi) * cute.arch.exp2((hi_r - M_raw) * scale)
+                    c_eq = t_c_eq_lo
+
+                rem_k = k_val - c_gt
+                low_idx = cutlass.Int32(_MAX_I32)
+                take_eq = c_eq
+                if (rem_k > cutlass.Int32(0)) and (c_eq > rem_k):
+                    low_idx = self._find_kth_tie_idx_bound(
+                        gRow, n_vecs, tau_k, rem_k, s_warp_i, s_out_i, tidx
+                    )
+                    take_eq = rem_k
+                elif rem_k <= cutlass.Int32(0):
+                    low_idx = cutlass.Int32(-1)
+                    take_eq = cutlass.Int32(0)
+
+                z_eff = z_gt + cutlass.Float32(take_eq) * cute.arch.exp2((tau_k - M_raw) * scale)
+                if p_val >= cutlass.Float32(1.0):
+                    self._sample_active_full_row_fast(
+                        gRow, n_vecs, M_raw, scale, tau_k, low_idx, u,
+                        s_warp_f, s_warp_i, s_warp_f2, s_out_i, s_out_f, tidx,
+                    )
+                    res_tok = s_out_i[0] if s_out_i[0] >= cutlass.Int32(0) else argmax_idx
+                else:
+                    P_target = p_val * z_eff
+                    res_tok = self._rejection_loop_from_bracket(
+                        logits, row_id, gRow, n_vecs, M_raw, scale, P_target, argmax_idx, u0_bits,
+                        tau_k, low_idx, M_raw, cutlass.Int32(0),
+                        s_warp_f, s_warp_f2, s_warp_i, s_out_i, s_out_f, tidx,
+                    )
 
         return res_tok
 
@@ -2423,7 +2755,7 @@ class TopPSampleSm100:
         uniform_rand: cute.Tensor,
         out_tokens: cute.Tensor,
     ):
-        """1 CTA/row zero-atomic octary top-k + top-p sampler (B >= 64)."""
+        """1 CTA/row octary top-k + top-p sampler (B >= 64)."""
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
@@ -2453,13 +2785,18 @@ class TopPSampleSm100:
         if u > u_max:
             u = u_max
 
-        is_greedy = (temp <= cutlass.Float32(0.0)) or (p_val <= cutlass.Float32(0.0)) or (k_val == cutlass.Int32(1))
-        scale = cutlass.Float32(_LOG2E) / temp if temp > cutlass.Float32(0.0) else cutlass.Float32(1.0)
+        is_greedy = (
+            (not (temp > cutlass.Float32(0.0)))
+            or (not (p_val > cutlass.Float32(0.0)))
+            or (k_val == cutlass.Int32(1))
+        )
+        scale = cutlass.Float32(_LOG2E) / temp if temp > cutlass.Float32(0.0) else cutlass.Float32(0.0)
 
-        gRow = cute.zipped_divide(logits[row_id, None], (self.vec_size,))
+        gRow = cute.zipped_divide(_row_tensor_64(logits, row_id, self.vec_size), (self.vec_size,))
         n_vecs = cute.size(gRow, mode=[1])
         V_total = n_vecs * cutlass.Int32(self.vec_size)
-        skip_z = is_greedy or ((k_val > cutlass.Int32(1)) and (k_val < V_total))
+        has_topk = (k_val > cutlass.Int32(1)) and (k_val < V_total)
+        skip_z = is_greedy or has_topk
 
         m_loc = cutlass.Float32(-float("inf"))
         z_loc = cutlass.Float32(0.0)
@@ -2472,42 +2809,38 @@ class TopPSampleSm100:
             cute.autovec_copy(gRow[None, v], rVec)
             base = v * cutlass.Int32(self.vec_size)
             if skip_z:
-                # Active top-k doesn't need Z_full: skip 163,840 exp2 calls via fast vector-max filter!
                 vm = cutlass.Float32(rVec[0])
                 for kk in cutlass.range_constexpr(1, self.vec_size):
                     vm = _fmax_nan_safe(vm, cutlass.Float32(rVec[kk]))
-                if (vm > cutlass.Float32(-float("inf"))) and ((vm * scale) > m_loc):
+                if (vm > cutlass.Float32(-float("inf"))) and (vm > m_loc):
                     for kk in cutlass.range_constexpr(self.vec_size):
                         raw = cutlass.Float32(rVec[kk])
-                        if raw > cutlass.Float32(-float("inf")):
-                            yv = raw * scale
-                            if yv > m_loc:
-                                m_loc = yv
-                                idx_loc = base + cutlass.Int32(kk)
+                        if (raw > cutlass.Float32(-float("inf"))) and (raw > m_loc):
+                            m_loc = raw
+                            idx_loc = base + cutlass.Int32(kk)
             else:
                 v_max = cutlass.Float32(-float("inf"))
                 v_idx = cutlass.Int32(_MAX_I32)
                 for kk in cutlass.range_constexpr(self.vec_size):
                     raw = cutlass.Float32(rVec[kk])
                     if raw > cutlass.Float32(-float("inf")):
-                        yv = raw * scale
-                        yVec[kk] = yv
-                        if yv > v_max:
-                            v_max = yv
+                        yVec[kk] = raw
+                        if raw > v_max:
+                            v_max = raw
                             v_idx = base + cutlass.Int32(kk)
                     else:
                         yVec[kk] = cutlass.Float32(-float("inf"))
                 if v_max > cutlass.Float32(-float("inf")):
                     if v_max > m_loc:
                         if m_loc > cutlass.Float32(-float("inf")):
-                            z_loc = z_loc * cute.arch.exp2(m_loc - v_max)
+                            z_loc = z_loc * cute.arch.exp2((m_loc - v_max) * scale)
                         m_loc = v_max
                         idx_loc = v_idx
                     if m_loc < cutlass.Float32(float("inf")):
                         for kk in cutlass.range_constexpr(self.vec_size):
-                            yv = yVec[kk]
-                            if yv > cutlass.Float32(-float("inf")):
-                                z_loc = z_loc + cute.arch.exp2(yv - m_loc)
+                            rv = yVec[kk]
+                            if rv > cutlass.Float32(-float("inf")):
+                                z_loc = z_loc + cute.arch.exp2((rv - m_loc) * scale)
             v = v + cutlass.Int32(self.threads)
 
         p64 = _warp_max_u64(_pack_val_idx(m_loc, idx_loc))
@@ -2521,13 +2854,13 @@ class TopPSampleSm100:
                 s_warp_u64[0] = gp
         cute.arch.sync_threads()
         gp = s_warp_u64[0]
-        M = _unpack_val(gp)
+        M_raw = _unpack_val(gp)
         argmax_idx = _unpack_idx(gp)
 
-        early = is_greedy or (M == cutlass.Float32(-float("inf"))) or (M == cutlass.Float32(float("inf")))
+        early = is_greedy or (M_raw == cutlass.Float32(-float("inf"))) or (M_raw == cutlass.Float32(float("inf")))
         Z = cutlass.Float32(0.0)
         if (not early) and (not skip_z):
-            zs = z_loc * cute.arch.exp2(m_loc - M) if m_loc > cutlass.Float32(-float("inf")) else cutlass.Float32(0.0)
+            zs = z_loc * cute.arch.exp2((m_loc - M_raw) * scale) if m_loc > cutlass.Float32(-float("inf")) else cutlass.Float32(0.0)
             zw = _warp_sum_f32(zs)
             if lane == cutlass.Int32(0):
                 s_warp_f[wid] = zw
@@ -2544,31 +2877,34 @@ class TopPSampleSm100:
 
         if early:
             if tidx == cutlass.Int32(0):
-                out_tokens[row_id] = argmax_idx if M > cutlass.Float32(-float("inf")) else cutlass.Int32(0)
+                out_tokens[row_id] = argmax_idx if M_raw > cutlass.Float32(-float("inf")) else cutlass.Int32(0)
         else:
-            M_raw = M / scale
-            inv_s = cutlass.Float32(1.0) / scale
-            p0 = M_raw - cutlass.Float32(1.0) * inv_s
-            p1 = M_raw - cutlass.Float32(2.2) * inv_s
-            p2 = M_raw - cutlass.Float32(3.8) * inv_s
-            p3 = M_raw - cutlass.Float32(5.8) * inv_s
-            p4 = M_raw - cutlass.Float32(8.2) * inv_s
-            p5 = M_raw - cutlass.Float32(11.0) * inv_s
-            p6 = M_raw - cutlass.Float32(15.0) * inv_s
-            p7 = M_raw - cutlass.Float32(22.0) * inv_s
-            if tidx == cutlass.Int32(0):
-                s_piv_m[0] = p0
-                s_piv_m[1] = p1
-                s_piv_m[2] = p2
-                s_piv_m[3] = p3
-                s_piv_m[4] = p4
-                s_piv_m[5] = p5
-                s_piv_m[6] = p6
-                s_piv_m[7] = p7
-            self._count_8_pivots_slice(gRow, cutlass.Int32(0), n_vecs, p0, p1, p2, p3, p4, p5, p6, p7, s_piv_c, tidx)
+            round0_valid = cutlass.Int32(0)
+            if has_topk and (scale > cutlass.Float32(0.0)):
+                inv_s = cutlass.Float32(1.0) / scale
+                if inv_s < cutlass.Float32(1e35):
+                    p0 = M_raw - cutlass.Float32(1.0) * inv_s
+                    p1 = M_raw - cutlass.Float32(2.2) * inv_s
+                    p2 = M_raw - cutlass.Float32(3.8) * inv_s
+                    p3 = M_raw - cutlass.Float32(5.8) * inv_s
+                    p4 = M_raw - cutlass.Float32(8.2) * inv_s
+                    p5 = M_raw - cutlass.Float32(11.0) * inv_s
+                    p6 = M_raw - cutlass.Float32(15.0) * inv_s
+                    p7 = M_raw - cutlass.Float32(22.0) * inv_s
+                    if tidx == cutlass.Int32(0):
+                        s_piv_m[0] = p0
+                        s_piv_m[1] = p1
+                        s_piv_m[2] = p2
+                        s_piv_m[3] = p3
+                        s_piv_m[4] = p4
+                        s_piv_m[5] = p5
+                        s_piv_m[6] = p6
+                        s_piv_m[7] = p7
+                    self._count_8_pivots_slice(gRow, cutlass.Int32(0), n_vecs, p0, p1, p2, p3, p4, p5, p6, p7, s_piv_c, tidx)
+                    round0_valid = cutlass.Int32(1)
 
             res_tok = self._finish_topk_from_piv0(
-                logits, row_id, gRow, n_vecs, M, M_raw, Z, scale, p_val, k_val, u, argmax_idx,
+                logits, row_id, gRow, n_vecs, M_raw, Z, scale, p_val, k_val, u, argmax_idx, round0_valid,
                 s_cand_val, s_cand_idx, s_warp_f, s_warp_f2, s_warp_i, s_piv_c, s_piv_m,
                 s_out_i, s_out_f, tidx,
             )
@@ -2609,10 +2945,14 @@ class TopPSampleSm100:
         temp = temperatures[row_id]
         p_val = top_p[row_id]
         k_val = top_k[row_id]
-        is_greedy = (temp <= cutlass.Float32(0.0)) or (p_val <= cutlass.Float32(0.0)) or (k_val == cutlass.Int32(1))
-        scale = cutlass.Float32(_LOG2E) / temp if temp > cutlass.Float32(0.0) else cutlass.Float32(1.0)
+        is_greedy = (
+            (not (temp > cutlass.Float32(0.0)))
+            or (not (p_val > cutlass.Float32(0.0)))
+            or (k_val == cutlass.Int32(1))
+        )
+        scale = cutlass.Float32(_LOG2E) / temp if temp > cutlass.Float32(0.0) else cutlass.Float32(0.0)
 
-        gRow = cute.zipped_divide(logits[row_id, None], (self.vec_size,))
+        gRow = cute.zipped_divide(_row_tensor_64(logits, row_id, self.vec_size), (self.vec_size,))
         n_vecs = cute.size(gRow, mode=[1])
         V_total = n_vecs * cutlass.Int32(self.vec_size)
         skip_z = is_greedy or ((k_val > cutlass.Int32(1)) and (k_val < V_total))
@@ -2637,38 +2977,35 @@ class TopPSampleSm100:
                 vm = cutlass.Float32(rVec[0])
                 for kk in cutlass.range_constexpr(1, self.vec_size):
                     vm = _fmax_nan_safe(vm, cutlass.Float32(rVec[kk]))
-                if (vm > cutlass.Float32(-float("inf"))) and ((vm * scale) > m_loc):
+                if (vm > cutlass.Float32(-float("inf"))) and (vm > m_loc):
                     for kk in cutlass.range_constexpr(self.vec_size):
                         raw = cutlass.Float32(rVec[kk])
-                        if raw > cutlass.Float32(-float("inf")):
-                            yv = raw * scale
-                            if yv > m_loc:
-                                m_loc = yv
-                                idx_loc = base + cutlass.Int32(kk)
+                        if (raw > cutlass.Float32(-float("inf"))) and (raw > m_loc):
+                            m_loc = raw
+                            idx_loc = base + cutlass.Int32(kk)
             else:
                 v_max = cutlass.Float32(-float("inf"))
                 v_idx = cutlass.Int32(_MAX_I32)
                 for kk in cutlass.range_constexpr(self.vec_size):
                     raw = cutlass.Float32(rVec[kk])
                     if raw > cutlass.Float32(-float("inf")):
-                        yv = raw * scale
-                        yVec[kk] = yv
-                        if yv > v_max:
-                            v_max = yv
+                        yVec[kk] = raw
+                        if raw > v_max:
+                            v_max = raw
                             v_idx = base + cutlass.Int32(kk)
                     else:
                         yVec[kk] = cutlass.Float32(-float("inf"))
                 if v_max > cutlass.Float32(-float("inf")):
                     if v_max > m_loc:
                         if m_loc > cutlass.Float32(-float("inf")):
-                            z_loc = z_loc * cute.arch.exp2(m_loc - v_max)
+                            z_loc = z_loc * cute.arch.exp2((m_loc - v_max) * scale)
                         m_loc = v_max
                         idx_loc = v_idx
                     if m_loc < cutlass.Float32(float("inf")):
                         for kk in cutlass.range_constexpr(self.vec_size):
-                            yv = yVec[kk]
-                            if yv > cutlass.Float32(-float("inf")):
-                                z_loc = z_loc + cute.arch.exp2(yv - m_loc)
+                            rv = yVec[kk]
+                            if rv > cutlass.Float32(-float("inf")):
+                                z_loc = z_loc + cute.arch.exp2((rv - m_loc) * scale)
             v = v + cutlass.Int32(self.threads)
 
         p64 = _warp_max_u64(_pack_val_idx(m_loc, idx_loc))
@@ -2685,7 +3022,7 @@ class TopPSampleSm100:
         m_s = _unpack_val(sp64)
         idx_s = _unpack_idx(sp64)
 
-        zs = z_loc * cute.arch.exp2(m_loc - m_s) if (m_loc > cutlass.Float32(-float("inf"))) and (m_s < cutlass.Float32(float("inf"))) else cutlass.Float32(0.0)
+        zs = z_loc * cute.arch.exp2((m_loc - m_s) * scale) if (m_loc > cutlass.Float32(-float("inf"))) and (m_s < cutlass.Float32(float("inf"))) else cutlass.Float32(0.0)
         zw = _warp_sum_f32(zs)
         if lane == cutlass.Int32(0):
             s_warp_f[wid] = zw
@@ -2728,7 +3065,7 @@ class TopPSampleSm100:
                     ms = cute.arch.load(ws_f32.iterator + (cutlass.Int32(_WS_F32_SLICE_M) + slot), cutlass.Float32, sem="acquire", scope="gpu")
                     zs2 = cute.arch.load(ws_f32.iterator + (cutlass.Int32(_WS_F32_SLICE_Z) + slot), cutlass.Float32, sem="acquire", scope="gpu")
                     if ms > cutlass.Float32(-float("inf")):
-                        z_acc = z_acc + zs2 * cute.arch.exp2(ms - M_g)
+                        z_acc = z_acc + zs2 * cute.arch.exp2((ms - M_g) * scale)
                     si = si + cutlass.Int32(32)
             Z_g = _warp_sum_f32(z_acc)
             if lane == cutlass.Int32(0):
@@ -2739,7 +3076,7 @@ class TopPSampleSm100:
                     or ((not skip_z) and (cutlass.Float32(1.0) >= (p_val * Z_g)) and (p_val < cutlass.Float32(1.0)))
                 )
                 ws_f32[cutlass.Int32(_WS_F32_META_M) + row_id] = M_g
-                ws_f32[cutlass.Int32(_WS_F32_META_MRAW) + row_id] = M_g / scale
+                ws_f32[cutlass.Int32(_WS_F32_META_MRAW) + row_id] = M_g
                 ws_f32[cutlass.Int32(_WS_F32_META_Z) + row_id] = Z_g
                 ws_i32[cutlass.Int32(_WS_I32_META_ARGMAX) + row_id] = am_g
                 ws_counters[row_id] = cutlass.Int32(0)
@@ -2787,7 +3124,6 @@ class TopPSampleSm100:
             s_out_f = smem.allocate_tensor(cutlass.Float32, cute.make_layout((4,)), byte_alignment=16)
             s_flag = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1,)), byte_alignment=4)
 
-            M = ws_f32[cutlass.Int32(_WS_F32_META_M) + row_id]
             M_raw = ws_f32[cutlass.Int32(_WS_F32_META_MRAW) + row_id]
             Z = ws_f32[cutlass.Int32(_WS_F32_META_Z) + row_id]
             argmax_idx = ws_i32[cutlass.Int32(_WS_I32_META_ARGMAX) + row_id]
@@ -2800,33 +3136,47 @@ class TopPSampleSm100:
             u_max = _u32_to_f32(cutlass.Uint32(_F32_MAX_U))
             if u > u_max:
                 u = u_max
-            scale = cutlass.Float32(_LOG2E) / temp
-            inv_s = cutlass.Float32(1.0) / scale
+            scale = cutlass.Float32(_LOG2E) / temp if temp > cutlass.Float32(0.0) else cutlass.Float32(0.0)
 
-            gRow = cute.zipped_divide(logits[row_id, None], (self.vec_size,))
+            gRow = cute.zipped_divide(_row_tensor_64(logits, row_id, self.vec_size), (self.vec_size,))
             n_vecs = cute.size(gRow, mode=[1])
+            V_total = n_vecs * cutlass.Int32(self.vec_size)
             vecs_per_split = (n_vecs + splits - cutlass.Int32(1)) // splits
             v_start = split_id * vecs_per_split
             v_end = v_start + vecs_per_split
             if v_end > n_vecs:
                 v_end = n_vecs
 
-            p0 = M_raw - cutlass.Float32(1.0) * inv_s
-            p1 = M_raw - cutlass.Float32(2.2) * inv_s
-            p2 = M_raw - cutlass.Float32(3.8) * inv_s
-            p3 = M_raw - cutlass.Float32(5.8) * inv_s
-            p4 = M_raw - cutlass.Float32(8.2) * inv_s
-            p5 = M_raw - cutlass.Float32(11.0) * inv_s
-            p6 = M_raw - cutlass.Float32(15.0) * inv_s
-            p7 = M_raw - cutlass.Float32(22.0) * inv_s
+            has_topk = (k_val > cutlass.Int32(1)) and (k_val < V_total)
+            run_piv0 = cutlass.Int32(0)
+            p0 = M_raw
+            p1 = M_raw
+            p2 = M_raw
+            p3 = M_raw
+            p4 = M_raw
+            p5 = M_raw
+            p6 = M_raw
+            p7 = M_raw
+            if has_topk and (scale > cutlass.Float32(0.0)):
+                inv_s = cutlass.Float32(1.0) / scale
+                if inv_s < cutlass.Float32(1e35):
+                    run_piv0 = cutlass.Int32(1)
+                    p0 = M_raw - cutlass.Float32(1.0) * inv_s
+                    p1 = M_raw - cutlass.Float32(2.2) * inv_s
+                    p2 = M_raw - cutlass.Float32(3.8) * inv_s
+                    p3 = M_raw - cutlass.Float32(5.8) * inv_s
+                    p4 = M_raw - cutlass.Float32(8.2) * inv_s
+                    p5 = M_raw - cutlass.Float32(11.0) * inv_s
+                    p6 = M_raw - cutlass.Float32(15.0) * inv_s
+                    p7 = M_raw - cutlass.Float32(22.0) * inv_s
 
-            # All S CTAs count Round-0 8 pivots on their L2 slice in parallel!
-            self._count_8_pivots_slice(gRow, v_start, v_end, p0, p1, p2, p3, p4, p5, p6, p7, s_piv_c, tidx)
+                    # All S CTAs count Round-0 8 pivots on their L2 slice in parallel!
+                    self._count_8_pivots_slice(gRow, v_start, v_end, p0, p1, p2, p3, p4, p5, p6, p7, s_piv_c, tidx)
 
-            slot8 = (row_id * splits + split_id) * cutlass.Int32(8)
-            if tidx < cutlass.Int32(8):
-                ws_i32[cutlass.Int32(_WS_I32_SLICE_PIV8) + slot8 + tidx] = s_piv_c[tidx]
-            cute.arch.sync_threads()
+                    slot8 = (row_id * splits + split_id) * cutlass.Int32(8)
+                    if tidx < cutlass.Int32(8):
+                        ws_i32[cutlass.Int32(_WS_I32_SLICE_PIV8) + slot8 + tidx] = s_piv_c[tidx]
+                    cute.arch.sync_threads()
 
             if tidx == cutlass.Int32(0):
                 cute.arch.fence_acq_rel_gpu()
@@ -2846,7 +3196,7 @@ class TopPSampleSm100:
                     s_piv_m[5] = p5
                     s_piv_m[6] = p6
                     s_piv_m[7] = p7
-                if tidx < cutlass.Int32(8):
+                if (run_piv0 != cutlass.Int32(0)) and (tidx < cutlass.Int32(8)):
                     tot = cutlass.Int32(0)
                     si = cutlass.Int32(0)
                     while si < splits:
@@ -2862,7 +3212,7 @@ class TopPSampleSm100:
                 cute.arch.sync_threads()
 
                 res_tok = self._finish_topk_from_piv0(
-                    logits, row_id, gRow, n_vecs, M, M_raw, Z, scale, p_val, k_val, u, argmax_idx,
+                    logits, row_id, gRow, n_vecs, M_raw, Z, scale, p_val, k_val, u, argmax_idx, run_piv0,
                     s_cand_val, s_cand_idx, s_warp_f, s_warp_f2, s_warp_i, s_piv_c, s_piv_m,
                     s_out_i, s_out_f, tidx,
                 )

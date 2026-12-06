@@ -225,7 +225,7 @@ class SituAndMulSm100:
             if use_v16:
                 n_vecs16 = D // Int32(16)
                 total_vecs16 = Int32(total_elems // Int64(16))
-                grid16 = cute.ceil_div(total_vecs16, self.prefill_threads)
+                grid16 = (total_vecs16 - Int32(1)) // Int32(self.prefill_threads) + Int32(1)
                 fdd16 = cute.fast_divmod_create_divisor_v2(n_vecs16)
                 if cutlass.const_expr(self.has_linear_beta):
                     self._kernel_v16_lb(
@@ -268,7 +268,7 @@ class SituAndMulSm100:
                 total_vecs8 = Int32(total_elems // Int64(8))
                 fdd8 = cute.fast_divmod_create_divisor_v2(n_vecs8)
                 if total_vecs8 <= Int32(self.decode_max_vecs8):
-                    grid8 = cute.ceil_div(total_vecs8, self.decode_threads)
+                    grid8 = (total_vecs8 - Int32(1)) // Int32(self.decode_threads) + Int32(1)
                     if cutlass.const_expr(self.has_linear_beta):
                         self._kernel_v8_dec_lb(
                             gate_up,
@@ -306,7 +306,7 @@ class SituAndMulSm100:
                             use_pdl=self.use_pdl,
                         )
                 else:
-                    grid8 = cute.ceil_div(total_vecs8, self.prefill_threads)
+                    grid8 = (total_vecs8 - Int32(1)) // Int32(self.prefill_threads) + Int32(1)
                     if cutlass.const_expr(self.has_linear_beta):
                         self._kernel_v8_pre_lb(
                             gate_up,
@@ -687,7 +687,7 @@ class SiluAndMulSm100:
             if use_v16:
                 n_vecs16 = D // Int32(16)
                 total_vecs16 = Int32(total_elems // Int64(16))
-                grid16 = cute.ceil_div(total_vecs16, self.prefill_threads)
+                grid16 = (total_vecs16 - Int32(1)) // Int32(self.prefill_threads) + Int32(1)
                 fdd16 = cute.fast_divmod_create_divisor_v2(n_vecs16)
                 self._kernel_v16(
                     gate_up,
@@ -708,7 +708,7 @@ class SiluAndMulSm100:
                 total_vecs8 = Int32(total_elems // Int64(8))
                 fdd8 = cute.fast_divmod_create_divisor_v2(n_vecs8)
                 if total_vecs8 <= Int32(self.decode_max_vecs8):
-                    grid8 = cute.ceil_div(total_vecs8, self.decode_threads)
+                    grid8 = (total_vecs8 - Int32(1)) // Int32(self.decode_threads) + Int32(1)
                     self._kernel_v8_dec(
                         gate_up,
                         out,
@@ -724,7 +724,7 @@ class SiluAndMulSm100:
                         use_pdl=self.use_pdl,
                     )
                 else:
-                    grid8 = cute.ceil_div(total_vecs8, self.prefill_threads)
+                    grid8 = (total_vecs8 - Int32(1)) // Int32(self.prefill_threads) + Int32(1)
                     self._kernel_v8_pre(
                         gate_up,
                         out,

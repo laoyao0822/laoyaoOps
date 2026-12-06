@@ -98,7 +98,7 @@ def _cp_async_16_pred(dst, src, src_size: Int32, *, loc=None, ip=None) -> None:
             src_size.ir_value(loc=loc, ip=ip),
         ],
         "cp.async.cg.shared.global [$0], [$1], 16, $2;",
-        "r,l,r",
+        "r,l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -121,7 +121,7 @@ def _cp_async_16_evict_first_pred(
             policy.ir_value(loc=loc, ip=ip),
         ],
         "cp.async.cg.shared.global.L2::cache_hint.L2::256B [$0], [$1], 16, $2, $3;",
-        "r,l,r,l",
+        "r,l,r,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -137,7 +137,7 @@ def _cp_async_mbarrier_arrive_noinc(mbar_ptr, *, loc=None, ip=None) -> None:
         None,
         [Int32(mbar_ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
         "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];",
-        "r",
+        "r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -154,7 +154,7 @@ def _ldmatrix_x4_smem(smem_ptr, *, loc=None, ip=None) -> tuple[Uint32, Uint32, U
         struct_ty,
         [Int32(smem_ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,r",
+        "=r,=r,=r,=r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -244,7 +244,7 @@ def _st_async_cluster_f32x4(
         "mapa.shared::cluster.u32 bar, $5, $6; "
         "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 "
         "[dst], {$1, $2, $3, $4}, [bar]; }",
-        "r,f,f,f,f,r,r",
+        "r,f,f,f,f,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -265,7 +265,7 @@ def _mbarrier_wait_cluster(mbar_ptr, phase: Int32, *, loc=None, ip=None) -> None
         "{ .reg .pred P1; LAB_WAIT: "
         "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 P1, [$0], $1, 10000000; "
         "@P1 bra.uni DONE; bra.uni LAB_WAIT; DONE: }",
-        "r,r",
+        "r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -281,7 +281,7 @@ def _bar_sync_named(bar_id: int, num_threads: int, *, loc=None, ip=None) -> None
         None,
         [],
         f"bar.sync {bar_id}, {num_threads};",
-        "",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -299,10 +299,9 @@ class SkinnyNBf16GemmSm100:
     """Fully dynamic (M, N, K) SIMT BF16 GEMM for ultra-skinny N, long K.
 
     Launches 1 CTA per output row (`grid=(N, 1, 1)`), 448 threads (14 warps),
-    256-bit streaming weight loads (preloading K-block 0 before PDL wait so
-    `K <= 7168` finishes in a single K-step), SM100/SM103 `fma.rn.f32.bf16`,
-    and fast warp+SMEM reduction. Works for any `M >= 1`, `N >= 1`,
-    `K % vec_width == 0`.
+    256-bit streaming weight loads, SM100/SM103 `fma.rn.f32.bf16`, and fast
+    warp+SMEM reduction. Works for any `M >= 1`, `N % 8 == 0`,
+    `K % vec_width == 0` with 64-bit tensor addressing.
     """
 
     def __init__(
@@ -313,14 +312,15 @@ class SkinnyNBf16GemmSm100:
         m_chunk: int = 8,
         use_pdl: bool = True,
     ) -> None:
-        if block_size % 32 != 0 or block_size > 1024:
-            raise ValueError(f"block_size={block_size} must be a multiple of 32 and <= 1024")
+        if block_size < 32 or block_size % 32 != 0 or block_size > 1024:
+            raise ValueError(f"block_size={block_size} must be a multiple of 32 in [32, 1024]")
         if vec_width not in (8, 16):
             raise ValueError(f"vec_width={vec_width} must be 8 or 16")
+        if m_chunk < 1 or m_chunk > block_size:
+            raise ValueError(f"m_chunk={m_chunk} must be in [1, {block_size}]")
         self.block_size = block_size
         self.num_warps = block_size // 32
         self.vec_width = vec_width
-        self.k_step = block_size * vec_width
         self.m_chunk = m_chunk
         self.use_pdl = use_pdl
 
@@ -369,20 +369,29 @@ class SkinnyNBf16GemmSm100:
 
         m_total = cute.size(x, mode=[0])
         k_total = cute.size(x, mode=[1])
+        n_total = cute.size(weight, mode=[0])
         vec_w: cutlass.Constexpr = self.vec_width
         m_chunk: cutlass.Constexpr = self.m_chunk
         num_warps: cutlass.Constexpr = self.num_warps
 
-        x_vecs = cute.logical_divide(x, (None, vec_w))
-        w_vecs = cute.logical_divide(weight, (None, vec_w))
-        num_k_vecs = k_total // vec_w
-        num_m_blks = cute.ceil_div(m_total, m_chunk)
-        num_k_blks = cute.ceil_div(num_k_vecs, self.block_size)
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
-        # Preload K-block 0 weights into registers BEFORE PDL wait (hides HBM latency).
+        k_i64 = Int64(k_total)
+        n_i64 = Int64(n_total)
+        w_off = cute.assume(Int64(n_idx) * k_i64, divby=vec_w)
+        w_row = cute.make_tensor(
+            weight.iterator + w_off,
+            cute.make_layout((weight.shape[1],), stride=(1,)),
+        )
+        w_vecs = cute.zipped_divide(w_row, (vec_w,))
+        num_k_vecs = k_total // vec_w
+        num_m_blks = (m_total - Int32(1)) // Int32(m_chunk) + Int32(1)
+        num_k_blks = (num_k_vecs - Int32(1)) // Int32(self.block_size) + Int32(1)
+
         w0_regs = cute.make_rmem_tensor(cute.make_layout(vec_w), BFloat16)
         if tidx < num_k_vecs:
-            cute.copy(copy_w, w_vecs[n_idx, (None, tidx)], w0_regs)
+            cute.copy(copy_w, w_vecs[None, tidx], w0_regs)
 
         smem = utils.SmemAllocator()
         partials = smem.allocate_tensor(
@@ -390,9 +399,6 @@ class SkinnyNBf16GemmSm100:
             cute.make_layout((num_warps, m_chunk), stride=(m_chunk, 1)),
             byte_alignment=16,
         )
-
-        if const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
 
         w_regs = cute.make_rmem_tensor(cute.make_layout(vec_w), BFloat16)
         x_regs = cute.make_rmem_tensor(
@@ -409,7 +415,13 @@ class SkinnyNBf16GemmSm100:
                 for mi in cutlass.range_constexpr(m_chunk):
                     row = m_base + mi
                     if row < m_total:
-                        cute.copy(copy_x, x_vecs[row, (None, tidx)], x_regs[mi, None])
+                        x_off = cute.assume(Int64(row) * k_i64, divby=vec_w)
+                        x_row = cute.make_tensor(
+                            x.iterator + x_off,
+                            cute.make_layout((x.shape[1],), stride=(1,)),
+                        )
+                        x_vecs = cute.zipped_divide(x_row, (vec_w,))
+                        cute.copy(copy_x, x_vecs[None, tidx], x_regs[mi, None])
                 for mi in cutlass.range_constexpr(m_chunk):
                     row = m_base + mi
                     if row < m_total:
@@ -422,11 +434,17 @@ class SkinnyNBf16GemmSm100:
             for k_blk in cutlass.range(1, num_k_blks, unroll=1):
                 k_vec = k_blk * self.block_size + tidx
                 if k_vec < num_k_vecs:
-                    cute.copy(copy_w, w_vecs[n_idx, (None, k_vec)], w_regs)
+                    cute.copy(copy_w, w_vecs[None, k_vec], w_regs)
                     for mi in cutlass.range_constexpr(m_chunk):
                         row = m_base + mi
                         if row < m_total:
-                            cute.copy(copy_x, x_vecs[row, (None, k_vec)], x_regs[mi, None])
+                            x_off = cute.assume(Int64(row) * k_i64, divby=vec_w)
+                            x_row = cute.make_tensor(
+                                x.iterator + x_off,
+                                cute.make_layout((x.shape[1],), stride=(1,)),
+                            )
+                            x_vecs = cute.zipped_divide(x_row, (vec_w,))
+                            cute.copy(copy_x, x_vecs[None, k_vec], x_regs[mi, None])
                             a_val = acc[mi]
                             for vi in cutlass.range_constexpr(vec_w):
                                 a_val = _fma_f32_bf16(x_regs[mi, vi], w_regs[vi], a_val)
@@ -453,7 +471,11 @@ class SkinnyNBf16GemmSm100:
                             reduction_profile=0,
                         )
                     )
-                    out[row, n_idx] = Float32(total).to(BFloat16)
+                    out_off = Int64(row) * n_i64 + Int64(n_idx)
+                    out_cell = cute.make_tensor(
+                        out.iterator + out_off, cute.make_layout((1,), stride=(1,))
+                    )
+                    out_cell[0] = Float32(total).to(BFloat16)
 
             if m_blk + 1 < num_m_blks:
                 cute.arch.sync_threads()
@@ -555,8 +577,15 @@ class WarpSplitKBf16GemmSm100:
             raise ValueError(f"k_tile={cfg.k_tile} must be 128 or 256")
         if cfg.split_k not in (1, 2, 4):
             raise ValueError(f"split_k={cfg.split_k} must be in (1, 2, 4)")
-        if cfg.stages < 2:
-            raise ValueError(f"Dynamic WarpSplitK requires stages >= 2, got {cfg.stages}")
+        if cfg.stages < 2 or cfg.stages > 32:
+            raise ValueError(f"Dynamic WarpSplitK requires stages in [2, 32], got {cfg.stages}")
+        if cfg.b_loader_warps < 1:
+            raise ValueError(f"b_loader_warps={cfg.b_loader_warps} must be >= 1")
+        if (cfg.token_tile * cfg.k_tile) % (8 * cfg.b_loader_warps * 32) != 0:
+            raise ValueError(
+                f"token_tile*k_tile={cfg.token_tile * cfg.k_tile} must be divisible by "
+                f"8 * b_loader_warps * 32 = {8 * cfg.b_loader_warps * 32}"
+            )
         smem_bytes = warp_splitk_smem_bytes(cfg)
         if smem_bytes > _SMEM_CAPACITY_SM100:
             raise ValueError(f"Config {cfg} needs {smem_bytes} B > {_SMEM_CAPACITY_SM100} B SMEM")
@@ -571,6 +600,8 @@ class WarpSplitKBf16GemmSm100:
         self.compute_warp_base = _A_LOADER_WARPS + cfg.b_loader_warps
         self.load_threads = self.compute_warp_base * 32
         self.threads = (self.compute_warp_base + _COMPUTE_WARPS) * 32
+        if self.threads > 1024:
+            raise ValueError(f"WarpSplitK threads={self.threads} exceeds 1024")
         self.use_pdl = use_pdl
         self.smem_bytes = smem_bytes
         self.tile_elems = cfg.output_tile * cfg.token_tile
@@ -587,12 +618,12 @@ class WarpSplitKBf16GemmSm100:
     ) -> None:
         m_total = cute.size(x, mode=[0])
         n_total = cute.size(weight, mode=[0])
-        grid_x = cute.ceil_div(n_total, self.output_tile)
-        grid_y = cute.ceil_div(m_total, self.token_tile) * self.split_k
+        grid_x = (n_total - Int32(1)) // Int32(self.output_tile) + Int32(1)
+        grid_y = (m_total - Int32(1)) // Int32(self.token_tile) + Int32(1)
         self.kernel(x, weight, out).launch(
-            grid=(grid_x, grid_y, 1),
+            grid=(grid_x, grid_y, self.split_k),
             block=(self.threads, 1, 1),
-            cluster=(1, self.split_k, 1) if self.split_k > 1 else None,
+            cluster=(1, 1, self.split_k) if self.split_k > 1 else None,
             smem=self.smem_bytes,
             stream=stream,
             use_pdl=self.use_pdl,
@@ -645,21 +676,19 @@ class WarpSplitKBf16GemmSm100:
         out: cute.Tensor,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
-        output_tile_idx, bidy, _ = cute.arch.block_idx()
+        output_tile_idx, token_tile_idx, bidz = cute.arch.block_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane_idx = tidx % 32
 
         if const_expr(self.split_k > 1):
-            split_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-            token_tile_idx = bidy // self.split_k
+            split_rank = cute.arch.make_warp_uniform(bidz)
         else:
             split_rank = Int32(0)
-            token_tile_idx = bidy
 
         m_total = cute.size(x, mode=[0])
         k_total = cute.size(x, mode=[1])
         n_total = cute.size(weight, mode=[0])
-        total_k_tiles = cute.ceil_div(k_total, self.k_tile)
+        total_k_tiles = (k_total - Int32(1)) // Int32(self.k_tile) + Int32(1)
 
         if const_expr(self.split_k > 1):
             base_tiles = total_k_tiles // self.split_k
@@ -707,7 +736,10 @@ class WarpSplitKBf16GemmSm100:
         bar_empty = bar_empty_arr.iterator
         bar_reduce = bar_reduce_arr.iterator
 
-        # Issue weight K-tile 0 immediately so DRAM fetch overlaps barrier init + sync.
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        # Issue weight K-tile 0 immediately after PDL wait so DRAM fetch overlaps barrier init + sync.
         if warp_idx < _A_LOADER_WARPS:
             if k_tiles_local > 0:
                 self._issue_weight_tile(
@@ -764,8 +796,6 @@ class WarpSplitKBf16GemmSm100:
                         stage = Int32(0)
                         empty_phase = empty_phase ^ Int32(1)
         elif warp_idx < self.compute_warp_base:
-            if const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_wait()
             b_loader_threads: cutlass.Constexpr = self.b_loader_warps * 32
             local_tid = tidx - _A_LOADER_WARPS * 32
             copy_count: cutlass.Constexpr = self.token_tile * self.k_tile // (8 * b_loader_threads)
@@ -934,6 +964,7 @@ class WarpSplitKBf16GemmSm100:
             if split_rank == 0:
                 output_base = output_tile_idx * self.output_tile
                 token_base = token_tile_idx * self.token_tile
+                n_i64 = Int64(n_total)
                 for value in cutlass.range_constexpr(vpl):
                     linear = value * 32 + lane_idx
                     feature = linear % self.output_tile
@@ -941,7 +972,11 @@ class WarpSplitKBf16GemmSm100:
                     g_tok = token_base + token
                     g_feat = output_base + feature
                     if (g_tok < m_total) & (g_feat < n_total):
-                        out[g_tok, g_feat] = final_acc[value].to(BFloat16)
+                        out_off = Int64(g_tok) * n_i64 + Int64(g_feat)
+                        out_cell = cute.make_tensor(
+                            out.iterator + out_off, cute.make_layout((1,), stride=(1,))
+                        )
+                        out_cell[0] = final_acc[value].to(BFloat16)
 
         if const_expr(self.split_k > 1):
             cute.arch.cluster_arrive_relaxed()
@@ -1114,8 +1149,8 @@ class Tcgen05SplitKBf16GemmSm100:
         tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.num_acc_stage))
         self.num_tmem_alloc_cols = utils.get_num_tmem_alloc_cols(tCtAcc_fake, arch="sm_100")
 
-        grid_x = cute.ceil_div(n_dim, self.cta_m)
-        grid_y = cute.ceil_div(m_dim, self.cta_n) * self.split_k
+        grid_x = (n_dim - Int32(1)) // Int32(self.cta_m) + Int32(1)
+        grid_y = (m_dim - Int32(1)) // Int32(self.cta_n) + Int32(1)
 
         self.kernel(
             tiled_mma,
@@ -1131,9 +1166,9 @@ class Tcgen05SplitKBf16GemmSm100:
             epi_tile,
             k_dim,
         ).launch(
-            grid=(grid_x, grid_y, 1),
+            grid=(grid_x, grid_y, self.split_k),
             block=(self.threads_per_cta, 1, 1),
-            cluster=(1, self.split_k, 1) if self.split_k > 1 else None,
+            cluster=(1, 1, self.split_k) if self.split_k > 1 else None,
             stream=stream,
             use_pdl=self.use_pdl,
         )
@@ -1155,18 +1190,15 @@ class Tcgen05SplitKBf16GemmSm100:
         k_dim: Int32,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
-        bidx, bidy, _ = cute.arch.block_idx()
+        m_tile_idx, n_tile_idx, bidz = cute.arch.block_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
         if const_expr(self.split_k > 1):
-            split_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-            n_tile_idx = bidy // self.split_k
+            split_rank = cute.arch.make_warp_uniform(bidz)
         else:
             split_rank = Int32(0)
-            n_tile_idx = bidy
 
-        m_tile_idx = bidx
-        total_k_tiles = cute.ceil_div(k_dim, self.cta_k)
+        total_k_tiles = (k_dim - Int32(1)) // Int32(self.cta_k) + Int32(1)
 
         if const_expr(self.split_k > 1):
             base_tiles = total_k_tiles // self.split_k
@@ -1556,10 +1588,3 @@ def compile_tcgen05_splitk_bf16_gemm_sm100(
         fake_stream,
         options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
     )
-
-
-def get_bf16_gemm_decode_aot_specs():
-    """Re-export universal dynamic (M, N, K) Decode CuteAotSpec list."""
-    from laoyao_ops.kernels.sm100.basic.bf16_gemm import get_bf16_gemm_decode_aot_specs as _get
-
-    return _get()

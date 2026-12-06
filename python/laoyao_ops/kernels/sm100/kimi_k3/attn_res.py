@@ -39,6 +39,7 @@ from laoyao_ops.kernels.sm100._utils.ptx import (
     load_u32x4_addr,
     ptr_to_i64,
     store_u32x4_addr,
+    warp_reduce_sum,
 )
 
 HIDDEN_SIZE: int = 7168
@@ -46,8 +47,6 @@ MAX_NVB: int = 8
 DYNAMIC_MAX_NVB: int = 255
 LOG2_E: float = 1.4426950408889634
 INV_HIDDEN_SIZE: float = 1.0 / 7168.0
-# Default Decode/Prefill dispatch crossover when caller omits explicit phase (tuned on B300 SM103).
-DECODE_MAX_TOKENS: int = 64
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +166,7 @@ def mul_f32x2(a0: Float32, a1: Float32, b0: Float32, b1: Float32):
 
 @_asm(Float32, pure=True)
 def rsqrt_f32(x: Float32):
-    return "rsqrt.approx.ftz.f32 $0, $1;", "=f,f", (Float32(x),)
+    return "rsqrt.approx.f32 $0, $1;", "=f,f", (Float32(x),)
 
 
 @_asm(Float32, pure=True)
@@ -332,26 +331,11 @@ def _scatter_reduce_16(vals, lane: Int32):
 
 
 @cute.jit
-def _warp_sum_f32(val: Float32):
-    for shift in cutlass.range_constexpr(4, -1, -1):
-        val = val + cute.arch.shuffle_sync_bfly(val, 1 << shift)
-    return val
-
-
-@cute.jit
 def _warp_max_16_f32(val: Float32):
     """Butterfly max over lanes 0..15 (valid across all lanes in each 16-lane half)."""
     for shift in cutlass.range_constexpr(3, -1, -1):
         other = cute.arch.shuffle_sync_bfly(val, 1 << shift)
         val = cute.arch.fmax(val, other)
-    return val
-
-
-@cute.jit
-def _warp_sum_16_f32(val: Float32):
-    """Butterfly sum over lanes 0..15."""
-    for shift in cutlass.range_constexpr(3, -1, -1):
-        val = val + cute.arch.shuffle_sync_bfly(val, 1 << shift)
     return val
 
 
@@ -389,7 +373,7 @@ class AttnResDecodeClusterSm100:
         num_tokens = prefix.shape[0]
         if num_tokens > 0:
             self.kernel(prefix, bank, cw, out_norm_w, out, nvb, eps, write_prefix).launch(
-                grid=(7, num_tokens, 1),
+                grid=(num_tokens * Int32(7), 1, 1),
                 block=(128, 1, 1),
                 cluster=(7, 1, 1),
                 stream=stream,
@@ -408,7 +392,9 @@ class AttnResDecodeClusterSm100:
         eps: Float32,
         write_prefix: Int32,
     ):
-        rank, token, _ = cute.arch.block_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        rank = bidx % Int32(7)
+        token = bidx // Int32(7)
         tid, _, _ = cute.arch.thread_idx()
         warp = tid // 32
         lane = tid % 32
@@ -504,8 +490,8 @@ class AttnResDecodeClusterSm100:
             x0, x1 = unpack_bf16x2(rows[8, j])
             ps0, ps1 = fma_f32x2(x0, x1, x0, x1, ps0, ps1)
             pd0, pd1 = fma_f32x2(x0, x1, cw_f[2 * j], cw_f[2 * j + 1], pd0, pd1)
-        sq_p = _warp_sum_f32(ps0 + ps1)
-        dot_p = _warp_sum_f32(pd0 + pd1)
+        sq_p = warp_reduce_sum(ps0 + ps1, 32)
+        dot_p = warp_reduce_sum(pd0 + pd1, 32)
 
         # Scatter-reduce bank[0..7] sq & dot (16 values -> 16 shuffles).
         reduced, idx = _scatter_reduce_16(vals, lane)
@@ -537,7 +523,7 @@ class AttnResDecodeClusterSm100:
         mbar_wait_cluster(bars.iterator, Int32(0))
 
         # Every warp directly computes scores & softmax weights from peer_buf0 (NO extra sync_threads!).
-        my_logit = Float32(-1e38)
+        my_logit = Float32(-math.inf)
         if lane < nvb:
             sq_sum = Float32(0.0)
             dot_sum = Float32(0.0)
@@ -557,7 +543,7 @@ class AttnResDecodeClusterSm100:
         is_valid_lane = (lane < nvb) or (lane == 8)
         my_exp = exp2_f32((my_logit - max_logit) * Float32(LOG2_E)) if is_valid_lane else Float32(0.0)
         # Broadcast lane 0's sum_exp to all 32 lanes (lanes 16..31 have zero my_exp in the 16-lane reduce).
-        sum_exp = cute.arch.shuffle_sync(_warp_sum_16_f32(my_exp), Int32(0))
+        sum_exp = cute.arch.shuffle_sync(warp_reduce_sum(my_exp, 16), Int32(0))
 
         # Weighted FP32 mix using packed mul_f32x2 / fma_f32x2 (rows already in registers).
         w_p = cute.arch.shuffle_sync(my_exp, Int32(8))
@@ -580,7 +566,7 @@ class AttnResDecodeClusterSm100:
         as1 = Float32(0.0)
         for j in cutlass.range_constexpr(4):
             as0, as1 = fma_f32x2(acc[2 * j], acc[2 * j + 1], acc[2 * j], acc[2 * j + 1], as0, as1)
-        warp_acc_sq = _warp_sum_f32(as0 + as1)
+        warp_acc_sq = warp_reduce_sum(as0 + as1, 32)
         if lane == 0:
             warp_buf[warp, 0] = warp_acc_sq
         cute.arch.sync_threads()
@@ -656,6 +642,8 @@ class AttnResPrefillTmaSm100:
         evict_first: bool = True,
         use_pdl: bool = True,
     ) -> None:
+        assert stages >= 2, f"AttnResPrefillTmaSm100 requires stages >= 2, got {stages}"
+        assert 1 <= chunk_rows <= 32, f"AttnResPrefillTmaSm100 requires 1 <= chunk_rows <= 32, got {chunk_rows}"
         self.chunk_rows = chunk_rows
         self.stages = stages
         self.max_ctas = max_ctas
@@ -748,9 +736,10 @@ class AttnResPrefillTmaSm100:
                     cute.arch.griddepcontrol_wait()
 
                 gci = Int32(0)
-                tok = bidx
-                while tok < num_tokens:
-                    tok64 = Int64(tok)
+                num_tokens64 = Int64(num_tokens)
+                grid_x64 = Int64(grid_x)
+                tok64 = Int64(bidx)
+                while tok64 < num_tokens64:
                     bank_tok_base = tok64 * stride_bm64
                     prefix_tok_base = tok64 * Int64(HIDDEN_SIZE)
 
@@ -790,7 +779,7 @@ class AttnResPrefillTmaSm100:
                                     )
                         ci = ci + 1
                         gci = gci + 1
-                    tok = tok + grid_x
+                    tok64 = tok64 + grid_x64
 
                 if cutlass.const_expr(self.use_pdl):
                     cute.arch.griddepcontrol_launch_dependents()
@@ -815,11 +804,13 @@ class AttnResPrefillTmaSm100:
             rows = cute.make_rmem_tensor((NC, 14), Uint32)
 
             gci = Int32(0)
-            tok = bidx
+            num_tokens64 = Int64(num_tokens)
+            grid_x64 = Int64(grid_x)
+            tok = Int64(bidx)
             tok_iter = Int32(0)
 
-            while tok < num_tokens:
-                run_max = Float32(-1e38)
+            while tok < num_tokens64:
+                run_max = Float32(-math.inf)
                 run_sum = Float32(0.0)
                 for k in cutlass.range_constexpr(28):
                     acc[k] = Float32(0.0)
@@ -920,8 +911,8 @@ class AttnResPrefillTmaSm100:
                     # Warp + CTA reduction of sq and dot across 8 consumer warps.
                     for r in cutlass.range_constexpr(NC):
                         if r < an:
-                            ws = _warp_sum_f32(sq0[r] + sq1[r])
-                            wd = _warp_sum_f32(dt0[r] + dt1[r])
+                            ws = warp_reduce_sum(sq0[r] + sq1[r], 32)
+                            wd = warp_reduce_sum(dt0[r] + dt1[r], 32)
                             if lane == 0:
                                 ws_rms[slot, wid, r] = ws
                                 ws_dot[slot, wid, r] = wd
@@ -929,7 +920,7 @@ class AttnResPrefillTmaSm100:
                     cute.arch.barrier(barrier_id=1, number_of_threads=256)
 
                     # Lanes 0..an-1 tree-reduce across 8 warps and compute logits, then warp broadcast.
-                    lane_logit = Float32(-1e38)
+                    lane_logit = Float32(-math.inf)
                     if lane < an:
                         trms = (
                             (ws_rms[slot, 0, lane] + ws_rms[slot, 1, lane])
@@ -948,7 +939,7 @@ class AttnResPrefillTmaSm100:
                         lane_logit = tdot * rsqrt_f32(trms * Float32(INV_HIDDEN_SIZE) + eps)
 
                     logits = cute.make_rmem_tensor(NC, Float32)
-                    chunk_max = Float32(-1e38)
+                    chunk_max = Float32(-math.inf)
                     for r in cutlass.range_constexpr(NC):
                         lv = cute.arch.shuffle_sync(lane_logit, Int32(r))
                         logits[r] = lv
@@ -998,7 +989,7 @@ class AttnResPrefillTmaSm100:
                     as0, as1 = fma_f32x2(
                         acc[2 * k], acc[2 * k + 1], acc[2 * k], acc[2 * k + 1], as0, as1
                     )
-                warp_sq = _warp_sum_f32(as0 + as1)
+                warp_sq = warp_reduce_sum(as0 + as1, 32)
                 tok_par = tok_iter & 1
                 if lane == 0:
                     ws_ssq[tok_par, wid] = warp_sq
@@ -1074,7 +1065,7 @@ class AttnResPrefillTmaSm100:
                     pack_bf16x2_mul(n2, n3, ow13),
                 )
 
-                tok = tok + grid_x
+                tok = tok + grid_x64
                 tok_iter = tok_iter + 1
 
 
@@ -1155,7 +1146,8 @@ class AttnResDynamicSm100:
         out_tok_addr = ptr_to_i64(out.iterator) + tok_row_bytes
 
         inv_h = Float32(1.0) / Float32(hidden_size)
-        stride_elems = Int32(self.threads * 8)
+        h_i64 = Int64(hidden_size)
+        stride_elems = Int64(self.threads * 8)
 
         # Pass 1: score every source row r in 0..nvb (and optional prefix snapshot when r == nvb).
         r = Int32(0)
@@ -1170,9 +1162,9 @@ class AttnResDynamicSm100:
             dt0 = Float32(0.0)
             dt1 = Float32(0.0)
 
-            col = tid * Int32(8)
-            while col < hidden_size:
-                col_bytes = Int64(col) * Int64(2)
+            col = Int64(tid) * Int64(8)
+            while col < h_i64:
+                col_bytes = col * Int64(2)
                 w0, w1, w2, w3 = load_u32x4_addr(row_addr + col_bytes, policy="cg")
                 if (r == nvb) and (write_prefix != Int32(0)):
                     store_u32x4_addr(
@@ -1202,8 +1194,8 @@ class AttnResDynamicSm100:
 
                 col = col + stride_elems
 
-            ws = _warp_sum_f32(sq0 + sq1)
-            wd = _warp_sum_f32(dt0 + dt1)
+            ws = warp_reduce_sum(sq0 + sq1, 32)
+            wd = warp_reduce_sum(dt0 + dt1, 32)
             if lane == Int32(0):
                 s_wsq[wid] = ws
                 s_wdot[wid] = wd
@@ -1252,9 +1244,9 @@ class AttnResDynamicSm100:
         as0 = Float32(0.0)
         as1 = Float32(0.0)
 
-        col = tid * Int32(8)
-        while col < hidden_size:
-            col_bytes = Int64(col) * Int64(2)
+        col = Int64(tid) * Int64(8)
+        while col < h_i64:
+            col_bytes = col * Int64(2)
             for i in cutlass.range_constexpr(8):
                 acc[i] = Float32(0.0)
             rr = Int32(0)
@@ -1282,7 +1274,7 @@ class AttnResDynamicSm100:
                 )
             col = col + stride_elems
 
-        w_as = _warp_sum_f32(as0 + as1)
+        w_as = warp_reduce_sum(as0 + as1, 32)
         if lane == Int32(0):
             s_wsq[wid] = w_as
         cute.arch.sync_threads()
@@ -1298,10 +1290,10 @@ class AttnResDynamicSm100:
         out_scale = s_scalar[0]
 
         # Pass 3: output RMSNorm * out_norm_w & store (skip re-mix when H <= stride_elems).
-        if hidden_size <= stride_elems:
-            col = tid * Int32(8)
-            if col < hidden_size:
-                col_bytes = Int64(col) * Int64(2)
+        if h_i64 <= stride_elems:
+            col = Int64(tid) * Int64(8)
+            if col < h_i64:
+                col_bytes = col * Int64(2)
                 ow0, ow1, ow2, ow3 = load_u32x4_addr(ow_base_addr + col_bytes, policy="nc")
                 n0, n1 = mul_f32x2(acc[0], acc[1], out_scale, out_scale)
                 n2, n3 = mul_f32x2(acc[2], acc[3], out_scale, out_scale)
@@ -1317,9 +1309,9 @@ class AttnResDynamicSm100:
                     ),
                 )
         else:
-            col = tid * Int32(8)
-            while col < hidden_size:
-                col_bytes = Int64(col) * Int64(2)
+            col = Int64(tid) * Int64(8)
+            while col < h_i64:
+                col_bytes = col * Int64(2)
                 for i in cutlass.range_constexpr(8):
                     acc[i] = Float32(0.0)
                 rr = Int32(0)

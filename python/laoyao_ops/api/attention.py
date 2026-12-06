@@ -9,6 +9,8 @@ import torch
 from laoyao_ops._core.loader import require_aot_kernel
 from laoyao_ops._core.registry import canonicalize_key
 
+_INT32_MAX = (1 << 31) - 1
+_MLA_GATE_MAX_NUMEL = _INT32_MAX * 256 * 8
 _MLA_GATE_BF16_KEY = canonicalize_key(dtype="bf16")
 
 
@@ -27,23 +29,29 @@ def mla_output_gate(
         raise ValueError("x and gate must match in shape, dtype, and device")
     if x.dtype != torch.bfloat16:
         raise ValueError(f"mla_output_gate only supports torch.bfloat16, got {x.dtype}")
+    if not (x.is_contiguous() and gate.is_contiguous()):
+        raise ValueError("mla_output_gate requires contiguous x and gate tensors")
+
+    numel = x.numel()
+    if numel % 8 != 0:
+        raise ValueError(f"mla_output_gate requires numel divisible by 8, got {numel}")
+    if numel > _MLA_GATE_MAX_NUMEL:
+        raise ValueError(f"mla_output_gate numel={numel} exceeds launch grid limit {_MLA_GATE_MAX_NUMEL}")
 
     if out is None:
         out = torch.empty_like(x)
-    elif out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
-        raise ValueError("out must match x in shape, dtype, and device")
+    else:
+        if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+            raise ValueError("out must match x in shape, dtype, and device")
+        if not out.is_contiguous():
+            raise ValueError("mla_output_gate requires a contiguous out tensor")
 
-    numel = x.numel()
+    aot_fn = require_aot_kernel("mla_output_gate", _MLA_GATE_BF16_KEY, device_index=x.device.index)
     if numel == 0:
         return out
 
-    if numel % 8 != 0:
-        raise ValueError(f"mla_output_gate requires numel divisible by 8, got {numel}")
-    if not (x.is_contiguous() and gate.is_contiguous() and out.is_contiguous()):
-        raise ValueError("mla_output_gate requires contiguous x, gate, and out tensors")
     if (x.data_ptr() & 15) != 0 or (gate.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0:
         raise ValueError("mla_output_gate requires 16-byte aligned x, gate, and out tensors")
 
-    aot_fn = require_aot_kernel("mla_output_gate", _MLA_GATE_BF16_KEY, device_index=x.device.index)
     aot_fn(x.view(-1), gate.view(-1), out.view(-1))
     return out

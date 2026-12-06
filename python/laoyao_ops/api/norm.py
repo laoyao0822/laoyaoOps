@@ -8,25 +8,36 @@ static `H` specializations are selected transparently internally).
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import torch
 
 from laoyao_ops._core.loader import require_aot_kernel
-from laoyao_ops._core.registry import canonicalize_key
+from laoyao_ops._core.registry import StaticKey, canonicalize_key
 
 _INT32_MAX = (1 << 31) - 1
 _STATIC_FAST_HIDDEN_SIZES: tuple[int, ...] = (128, 512, 1536, 3584, 7168)
-_STATIC_BF16_KEYS: dict[int, str] = {
+_STATIC_BF16_KEYS: dict[int, StaticKey] = {
     h: canonicalize_key(dtype="bf16", hidden_size=h) for h in _STATIC_FAST_HIDDEN_SIZES
 }
-_DYNAMIC_BF16_KEY = canonicalize_key(dtype="bf16", hidden_size="dynamic")
+_DYNAMIC_BF16_KEY: StaticKey = canonicalize_key(dtype="bf16", hidden_size="dynamic")
 
 
-def _select_norm_key(hidden_size: int, aligned_32b: bool) -> str:
+def _select_norm_key(hidden_size: int, aligned_32b: bool) -> StaticKey:
     if aligned_32b and hidden_size in _STATIC_BF16_KEYS:
         return _STATIC_BF16_KEYS[hidden_size]
     return _DYNAMIC_BF16_KEY
+
+
+def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    a_start = a.data_ptr()
+    a_end = a_start + a.numel() * a.element_size()
+    b_start = b.data_ptr()
+    b_end = b_start + b.numel() * b.element_size()
+    return a_start < b_end and b_start < a_end
 
 
 def rmsnorm(
@@ -39,6 +50,8 @@ def rmsnorm(
 
     Always executes precompiled CuTe DSL AOT `.so` kernels (fail-fast, zero silent fallback).
     """
+    if not (math.isfinite(eps) and eps >= 0.0):
+        raise ValueError(f"rmsnorm requires finite eps >= 0, got {eps}")
     if not x.is_cuda or not weight.is_cuda:
         raise ValueError("rmsnorm requires CUDA tensors")
     if x.device != weight.device:
@@ -46,20 +59,22 @@ def rmsnorm(
     if x.ndim < 2:
         raise ValueError(f"rmsnorm requires at least 2D input [..., H], got shape {tuple(x.shape)}")
     h = x.shape[-1]
-    if h == 0 or (h % 8) != 0:
-        raise ValueError(f"rmsnorm requires hidden size H > 0 and divisible by 8, got H={h}")
+    if h == 0 or (h % 8) != 0 or h > _INT32_MAX:
+        raise ValueError(f"rmsnorm requires 0 < H <= {_INT32_MAX} and H divisible by 8, got H={h}")
     if weight.shape != (h,):
         raise ValueError(f"weight must have shape ({h},), got {tuple(weight.shape)}")
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         raise ValueError(f"rmsnorm only supports torch.bfloat16, got x={x.dtype}, weight={weight.dtype}")
+    if not (x.is_contiguous() and weight.is_contiguous()):
+        raise ValueError("rmsnorm requires contiguous x and weight tensors")
 
     if out is None:
         out = torch.empty_like(x)
-    elif out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
-        raise ValueError("out must match x in shape, dtype, and device")
-
-    if not (x.is_contiguous() and weight.is_contiguous() and out.is_contiguous()):
-        raise ValueError("rmsnorm requires contiguous x, weight, and out tensors")
+    else:
+        if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+            raise ValueError("out must match x in shape, dtype, and device")
+        if not out.is_contiguous():
+            raise ValueError("rmsnorm requires a contiguous out tensor")
 
     x_2d = x.view(-1, h)
     out_2d = out.view(-1, h)
@@ -99,6 +114,8 @@ def fused_add_rmsnorm(
     Supports any dynamic `H > 0, H % 8 == 0` and any `T >= 0`.
     Always executes precompiled CuTe DSL AOT `.so` kernels (fail-fast, zero silent fallback).
     """
+    if not (math.isfinite(eps) and eps >= 0.0):
+        raise ValueError(f"fused_add_rmsnorm requires finite eps >= 0, got {eps}")
     if not (x.is_cuda and residual.is_cuda and weight.is_cuda):
         raise ValueError("fused_add_rmsnorm requires CUDA tensors")
     if x.device != residual.device or x.device != weight.device:
@@ -112,8 +129,10 @@ def fused_add_rmsnorm(
             f"residual shape {tuple(residual.shape)} must match x shape {tuple(x.shape)}"
         )
     h = x.shape[-1]
-    if h == 0 or (h % 8) != 0:
-        raise ValueError(f"fused_add_rmsnorm requires hidden size H > 0 and divisible by 8, got H={h}")
+    if h == 0 or (h % 8) != 0 or h > _INT32_MAX:
+        raise ValueError(
+            f"fused_add_rmsnorm requires 0 < H <= {_INT32_MAX} and H divisible by 8, got H={h}"
+        )
     if weight.shape != (h,):
         raise ValueError(f"weight must have shape ({h},), got {tuple(weight.shape)}")
     if x.dtype != torch.bfloat16 or residual.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
@@ -121,19 +140,18 @@ def fused_add_rmsnorm(
             f"fused_add_rmsnorm only supports torch.bfloat16, "
             f"got x={x.dtype}, residual={residual.dtype}, weight={weight.dtype}"
         )
+    if not (x.is_contiguous() and residual.is_contiguous() and weight.is_contiguous()):
+        raise ValueError("fused_add_rmsnorm requires contiguous x, residual, and weight tensors")
 
     if out is None:
         out = torch.empty_like(x)
-    elif out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
-        raise ValueError("out must match x in shape, dtype, and device")
-
-    if not (
-        x.is_contiguous()
-        and residual.is_contiguous()
-        and weight.is_contiguous()
-        and out.is_contiguous()
-    ):
-        raise ValueError("fused_add_rmsnorm requires contiguous x, residual, weight, and out tensors")
+    else:
+        if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+            raise ValueError("out must match x in shape, dtype, and device")
+        if not out.is_contiguous():
+            raise ValueError("fused_add_rmsnorm requires a contiguous out tensor")
+        if _buffers_overlap(out, residual):
+            raise ValueError("fused_add_rmsnorm out must not alias residual (residual is updated in-place)")
 
     x_2d = x.view(-1, h)
     res_2d = residual.view(-1, h)

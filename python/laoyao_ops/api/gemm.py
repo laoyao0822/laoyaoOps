@@ -22,7 +22,7 @@ def bf16_gemm_decode(
     weight: torch.Tensor,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Blackwell CuTe DSL AOT BF16 Decode GEMM (`out[M, N] = x[M, K] @ weight[N, K]^T`).
+    """Blackwell CuTe DSL AOT BF16 Decode GEMM (`out[..., N] = x[..., K] @ weight[N, K]^T`).
 
     Supports ANY dynamic `M >= 0`, `N > 0 (N % 8 == 0)`, `K > 0 (K % 8 == 0)` with
     no shape whitelist, no `M` cap, zero `cutlass` runtime import, and zero silent fallback.
@@ -37,9 +37,9 @@ def bf16_gemm(
     *,
     phase: Union[ExecPhase, str] = ExecPhase.DECODE,
 ) -> torch.Tensor:
-    """Phase-dispatched BF16 linear projection (`out[M, N] = x[M, K] @ weight[N, K]^T`).
+    """Phase-dispatched BF16 linear projection (`out[..., N] = x[..., K] @ weight[N, K]^T`).
 
-    - `ExecPhase.DECODE` (default): 100% precompiled dynamic CuTe DSL AOT `.so` for any `(M, N, K)`.
-    - `ExecPhase.PREFILL`: `torch.mm(x, weight.t(), out=out)` (cuBLASLt).
+    - `ExecPhase.DECODE` / `ExecPhase.VERIFY` (default): 100% precompiled dynamic CuTe DSL AOT `.so` for any `(M, N, K)`.
+    - `ExecPhase.PREFILL`: `torch.mm(x_2d, weight.t(), out=out_2d)` (cuBLASLt).
     """
     return bf16_gemm_aot(x, weight, out=out, phase=phase)
