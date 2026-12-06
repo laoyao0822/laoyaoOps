@@ -6,12 +6,15 @@ from laoyao_ops._core.arch import get_arch_tag, get_device_arch
 from laoyao_ops._core.dtypes import ExecPhase, KVCacheFormat
 from laoyao_ops._core.loader import aot_status
 from laoyao_ops.api import (
+    argmax_sample,
     attn_residual,
     fused_add_rmsnorm,
     mla_output_gate,
     rmsnorm,
     silu_and_mul,
     situ_and_mul,
+    top_k_top_p_sample,
+    top_p_sample,
 )
 
 __version__ = "0.1.0"
@@ -21,6 +24,7 @@ __all__ = [
     "ExecPhase",
     "KVCacheFormat",
     "aot_status",
+    "argmax_sample",
     "attn_residual",
     "fused_add_rmsnorm",
     "get_arch_tag",
@@ -29,4 +33,6 @@ __all__ = [
     "rmsnorm",
     "silu_and_mul",
     "situ_and_mul",
+    "top_k_top_p_sample",
+    "top_p_sample",
 ]
