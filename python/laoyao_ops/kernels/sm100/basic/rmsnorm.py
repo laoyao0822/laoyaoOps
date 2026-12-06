@@ -38,7 +38,10 @@ from typing import Any, Sequence
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import cutlass.utils as cute_utils
 from cutlass import Float32, Int32, Int64, Uint32
+
+_SmemAllocator = getattr(getattr(cutlass, "memory", None), "SmemAllocator", None) or cute_utils.SmemAllocator
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
 from laoyao_ops._core.registry import CuteAotSpec, canonicalize_key
@@ -286,7 +289,7 @@ class RmsNormSm100:
 
         s_warp = None
         if cutlass.const_expr(warps_per_row > 1):
-            smem_alloc = cutlass.memory.SmemAllocator()
+            smem_alloc = _SmemAllocator()
             s_warp = smem_alloc.allocate_tensor(
                 Float32, cute.make_layout((warps_per_row,)), 16
             )
@@ -491,7 +494,7 @@ class FusedAddRmsNormSm100:
 
         s_warp = None
         if cutlass.const_expr(warps_per_row > 1):
-            smem_alloc = cutlass.memory.SmemAllocator()
+            smem_alloc = _SmemAllocator()
             s_warp = smem_alloc.allocate_tensor(
                 Float32, cute.make_layout((warps_per_row,)), 16
             )
@@ -663,7 +666,7 @@ class RmsNormDynamicSm100:
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
 
-        smem_alloc = cutlass.memory.SmemAllocator()
+        smem_alloc = _SmemAllocator()
         s_warp = smem_alloc.allocate_tensor(
             Float32, cute.make_layout((self.num_warps,)), 16
         )
@@ -745,7 +748,7 @@ class FusedAddRmsNormDynamicSm100:
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
 
-        smem_alloc = cutlass.memory.SmemAllocator()
+        smem_alloc = _SmemAllocator()
         s_warp = smem_alloc.allocate_tensor(
             Float32, cute.make_layout((self.num_warps,)), 16
         )

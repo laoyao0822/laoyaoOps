@@ -47,8 +47,10 @@ from typing import Any
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import cutlass.utils as cute_utils
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
-from cutlass.memory import SmemAllocator
+
+SmemAllocator = getattr(getattr(cutlass, "memory", None), "SmemAllocator", None) or cute_utils.SmemAllocator
 
 # ---------------------------------------------------------------------------
 # Workspace sizing constants (tiny fixed buffers, independent of large B)
@@ -290,7 +292,8 @@ def _warp_inclusive_scan_i32(val: cutlass.Int32, lane: cutlass.Int32) -> cutlass
     cur = val
     for step in cutlass.range_constexpr(5):
         d = 1 << step
-        other = cute.arch.shuffle_sync_up(cur, offset=d)
+        # Explicit mask_and_clamp=0 (lower clamp for PTX shfl.sync.up; cutlass 4.6.2 defaults to 31).
+        other = cute.arch.shuffle_sync_up(cur, offset=d, mask_and_clamp=0)
         if lane >= cutlass.Int32(d):
             cur = cur + other
     return cur
@@ -301,7 +304,7 @@ def _warp_inclusive_scan_f32(val: cutlass.Float32, lane: cutlass.Int32) -> cutla
     cur = val
     for step in cutlass.range_constexpr(5):
         d = 1 << step
-        other = cute.arch.shuffle_sync_up(cur, offset=d)
+        other = cute.arch.shuffle_sync_up(cur, offset=d, mask_and_clamp=0)
         if lane >= cutlass.Int32(d):
             cur = cur + other
     return cur
@@ -903,7 +906,7 @@ class TopPSampleSm100:
 
             # Exact monotone exclusive warp prefix via shuffle_sync_up (no FP32 subtraction gap/overlap).
             w_incl = _warp_inclusive_scan_f32(t_mass, lane)
-            w_prev = cute.arch.shuffle_sync_up(w_incl, offset=1)
+            w_prev = cute.arch.shuffle_sync_up(w_incl, offset=1, mask_and_clamp=0)
             w_excl = w_prev if lane > cutlass.Int32(0) else cutlass.Float32(0.0)
             if lane == cutlass.Int32(31):
                 s_warp_f[wid] = w_incl
@@ -926,7 +929,7 @@ class TopPSampleSm100:
             if wid == cutlass.Int32(0):
                 wv = s_warp_f[lane] if lane < cutlass.Int32(self.num_warps) else cutlass.Float32(0.0)
                 ws = _warp_inclusive_scan_f32(wv, lane)
-                ws_prev = cute.arch.shuffle_sync_up(ws, offset=1)
+                ws_prev = cute.arch.shuffle_sync_up(ws, offset=1, mask_and_clamp=0)
                 ws_excl = ws_prev if lane > cutlass.Int32(0) else cutlass.Float32(0.0)
                 if lane < cutlass.Int32(self.num_warps):
                     s_warp_f[lane] = ws_excl
@@ -2363,7 +2366,7 @@ class TopPSampleSm100:
                     if cutlass.Float32(rVec[kk]) == tau_k:
                         t_cnt = t_cnt + cutlass.Int32(1)
             w_incl = _warp_inclusive_scan_i32(t_cnt, lane)
-            w_prev = cute.arch.shuffle_sync_up(w_incl, offset=1)
+            w_prev = cute.arch.shuffle_sync_up(w_incl, offset=1, mask_and_clamp=0)
             w_excl = w_prev if lane > cutlass.Int32(0) else cutlass.Int32(0)
             if lane == cutlass.Int32(31):
                 s_warp_i[wid] = w_incl
@@ -2372,7 +2375,7 @@ class TopPSampleSm100:
             if wid == cutlass.Int32(0):
                 wc = s_warp_i[lane] if lane < cutlass.Int32(self.num_warps) else cutlass.Int32(0)
                 ws = _warp_inclusive_scan_i32(wc, lane)
-                ws_prev = cute.arch.shuffle_sync_up(ws, offset=1)
+                ws_prev = cute.arch.shuffle_sync_up(ws, offset=1, mask_and_clamp=0)
                 ws_excl = ws_prev if lane > cutlass.Int32(0) else cutlass.Int32(0)
                 if lane < cutlass.Int32(self.num_warps):
                     s_warp_i[lane] = ws_excl
