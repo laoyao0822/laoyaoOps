@@ -62,6 +62,7 @@ laoyaoOps/
 │   ├── __init__.py                      # 顶层统一 API 导出
 │   ├── _core/                           # 运行时底座
 │   │   ├── arch.py                      # GPU 算力探测（sm_103a / sm_100a / sm_90a）
+│   │   ├── dtypes.py                    # KVCacheFormat / ExecPhase 与 AOT dtype key 规范
 │   │   ├── loader.py                    # manifest 解析、TVM-FFI .so 加载与符号缓存
 │   │   ├── registry.py                  # AOT kernel spec 注册表与 key 规范化
 │   │   └── workspace.py                 # 按 (device, stream) 隔离的只增工作区复用
@@ -92,10 +93,10 @@ laoyaoOps/
 │   │   │   └── kimi_k3/                 # attn_res_triton
 │   │   ├── sm100/                       # Blackwell (SM100/SM103) CuTe DSL 实现
 │   │   │   ├── _utils/                  # Blackwell 公共原语（tcgen05 / TMA / PDL / swizzle）
-│   │   │   ├── basic/                   # mla_output_gate / skinny_gemm
-│   │   │   ├── kda/                     # chunk_kkt / chunk_h / chunk_o / fused_decode
-│   │   │   ├── mla_dsa/                 # sparse_mla / indexer_mqa_logits
-│   │   │   ├── moe/                     # mxfp4_grouped_gemm / fused_routing
+│   │   │   ├── basic/                   # mla_output_gate / skinny_gemm_bf16
+│   │   │   ├── kda/                     # 按阶段拆：prefill/{chunk_kkt,chunk_h,chunk_o} · decode/fused_decode
+│   │   │   ├── mla_dsa/                 # 按阶段×精度拆：prefill/ & decode/ 下独立实现 bf16 / fp8 / fp8_ds / mxfp4
+│   │   │   ├── moe/                     # 按阶段拆：prefill/ & decode/ 下独立实现 grouped_gemm_mxfp4
 │   │   │   └── kimi_k3/                 # attn_res_tma / latent_moe_tail
 │   │   └── sm90/                        # [预留] Hopper CuTe DSL（wgmma，与 sm100 隔离）
 │   └── aot/                             # 【离线 AOT 构建器】
@@ -106,6 +107,24 @@ laoyaoOps/
 ├── tests/                               # 单元测试（精度 vs ref + CUDA Graph + 槽 0 边界）
 └── benchmarks/                          # 单算子 & K3.1p 关键 shape 基准（对标 vLLM/SGLang）
 ```
+
+### 阶段（Prefill / Decode）与精度/格式拆分原则
+
+Attention、Linear Attention 与 MoE 在不同执行阶段与不同量化格式下的算法和微架构路径截然不同，统一遵循以下拆分规则：
+
+1. **Prefill / Decode / Verify 显式分离**：
+   - **Attention 与 KDA**：对外 `api/` 直接提供 `*_prefill` 与 `*_decode`（及后续投机解码 `*_verify`）独立入口，内部 `kernels/` 按 `prefill/`、`decode/` 分目录：
+     - **KDA**：`prefill/` 走 TensorCore 块级 WY 算法（`chunk_kkt` / `chunk_h` / `chunk_o`），`decode/` 走单步带宽受限三合一融合递推（`fused_decode`），`verify/` 走 `replayssm_verify`；
+     - **Sparse-MLA + DSA**：`prefill/` 走 ragged/chunked MHA + 大批量 causal Indexer，`decode/` 走权重吸收 MQA（`W_UK`/`W_UV`）+ split-KV + 小批量 Indexer；
+     - **Full Attention**：`prefill/` 走 varlen FlashAttention，`decode/` 走 Paged Split-KV Decode。
+   - **MoE 与 GEMM**：对外保持统一语义接口，内部按 token 规模或 `ExecPhase` 路由到 `prefill/`（大 M 高吞吐 tile）或 `decode/`（小 M 低延迟 Skinny/Split-K tile）。
+2. **精度与物理格式：按微架构路径是否同构决定拆文件 vs 模板化**：
+   - **路径不同构 → 拆独立核文件**（MMA 指令、Tile/Swizzle、TMA/TMEM 流水线或 Scale 处理不同时绝不硬揉在一个文件里用 `if const_expr` 堆分支）：
+     - MLA KV 区分 `KVCacheFormat.BF16`、`FP8_E4M3`（576B/tok）、`FP8_DS_MLA`（656B/tok 打包格式），各自独立实现；
+     - DSA Indexer KV 区分 `BF16`、`FP8_E4M3`（132B/tok）、`MXFP4`（packed FP4 + UE8M0），各自独立实现；
+     - MoE Grouped GEMM 区分 `MXFP4×MXFP8`（`tcgen05` block-scaled）与 `BF16`。
+   - **核心计算同构、仅状态读写位宽不同 → 参数模板化 + AOT 展开多 symbol**：
+     - 如 KDA 核内递推与门控一律 FP32 计算，仅 `ssm_state` 池支持 `fp32` 与 `bf16` 两种存储精度，由 `ssm_state.dtype` 自动路由到对应 AOT symbol（如 `state=fp32` / `state=bf16`）。
 
 ---
 
