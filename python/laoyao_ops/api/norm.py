@@ -1,4 +1,8 @@
-"""Public normalization operator APIs (RMSNorm, Fused-Add-RMSNorm)."""
+"""Public normalization operator APIs (RMSNorm, Fused-Add-RMSNorm).
+
+All APIs dispatch deterministically to precompiled CuTe DSL AOT `.so` kernels
+with strict Fail-Fast validation and zero silent fallback.
+"""
 
 from __future__ import annotations
 
@@ -6,10 +10,18 @@ from typing import Optional
 
 import torch
 
-from laoyao_ops.kernels.triton.basic.rmsnorm import (
-    fused_add_rmsnorm_triton,
-    rmsnorm_triton,
-)
+from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.registry import canonicalize_key
+
+_INT32_MAX = (1 << 31) - 1
+_KNOWN_HIDDEN_SIZES: tuple[int, ...] = (128, 512, 1536, 3584, 7168)
+_BF16_KEYS: dict[int, str] = {
+    h: canonicalize_key(dtype="bf16", hidden_size=h) for h in _KNOWN_HIDDEN_SIZES
+}
+
+
+def _norm_key(hidden_size: int) -> str:
+    return _BF16_KEYS.get(hidden_size) or canonicalize_key(dtype="bf16", hidden_size=hidden_size)
 
 
 def rmsnorm(
@@ -18,10 +30,45 @@ def rmsnorm(
     eps: float = 1e-5,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """RMSNorm over the last dimension of a flat varlen [T, H] CUDA tensor."""
+    """RMSNorm over the last dimension of a contiguous BF16 CUDA tensor [..., H].
+
+    Always executes the precompiled CuTe DSL AOT `.so` kernel (fail-fast, zero silent fallback).
+    """
     if not x.is_cuda or not weight.is_cuda:
         raise ValueError("rmsnorm requires CUDA tensors")
-    return rmsnorm_triton(x, weight, eps=eps, out=out)
+    if x.device != weight.device:
+        raise ValueError(f"x and weight must be on the same device, got {x.device} vs {weight.device}")
+    if x.ndim < 2:
+        raise ValueError(f"rmsnorm requires at least 2D input [..., H], got shape {tuple(x.shape)}")
+    h = x.shape[-1]
+    if weight.shape != (h,):
+        raise ValueError(f"weight must have shape ({h},), got {tuple(weight.shape)}")
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise ValueError(f"rmsnorm only supports torch.bfloat16, got x={x.dtype}, weight={weight.dtype}")
+
+    if out is None:
+        out = torch.empty_like(x)
+    elif out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+        raise ValueError("out must match x in shape, dtype, and device")
+
+    if not (x.is_contiguous() and weight.is_contiguous() and out.is_contiguous()):
+        raise ValueError("rmsnorm requires contiguous x, weight, and out tensors")
+
+    x_2d = x.view(-1, h)
+    out_2d = out.view(-1, h)
+    num_rows = x_2d.shape[0]
+    if num_rows > _INT32_MAX:
+        raise ValueError(f"rmsnorm supports at most {_INT32_MAX} rows, got {num_rows}")
+
+    aot_fn = require_aot_kernel("rmsnorm", _norm_key(h), device_index=x.device.index)
+    if num_rows == 0:
+        return out
+
+    if (x_2d.data_ptr() & 31) != 0 or (weight.data_ptr() & 31) != 0 or (out_2d.data_ptr() & 31) != 0:
+        raise ValueError("rmsnorm requires 32-byte aligned x, weight, and out tensors")
+
+    aot_fn(x_2d, weight, out_2d, float(eps))
+    return out
 
 
 def fused_add_rmsnorm(
@@ -31,7 +78,62 @@ def fused_add_rmsnorm(
     eps: float = 1e-5,
     out: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """In-place residual addition `residual += x` fused with RMSNorm, returning `(normed, residual)`."""
-    if not x.is_cuda or not residual.is_cuda or not weight.is_cuda:
+    """In-place residual addition `residual += x` fused with RMSNorm, returning `(normed, residual)`.
+
+    Always executes the precompiled CuTe DSL AOT `.so` kernel (fail-fast, zero silent fallback).
+    """
+    if not (x.is_cuda and residual.is_cuda and weight.is_cuda):
         raise ValueError("fused_add_rmsnorm requires CUDA tensors")
-    return fused_add_rmsnorm_triton(x, residual, weight, eps=eps, out=out)
+    if x.device != residual.device or x.device != weight.device:
+        raise ValueError("x, residual, and weight must be on the same CUDA device")
+    if x.ndim < 2:
+        raise ValueError(
+            f"fused_add_rmsnorm requires at least 2D input [..., H], got shape {tuple(x.shape)}"
+        )
+    if residual.shape != x.shape:
+        raise ValueError(
+            f"residual shape {tuple(residual.shape)} must match x shape {tuple(x.shape)}"
+        )
+    h = x.shape[-1]
+    if weight.shape != (h,):
+        raise ValueError(f"weight must have shape ({h},), got {tuple(weight.shape)}")
+    if x.dtype != torch.bfloat16 or residual.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise ValueError(
+            f"fused_add_rmsnorm only supports torch.bfloat16, "
+            f"got x={x.dtype}, residual={residual.dtype}, weight={weight.dtype}"
+        )
+
+    if out is None:
+        out = torch.empty_like(x)
+    elif out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+        raise ValueError("out must match x in shape, dtype, and device")
+
+    if not (
+        x.is_contiguous()
+        and residual.is_contiguous()
+        and weight.is_contiguous()
+        and out.is_contiguous()
+    ):
+        raise ValueError("fused_add_rmsnorm requires contiguous x, residual, weight, and out tensors")
+
+    x_2d = x.view(-1, h)
+    res_2d = residual.view(-1, h)
+    out_2d = out.view(-1, h)
+    num_rows = x_2d.shape[0]
+    if num_rows > _INT32_MAX:
+        raise ValueError(f"fused_add_rmsnorm supports at most {_INT32_MAX} rows, got {num_rows}")
+
+    aot_fn = require_aot_kernel("fused_add_rmsnorm", _norm_key(h), device_index=x.device.index)
+    if num_rows == 0:
+        return out, residual
+
+    if (
+        (x_2d.data_ptr() & 31) != 0
+        or (res_2d.data_ptr() & 31) != 0
+        or (weight.data_ptr() & 31) != 0
+        or (out_2d.data_ptr() & 31) != 0
+    ):
+        raise ValueError("fused_add_rmsnorm requires 32-byte aligned x, residual, weight, and out tensors")
+
+    aot_fn(x_2d, res_2d, weight, out_2d, float(eps))
+    return out, residual

@@ -14,11 +14,22 @@ def _compile_mla_output_gate_bf16(arch: str):
 @PROFILE_REGISTRY.register("kimi_k31p_sm103")
 def kimi_k31p_sm103_specs() -> list[CuteAotSpec]:
     """Static CuTe DSL kernel specialization matrix for Kimi K3.1 Pro @ SM103."""
-    return [
+    from laoyao_ops.kernels.sm100.basic.activation import get_activation_aot_specs
+    from laoyao_ops.kernels.sm100.basic.rmsnorm import get_rmsnorm_aot_specs
+    from laoyao_ops.kernels.sm100.kimi_k3.attn_res import get_attn_res_aot_specs
+
+    specs: list[CuteAotSpec] = [
         CuteAotSpec(
             op_name="mla_output_gate",
             static_key=canonicalize_key(dtype="bf16"),
             compile_fn=_compile_mla_output_gate_bf16,
-            description="Kimi-K3.1 MLA output gate bf16(x * bf16(sigmoid(gate))), dynamic SymInt length (div by 8)",
+            description=(
+                "Kimi-K3.1 MLA output gate bf16(x * bf16(sigmoid(gate))), "
+                "dynamic SymInt length (div by 8)"
+            ),
         ),
     ]
+    specs.extend(get_rmsnorm_aot_specs())
+    specs.extend(get_activation_aot_specs())
+    specs.extend(get_attn_res_aot_specs())
+    return specs

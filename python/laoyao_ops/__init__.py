@@ -6,6 +6,7 @@ from laoyao_ops._core.arch import get_arch_tag, get_device_arch
 from laoyao_ops._core.dtypes import ExecPhase, KVCacheFormat
 from laoyao_ops._core.loader import aot_status
 from laoyao_ops.api import (
+    attn_residual,
     fused_add_rmsnorm,
     mla_output_gate,
     rmsnorm,
@@ -20,6 +21,7 @@ __all__ = [
     "ExecPhase",
     "KVCacheFormat",
     "aot_status",
+    "attn_residual",
     "fused_add_rmsnorm",
     "get_arch_tag",
     "get_device_arch",

@@ -1,0 +1,736 @@
+"""Blackwell SM100/SM103 CuTe DSL kernels for RMSNorm and Fused-Add-RMSNorm.
+
+Targets Kimi K3.1 Pro static hidden sizes H in {128, 512, 1536, 3584, 7168} on
+NVIDIA Blackwell (SM100/SM103) with offline AOT compilation to standalone
+TVM-FFI `.so` libraries and dynamic `SymInt` token count `T`.
+
+Key SM100/SM103 optimizations:
+- 256-bit vectorized global loads/stores (`ld.global.L2::256B.v8.b32`,
+  `st.global.v8.b32` = 16 x bf16 per instruction) and 128-bit (`v4.b32`) where
+  higher thread parallelism lowers decode latency (H=1536 decode).
+- Single-pass register residency: `x` (and `residual`) are loaded once and kept
+  packed as `bf16x2` (`uint32`) words in registers across the reduction (halving
+  register footprint vs FP32 caching).
+- Upfront load issuing (x, residual, and read-only `nc` weight issued together
+  before dependent arithmetic/reduction) to maximize memory-level parallelism
+  and overlap cold-cache weight fetch latency with variance reduction.
+- Packed SM103 FP32x2 FMA (`fma.rn.f32x2`) for 2-wide FP32 sum-of-squares, and
+  native `add.rn.bf16x2` / `cvt.rn.bf16x2.f32` / `mul.rn.bf16x2` reproducing
+  exact PyTorch BF16 rounding:
+    normed = (x_f32 * rsqrt(mean(x_f32^2) + eps)).to(bf16) * weight
+    res_new = bf16(x + residual)
+- Single-barrier block reduction: warp butterfly shuffle -> tiny SMEM write ->
+  single `sync_threads()` -> uniform broadcast pairwise tree sum in every warp
+  (eliminating the second CTA barrier used by CUB BlockReduce), and zero-SMEM /
+  zero-barrier warp or sub-warp reductions for H in {128, 512, 1536-prefill}.
+- Dual-regime host dispatch inside `@cute.jit` (100% CUDA Graph compatible):
+  automatically routes Decode (`T <= threshold`) vs Prefill (`T > threshold`) to
+  regime-optimal CTA geometries inside one TVM-FFI symbol, with safe `T == 0`
+  no-op guard and Programmatic Dependent Launch (`use_pdl=True`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import partial
+from typing import Any, Sequence
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+from cutlass import Float32, Int32, Int64
+from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+
+from laoyao_ops._core.registry import CuteAotSpec, canonicalize_key
+from laoyao_ops.kernels.sm100._utils.ptx import (
+    add_bf16x2,
+    compute_inv_rms,
+    load_u32x4_addr,
+    load_u32x8_addr,
+    norm_mul_bf16x2,
+    pairwise_sum,
+    ptr_to_i64,
+    sq_accum_bf16x2,
+    store_u32x4_addr,
+    store_u32x8_addr,
+    warp_reduce_sum,
+)
+
+SUPPORTED_HIDDEN_SIZES: tuple[int, ...] = (128, 512, 1536, 3584, 7168)
+
+
+# ---------------------------------------------------------------------------
+# Regime-optimal CTA geometry table for Kimi K3.1 Pro on Blackwell SM100/SM103
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _KernelConfig:
+    threads_per_row: int
+    rows_per_cta: int
+    vec_elems: int  # 16 (256-bit v8.b32) or 8 (128-bit v4.b32)
+
+    @property
+    def threads(self) -> int:
+        return self.threads_per_row * self.rows_per_cta
+
+    @property
+    def warps_per_row(self) -> int:
+        return max(self.threads_per_row // 32, 1)
+
+    @property
+    def subwarp_width(self) -> int:
+        return min(self.threads_per_row, 32)
+
+    @property
+    def words_per_vec(self) -> int:
+        return self.vec_elems // 2
+
+
+@dataclass(frozen=True)
+class _OpSchedule:
+    decode: _KernelConfig
+    prefill: _KernelConfig
+    decode_max_rows: int
+
+    @property
+    def is_unified(self) -> bool:
+        return self.decode == self.prefill
+
+
+def _select_schedule(hidden_size: int, *, fused: bool) -> _OpSchedule:
+    if hidden_size == 128:
+        # 8 threads x 16 bf16 (256-bit) = 128; full warps (32 / 128 threads), zero barriers.
+        return _OpSchedule(
+            decode=_KernelConfig(threads_per_row=8, rows_per_cta=4, vec_elems=16),
+            prefill=_KernelConfig(threads_per_row=8, rows_per_cta=16, vec_elems=16),
+            decode_max_rows=128,
+        )
+    if hidden_size == 512:
+        # 32 threads (1 warp) x 16 bf16 = 512; zero SMEM, zero CTA barriers.
+        return _OpSchedule(
+            decode=_KernelConfig(threads_per_row=32, rows_per_cta=1, vec_elems=16),
+            prefill=_KernelConfig(threads_per_row=32, rows_per_cta=4, vec_elems=16),
+            decode_max_rows=64,
+        )
+    if hidden_size == 1536:
+        # Decode: 192 threads (6 warps) x 8 bf16 -> sub-us latency.
+        # Prefill: 32 threads (1 warp) x 3 x 16 bf16, 4 rows/CTA -> zero CTA barriers.
+        return _OpSchedule(
+            decode=_KernelConfig(threads_per_row=192, rows_per_cta=1, vec_elems=8),
+            prefill=_KernelConfig(threads_per_row=32, rows_per_cta=4, vec_elems=16),
+            decode_max_rows=256,
+        )
+    if hidden_size == 3584:
+        # 224 threads (7 warps) x 1 x 16 bf16 = 3584 exact, zero branches.
+        cfg = _KernelConfig(threads_per_row=224, rows_per_cta=1, vec_elems=16)
+        return _OpSchedule(decode=cfg, prefill=cfg, decode_max_rows=0)
+    if hidden_size == 7168:
+        if not fused:
+            # 224 threads (7 warps) x 2 x 16 bf16 = 7168 exact; wins both Decode & Prefill.
+            cfg = _KernelConfig(threads_per_row=224, rows_per_cta=1, vec_elems=16)
+            return _OpSchedule(decode=cfg, prefill=cfg, decode_max_rows=0)
+        # FusedAddRMSNorm H=7168:
+        # Decode: 224 threads (7 warps) x 2 x 16 bf16 -> lowest graph latency (1.57us).
+        # Prefill: 448 threads (14 warps) x 1 x 16 bf16 -> lowest reg pressure & peak HBM BW.
+        return _OpSchedule(
+            decode=_KernelConfig(threads_per_row=224, rows_per_cta=1, vec_elems=16),
+            prefill=_KernelConfig(threads_per_row=448, rows_per_cta=1, vec_elems=16),
+            decode_max_rows=256,
+        )
+    raise ValueError(
+        f"Unsupported hidden_size={hidden_size} for SM100 RMSNorm; "
+        f"supported sizes: {SUPPORTED_HIDDEN_SIZES}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shared device body helpers
+# ---------------------------------------------------------------------------
+
+
+@cute.jit
+def _load_vec_addr(addr: Int64, vec_elems: cutlass.Constexpr[int], policy: cutlass.Constexpr[str]):
+    if cutlass.const_expr(vec_elems == 16):
+        return load_u32x8_addr(addr, policy=policy)
+    return load_u32x4_addr(addr, policy=policy)
+
+
+@cute.jit
+def _store_vec_addr(addr: Int64, words, vec_elems: cutlass.Constexpr[int]):
+    if cutlass.const_expr(vec_elems == 16):
+        store_u32x8_addr(addr, words)
+    else:
+        store_u32x4_addr(addr, words)
+
+
+@cute.jit
+def _accum_vec_squares(
+    vec_words,
+    words_per_vec: cutlass.Constexpr[int],
+    acc0: Float32,
+    acc1: Float32,
+):
+    """Packed FP32x2 sum of squares for a bf16x2 vector (minimal register footprint)."""
+    for i in cutlass.range_constexpr(words_per_vec):
+        acc0, acc1 = sq_accum_bf16x2(vec_words[i], acc0, acc1)
+    return acc0, acc1
+
+
+@cute.jit
+def _block_reduce_row(
+    local_sum: Float32,
+    rtid: Int32,
+    subwarp_width: cutlass.Constexpr[int],
+    warps_per_row: cutlass.Constexpr[int],
+    s_warp,
+) -> Float32:
+    wsum = warp_reduce_sum(local_sum, subwarp_width)
+    if cutlass.const_expr(warps_per_row > 1):
+        warp_id = rtid >> 5
+        lane_id = rtid & 31
+        if lane_id == 0:
+            s_warp[warp_id] = wsum
+        cute.arch.sync_threads()
+        vals = [s_warp[k] for k in range(warps_per_row)]
+        return pairwise_sum(vals)
+    return wsum
+
+
+# ---------------------------------------------------------------------------
+# RMSNorm SM100/SM103 kernel class
+# ---------------------------------------------------------------------------
+
+
+class RmsNormSm100:
+    """Blackwell SM100/SM103 CuTe DSL RMSNorm with dual-regime Decode/Prefill dispatch."""
+
+    def __init__(self, hidden_size: int, *, use_pdl: bool = True) -> None:
+        self.hidden_size = int(hidden_size)
+        self.use_pdl = bool(use_pdl)
+        self.schedule = _select_schedule(self.hidden_size, fused=False)
+        for cfg in (self.schedule.decode, self.schedule.prefill):
+            assert self.hidden_size % (cfg.threads_per_row * cfg.vec_elems) == 0
+            assert cfg.threads % 32 == 0, "CTA thread count must be a multiple of warp size (32)"
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        stream: cuda.CUstream,
+    ):
+        num_rows = cute.size(x, mode=[0])
+        if num_rows > 0:
+            if cutlass.const_expr(self.schedule.is_unified):
+                cfg = self.schedule.prefill
+                grid_x = cute.ceil_div(num_rows, cfg.rows_per_cta)
+                self.prefill_kernel(x, weight, out, eps, num_rows).launch(
+                    grid=(grid_x, 1, 1),
+                    block=(cfg.threads, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                if num_rows <= self.schedule.decode_max_rows:
+                    dcfg = self.schedule.decode
+                    grid_x = cute.ceil_div(num_rows, dcfg.rows_per_cta)
+                    self.decode_kernel(x, weight, out, eps, num_rows).launch(
+                        grid=(grid_x, 1, 1),
+                        block=(dcfg.threads, 1, 1),
+                        stream=stream,
+                        use_pdl=self.use_pdl,
+                    )
+                else:
+                    pcfg = self.schedule.prefill
+                    grid_x = cute.ceil_div(num_rows, pcfg.rows_per_cta)
+                    self.prefill_kernel(x, weight, out, eps, num_rows).launch(
+                        grid=(grid_x, 1, 1),
+                        block=(pcfg.threads, 1, 1),
+                        stream=stream,
+                        use_pdl=self.use_pdl,
+                    )
+
+    @cute.jit
+    def _run_body(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        num_rows: Int32,
+        cfg: cutlass.Constexpr[_KernelConfig],
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        tid, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+
+        if cutlass.const_expr(cfg.rows_per_cta == 1):
+            row = bidx
+            rtid = tid
+        else:
+            row = bidx * cfg.rows_per_cta + (tid // cfg.threads_per_row)
+            rtid = tid % cfg.threads_per_row
+
+        vecs_per_thread: cutlass.Constexpr[int] = (
+            self.hidden_size // (cfg.threads_per_row * cfg.vec_elems)
+        )
+        words_per_vec: cutlass.Constexpr[int] = cfg.words_per_vec
+        warps_per_row: cutlass.Constexpr[int] = cfg.warps_per_row
+        subwarp_width: cutlass.Constexpr[int] = cfg.subwarp_width
+        is_subwarp: cutlass.Constexpr[bool] = cfg.threads_per_row < 32
+
+        s_warp = None
+        if cutlass.const_expr(warps_per_row > 1):
+            smem_alloc = cutlass.memory.SmemAllocator()
+            s_warp = smem_alloc.allocate_tensor(
+                Float32, cute.make_layout((warps_per_row,)), 16
+            )
+
+        row_stride_bytes: cutlass.Constexpr[int] = self.hidden_size * 2
+        vec_bytes: cutlass.Constexpr[int] = cfg.vec_elems * 2
+
+        if cutlass.const_expr(is_subwarp):
+            # All 32 lanes stay active across shfl.sync; row 0 is guaranteed valid (num_rows > 0).
+            in_bounds = row < num_rows
+            safe_row = row if in_bounds else Int32(0)
+            row_off = Int64(safe_row) * Int64(row_stride_bytes)
+            x_row_addr = ptr_to_i64(x.iterator) + row_off
+            w_base_addr = ptr_to_i64(weight.iterator)
+            o_row_addr = ptr_to_i64(out.iterator) + row_off
+
+            x_regs = []
+            w_regs = []
+            for g in cutlass.range_constexpr(vecs_per_thread):
+                col_bytes = Int64((rtid + g * cfg.threads_per_row) * vec_bytes)
+                x_regs.append(_load_vec_addr(x_row_addr + col_bytes, cfg.vec_elems, "L2::256B"))
+                w_regs.append(_load_vec_addr(w_base_addr + col_bytes, cfg.vec_elems, "nc.L2::256B"))
+
+            acc0 = Float32(0.0)
+            acc1 = Float32(0.0)
+            for g in cutlass.range_constexpr(vecs_per_thread):
+                acc0, acc1 = _accum_vec_squares(x_regs[g], words_per_vec, acc0, acc1)
+
+            total = warp_reduce_sum(acc0 + acc1, subwarp_width)
+            inv_rms = compute_inv_rms(total, eps, Float32(float(self.hidden_size)))
+
+            if in_bounds:
+                for g in cutlass.range_constexpr(vecs_per_thread):
+                    col_bytes = Int64((rtid + g * cfg.threads_per_row) * vec_bytes)
+                    xv = x_regs[g]
+                    wv = w_regs[g]
+                    ov = tuple(
+                        norm_mul_bf16x2(xv[i], wv[i], inv_rms)
+                        for i in range(words_per_vec)
+                    )
+                    _store_vec_addr(o_row_addr + col_bytes, ov, cfg.vec_elems)
+        else:
+            # Either 1 row/CTA or warp-uniform multi-row/CTA (threads_per_row == 32).
+            if cutlass.const_expr(cfg.rows_per_cta == 1) or row < num_rows:
+                row_off = Int64(row) * Int64(row_stride_bytes)
+                x_row_addr = ptr_to_i64(x.iterator) + row_off
+                w_base_addr = ptr_to_i64(weight.iterator)
+                o_row_addr = ptr_to_i64(out.iterator) + row_off
+
+                x_regs = []
+                w_regs = []
+                for g in cutlass.range_constexpr(vecs_per_thread):
+                    col_bytes = Int64((rtid + g * cfg.threads_per_row) * vec_bytes)
+                    x_regs.append(_load_vec_addr(x_row_addr + col_bytes, cfg.vec_elems, "L2::256B"))
+                    w_regs.append(_load_vec_addr(w_base_addr + col_bytes, cfg.vec_elems, "nc.L2::256B"))
+
+                acc0 = Float32(0.0)
+                acc1 = Float32(0.0)
+                for g in cutlass.range_constexpr(vecs_per_thread):
+                    acc0, acc1 = _accum_vec_squares(x_regs[g], words_per_vec, acc0, acc1)
+
+                total = _block_reduce_row(
+                    acc0 + acc1,
+                    rtid,
+                    subwarp_width,
+                    warps_per_row,
+                    s_warp,
+                )
+                inv_rms = compute_inv_rms(total, eps, Float32(float(self.hidden_size)))
+
+                for g in cutlass.range_constexpr(vecs_per_thread):
+                    col_bytes = Int64((rtid + g * cfg.threads_per_row) * vec_bytes)
+                    xv = x_regs[g]
+                    wv = w_regs[g]
+                    ov = tuple(
+                        norm_mul_bf16x2(xv[i], wv[i], inv_rms)
+                        for i in range(words_per_vec)
+                    )
+                    _store_vec_addr(o_row_addr + col_bytes, ov, cfg.vec_elems)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.kernel
+    def decode_kernel(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        num_rows: Int32,
+    ):
+        self._run_body(x, weight, out, eps, num_rows, self.schedule.decode)
+
+    @cute.kernel
+    def prefill_kernel(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        num_rows: Int32,
+    ):
+        self._run_body(x, weight, out, eps, num_rows, self.schedule.prefill)
+
+
+# ---------------------------------------------------------------------------
+# Fused-Add-RMSNorm SM100/SM103 kernel class
+# ---------------------------------------------------------------------------
+
+
+class FusedAddRmsNormSm100:
+    """Blackwell SM100/SM103 CuTe DSL Fused-Add-RMSNorm.
+
+    Computes in a single pass:
+      residual[t, :] = bf16(x[t, :] + residual[t, :])  (updated in-place)
+      out[t, :]      = bf16((residual_f32 * rsqrt(mean(residual_f32^2) + eps)).to(bf16) * weight)
+    Safe even when `out` aliases `x` because every thread reads all of its `x`
+    elements into registers before any store to `out`.
+    """
+
+    def __init__(self, hidden_size: int, *, use_pdl: bool = True) -> None:
+        self.hidden_size = int(hidden_size)
+        self.use_pdl = bool(use_pdl)
+        self.schedule = _select_schedule(self.hidden_size, fused=True)
+        for cfg in (self.schedule.decode, self.schedule.prefill):
+            assert self.hidden_size % (cfg.threads_per_row * cfg.vec_elems) == 0
+            assert cfg.threads % 32 == 0, "CTA thread count must be a multiple of warp size (32)"
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        residual: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        stream: cuda.CUstream,
+    ):
+        num_rows = cute.size(x, mode=[0])
+        if num_rows > 0:
+            if cutlass.const_expr(self.schedule.is_unified):
+                cfg = self.schedule.prefill
+                grid_x = cute.ceil_div(num_rows, cfg.rows_per_cta)
+                self.prefill_kernel(x, residual, weight, out, eps, num_rows).launch(
+                    grid=(grid_x, 1, 1),
+                    block=(cfg.threads, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                if num_rows <= self.schedule.decode_max_rows:
+                    dcfg = self.schedule.decode
+                    grid_x = cute.ceil_div(num_rows, dcfg.rows_per_cta)
+                    self.decode_kernel(x, residual, weight, out, eps, num_rows).launch(
+                        grid=(grid_x, 1, 1),
+                        block=(dcfg.threads, 1, 1),
+                        stream=stream,
+                        use_pdl=self.use_pdl,
+                    )
+                else:
+                    pcfg = self.schedule.prefill
+                    grid_x = cute.ceil_div(num_rows, pcfg.rows_per_cta)
+                    self.prefill_kernel(x, residual, weight, out, eps, num_rows).launch(
+                        grid=(grid_x, 1, 1),
+                        block=(pcfg.threads, 1, 1),
+                        stream=stream,
+                        use_pdl=self.use_pdl,
+                    )
+
+    @cute.jit
+    def _run_body(
+        self,
+        x: cute.Tensor,
+        residual: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        num_rows: Int32,
+        cfg: cutlass.Constexpr[_KernelConfig],
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        tid, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+
+        if cutlass.const_expr(cfg.rows_per_cta == 1):
+            row = bidx
+            rtid = tid
+        else:
+            row = bidx * cfg.rows_per_cta + (tid // cfg.threads_per_row)
+            rtid = tid % cfg.threads_per_row
+
+        vecs_per_thread: cutlass.Constexpr[int] = (
+            self.hidden_size // (cfg.threads_per_row * cfg.vec_elems)
+        )
+        words_per_vec: cutlass.Constexpr[int] = cfg.words_per_vec
+        warps_per_row: cutlass.Constexpr[int] = cfg.warps_per_row
+        subwarp_width: cutlass.Constexpr[int] = cfg.subwarp_width
+        is_subwarp: cutlass.Constexpr[bool] = cfg.threads_per_row < 32
+
+        s_warp = None
+        if cutlass.const_expr(warps_per_row > 1):
+            smem_alloc = cutlass.memory.SmemAllocator()
+            s_warp = smem_alloc.allocate_tensor(
+                Float32, cute.make_layout((warps_per_row,)), 16
+            )
+
+        row_stride_bytes: cutlass.Constexpr[int] = self.hidden_size * 2
+        vec_bytes: cutlass.Constexpr[int] = cfg.vec_elems * 2
+
+        if cutlass.const_expr(is_subwarp):
+            in_bounds = row < num_rows
+            safe_row = row if in_bounds else Int32(0)
+            row_off = Int64(safe_row) * Int64(row_stride_bytes)
+            x_row_addr = ptr_to_i64(x.iterator) + row_off
+            r_row_addr = ptr_to_i64(residual.iterator) + row_off
+            w_base_addr = ptr_to_i64(weight.iterator)
+            o_row_addr = ptr_to_i64(out.iterator) + row_off
+
+            x_regs = []
+            r_regs = []
+            w_regs = []
+            for g in cutlass.range_constexpr(vecs_per_thread):
+                col_bytes = Int64((rtid + g * cfg.threads_per_row) * vec_bytes)
+                x_regs.append(_load_vec_addr(x_row_addr + col_bytes, cfg.vec_elems, "L2::256B"))
+                r_regs.append(_load_vec_addr(r_row_addr + col_bytes, cfg.vec_elems, "L2::256B"))
+                w_regs.append(_load_vec_addr(w_base_addr + col_bytes, cfg.vec_elems, "nc.L2::256B"))
+
+            sum_regs = []
+            acc0 = Float32(0.0)
+            acc1 = Float32(0.0)
+            for g in cutlass.range_constexpr(vecs_per_thread):
+                col_bytes = Int64((rtid + g * cfg.threads_per_row) * vec_bytes)
+                xv = x_regs[g]
+                rv = r_regs[g]
+                sv = tuple(add_bf16x2(xv[i], rv[i]) for i in range(words_per_vec))
+                if in_bounds:
+                    _store_vec_addr(r_row_addr + col_bytes, sv, cfg.vec_elems)
+                sum_regs.append(sv)
+                acc0, acc1 = _accum_vec_squares(sv, words_per_vec, acc0, acc1)
+
+            total = warp_reduce_sum(acc0 + acc1, subwarp_width)
+            inv_rms = compute_inv_rms(total, eps, Float32(float(self.hidden_size)))
+
+            if in_bounds:
+                for g in cutlass.range_constexpr(vecs_per_thread):
+                    col_bytes = Int64((rtid + g * cfg.threads_per_row) * vec_bytes)
+                    sv = sum_regs[g]
+                    wv = w_regs[g]
+                    ov = tuple(
+                        norm_mul_bf16x2(sv[i], wv[i], inv_rms)
+                        for i in range(words_per_vec)
+                    )
+                    _store_vec_addr(o_row_addr + col_bytes, ov, cfg.vec_elems)
+        else:
+            if cutlass.const_expr(cfg.rows_per_cta == 1) or row < num_rows:
+                row_off = Int64(row) * Int64(row_stride_bytes)
+                x_row_addr = ptr_to_i64(x.iterator) + row_off
+                r_row_addr = ptr_to_i64(residual.iterator) + row_off
+                w_base_addr = ptr_to_i64(weight.iterator)
+                o_row_addr = ptr_to_i64(out.iterator) + row_off
+
+                # Phase 1: Issue x, residual, and weight loads upfront for peak MLP.
+                x_regs = []
+                r_regs = []
+                w_regs = []
+                for g in cutlass.range_constexpr(vecs_per_thread):
+                    col_bytes = Int64((rtid + g * cfg.threads_per_row) * vec_bytes)
+                    x_regs.append(_load_vec_addr(x_row_addr + col_bytes, cfg.vec_elems, "L2::256B"))
+                    r_regs.append(_load_vec_addr(r_row_addr + col_bytes, cfg.vec_elems, "L2::256B"))
+                    w_regs.append(_load_vec_addr(w_base_addr + col_bytes, cfg.vec_elems, "nc.L2::256B"))
+
+                # Phase 2: Native BF16x2 residual add, immediate residual writeback, FP32x2 sum-of-squares.
+                sum_regs = []
+                acc0 = Float32(0.0)
+                acc1 = Float32(0.0)
+                for g in cutlass.range_constexpr(vecs_per_thread):
+                    col_bytes = Int64((rtid + g * cfg.threads_per_row) * vec_bytes)
+                    xv = x_regs[g]
+                    rv = r_regs[g]
+                    sv = tuple(add_bf16x2(xv[i], rv[i]) for i in range(words_per_vec))
+                    _store_vec_addr(r_row_addr + col_bytes, sv, cfg.vec_elems)
+                    sum_regs.append(sv)
+                    acc0, acc1 = _accum_vec_squares(sv, words_per_vec, acc0, acc1)
+
+                # Phase 3: Single-barrier reduction + inverse RMS.
+                total = _block_reduce_row(
+                    acc0 + acc1,
+                    rtid,
+                    subwarp_width,
+                    warps_per_row,
+                    s_warp,
+                )
+                inv_rms = compute_inv_rms(total, eps, Float32(float(self.hidden_size)))
+
+                # Phase 4: Exact BF16 double-rounded normalize * weight & store output.
+                for g in cutlass.range_constexpr(vecs_per_thread):
+                    col_bytes = Int64((rtid + g * cfg.threads_per_row) * vec_bytes)
+                    sv = sum_regs[g]
+                    wv = w_regs[g]
+                    ov = tuple(
+                        norm_mul_bf16x2(sv[i], wv[i], inv_rms)
+                        for i in range(words_per_vec)
+                    )
+                    _store_vec_addr(o_row_addr + col_bytes, ov, cfg.vec_elems)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.kernel
+    def decode_kernel(
+        self,
+        x: cute.Tensor,
+        residual: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        num_rows: Int32,
+    ):
+        self._run_body(x, residual, weight, out, eps, num_rows, self.schedule.decode)
+
+    @cute.kernel
+    def prefill_kernel(
+        self,
+        x: cute.Tensor,
+        residual: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        num_rows: Int32,
+    ):
+        self._run_body(x, residual, weight, out, eps, num_rows, self.schedule.prefill)
+
+
+# ---------------------------------------------------------------------------
+# AOT Compilation & Spec Registration Helpers
+# ---------------------------------------------------------------------------
+
+
+def compile_rmsnorm_sm100(
+    arch_tag: str,
+    hidden_size: int,
+    *,
+    use_pdl: bool = True,
+) -> Any:
+    """Compile RmsNormSm100 with TVM-FFI ABI and dynamic SymInt `num_rows`."""
+    h = int(hidden_size)
+    num_rows = cute.sym_int32()
+    fake_x = make_fake_compact_tensor(
+        cutlass.BFloat16, (num_rows, h), stride_order=(1, 0), assumed_align=32
+    )
+    fake_w = make_fake_compact_tensor(cutlass.BFloat16, (h,), assumed_align=32)
+    fake_o = make_fake_compact_tensor(
+        cutlass.BFloat16, (num_rows, h), stride_order=(1, 0), assumed_align=32
+    )
+    fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+
+    return cute.compile(
+        RmsNormSm100(hidden_size=h, use_pdl=use_pdl),
+        fake_x,
+        fake_w,
+        fake_o,
+        Float32(1e-5),
+        fake_stream,
+        options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
+    )
+
+
+def compile_fused_add_rmsnorm_sm100(
+    arch_tag: str,
+    hidden_size: int,
+    *,
+    use_pdl: bool = True,
+) -> Any:
+    """Compile FusedAddRmsNormSm100 with TVM-FFI ABI and dynamic SymInt `num_rows`."""
+    h = int(hidden_size)
+    num_rows = cute.sym_int32()
+    fake_x = make_fake_compact_tensor(
+        cutlass.BFloat16, (num_rows, h), stride_order=(1, 0), assumed_align=32
+    )
+    fake_r = make_fake_compact_tensor(
+        cutlass.BFloat16, (num_rows, h), stride_order=(1, 0), assumed_align=32
+    )
+    fake_w = make_fake_compact_tensor(cutlass.BFloat16, (h,), assumed_align=32)
+    fake_o = make_fake_compact_tensor(
+        cutlass.BFloat16, (num_rows, h), stride_order=(1, 0), assumed_align=32
+    )
+    fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+
+    return cute.compile(
+        FusedAddRmsNormSm100(hidden_size=h, use_pdl=use_pdl),
+        fake_x,
+        fake_r,
+        fake_w,
+        fake_o,
+        Float32(1e-5),
+        fake_stream,
+        options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
+    )
+
+
+def _compile_rms_spec(arch_tag: str, hidden_size: int, use_pdl: bool) -> Any:
+    return compile_rmsnorm_sm100(arch_tag, hidden_size, use_pdl=use_pdl)
+
+
+def _compile_fused_spec(arch_tag: str, hidden_size: int, use_pdl: bool) -> Any:
+    return compile_fused_add_rmsnorm_sm100(arch_tag, hidden_size, use_pdl=use_pdl)
+
+
+def get_aot_specs(
+    hidden_sizes: Sequence[int] = SUPPORTED_HIDDEN_SIZES,
+    *,
+    use_pdl: bool = True,
+) -> list[CuteAotSpec]:
+    """Return `CuteAotSpec` entries for RMSNorm and Fused-Add-RMSNorm across `hidden_sizes`."""
+    specs: list[CuteAotSpec] = []
+    for h in hidden_sizes:
+        h_int = int(h)
+        specs.append(
+            CuteAotSpec(
+                op_name="rmsnorm",
+                static_key=canonicalize_key(dtype="bf16", hidden_size=h_int),
+                compile_fn=partial(_compile_rms_spec, hidden_size=h_int, use_pdl=use_pdl),
+                description=(
+                    f"Blackwell SM100/SM103 CuTe DSL BF16 RMSNorm (H={h_int}, "
+                    f"dynamic SymInt T, dual-regime Decode/Prefill, PDL)"
+                ),
+            )
+        )
+        specs.append(
+            CuteAotSpec(
+                op_name="fused_add_rmsnorm",
+                static_key=canonicalize_key(dtype="bf16", hidden_size=h_int),
+                compile_fn=partial(_compile_fused_spec, hidden_size=h_int, use_pdl=use_pdl),
+                description=(
+                    f"Blackwell SM100/SM103 CuTe DSL BF16 Fused-Add-RMSNorm (H={h_int}, "
+                    f"dynamic SymInt T, dual-regime Decode/Prefill, PDL)"
+                ),
+            )
+        )
+    return specs
+
+
+get_rmsnorm_aot_specs = get_aot_specs
+build_test_specs = get_aot_specs

@@ -10,6 +10,7 @@ import torch
 import laoyao_ops as ops
 from laoyao_ops._core.loader import clear_loader_cache
 from laoyao_ops.kernels.ref import (
+    attn_residual_ref,
     fused_add_rmsnorm_ref,
     mla_output_gate_ref,
     rmsnorm_ref,
@@ -37,7 +38,17 @@ def test_aot_loaded_without_cutlass() -> None:
     status = ops.aot_status()
     print(f"[INFO] aot_status = {status}")
     assert status["loaded"], f"Expected precompiled AOT bundle to be loaded: {status}"
-    assert "mla_output_gate[dtype=bf16]" in status["kernels"]
+    for key in (
+        "mla_output_gate[dtype=bf16]",
+        "rmsnorm[dtype=bf16,hidden_size=7168]",
+        "fused_add_rmsnorm[dtype=bf16,hidden_size=7168]",
+        "situ_and_mul[dtype=bf16,has_linear_beta=True]",
+        "situ_and_mul[dtype=bf16,has_linear_beta=False]",
+        "silu_and_mul[dtype=bf16]",
+        "attn_residual[dtype=bf16,hidden_size=7168,phase=decode]",
+        "attn_residual[dtype=bf16,hidden_size=7168,phase=prefill]",
+    ):
+        assert key in status["kernels"], f"Missing expected AOT kernel {key} in {status['kernels']}"
 
     x = torch.randn((16, 1536), dtype=torch.bfloat16, device="cuda")
     g = torch.randn((16, 1536), dtype=torch.bfloat16, device="cuda")
@@ -146,12 +157,19 @@ def test_cuda_graph_capture_and_replay() -> None:
     w_norm = torch.ones((7168,), dtype=torch.bfloat16, device="cuda")
     o_norm = torch.empty_like(x_norm)
 
+    ar_prefix = torch.randn((bs, 7168), dtype=torch.bfloat16, device="cuda")
+    ar_bank = torch.randn((bs, 8, 7168), dtype=torch.bfloat16, device="cuda")
+    ar_cw = torch.randn((7168,), dtype=torch.bfloat16, device="cuda") * 0.25
+    ar_ow = torch.ones((7168,), dtype=torch.bfloat16, device="cuda")
+    ar_out = torch.empty_like(ar_prefix)
+
     graph_stream = torch.cuda.Stream()
     with torch.cuda.stream(graph_stream):
         for _ in range(2):
             ops.mla_output_gate(x_gate, g_gate, out=o_gate)
             ops.situ_and_mul(gu, beta=4.0, linear_beta=25.0, out=o_situ)
             ops.fused_add_rmsnorm(x_norm, res_norm.clone(), w_norm, eps=1e-5, out=o_norm)
+            ops.attn_residual(ar_prefix, ar_bank.clone(), ar_cw, ar_ow, nvb=4, write_prefix=True, out=ar_out)
     torch.cuda.synchronize()
 
     g = torch.cuda.CUDAGraph()
@@ -159,6 +177,7 @@ def test_cuda_graph_capture_and_replay() -> None:
         ops.mla_output_gate(x_gate, g_gate, out=o_gate)
         ops.situ_and_mul(gu, beta=4.0, linear_beta=25.0, out=o_situ)
         ops.fused_add_rmsnorm(x_norm, res_norm, w_norm, eps=1e-5, out=o_norm)
+        ops.attn_residual(ar_prefix, ar_bank, ar_cw, ar_ow, nvb=4, write_prefix=True, out=ar_out)
     torch.cuda.synchronize()
 
     for step in range(2):
@@ -167,12 +186,16 @@ def test_cuda_graph_capture_and_replay() -> None:
         new_gu = torch.randn_like(gu) * 2.0
         new_xn = torch.randn_like(x_norm)
         new_rn = torch.randn_like(res_norm)
+        new_ap = torch.randn_like(ar_prefix)
+        new_ab = torch.randn_like(ar_bank)
 
         x_gate.copy_(new_x)
         g_gate.copy_(new_g)
         gu.copy_(new_gu)
         x_norm.copy_(new_xn)
         res_norm.copy_(new_rn)
+        ar_prefix.copy_(new_ap)
+        ar_bank.copy_(new_ab)
 
         g.replay()
         torch.cuda.synchronize()
@@ -188,8 +211,12 @@ def test_cuda_graph_capture_and_replay() -> None:
         ref_n, ref_r = fused_add_rmsnorm_ref(new_xn, new_rn, w_norm, eps=1e-5)
         assert torch.equal(res_norm, ref_r), f"Graph replay step {step}: residual mismatch"
         _assert_close(o_norm, ref_n, atol=1.5e-2, rtol=1.5e-2, label=f"Graph replay step {step}: fused_add_rmsnorm")
+        ref_ar = attn_residual_ref(new_ap, new_ab.clone(), ar_cw, ar_ow, nvb=4, write_prefix=True)
+        assert torch.equal(ar_bank[:, 4, :], new_ap), f"Graph replay step {step}: attn_residual write_prefix mismatch"
+        _assert_close(ar_out, ref_ar, atol=2e-2, rtol=2e-2, label=f"Graph replay step {step}: attn_residual")
 
-    print("[PASS] CUDA Graph capture & replay (CuTe DSL AOT .so + Triton ops)")
+    assert "cutlass" not in sys.modules, "Runtime AOT execution must NOT import cutlass compiler!"
+    print("[PASS] CUDA Graph capture & replay (all CuTe DSL AOT .so ops, zero cutlass)")
 
 
 def main() -> int:
