@@ -1,7 +1,6 @@
 # laoyaoOps 核心设计
 
 > **定位**：`laoyaoInfer` 推理生态的独立算子库，支持单独构建、版本管理与预编译分发（Python wheel），由 `laoyaoInfer` 的 Python GPU Worker（`layers/` 与 `attention/`）在执行进程内直接加载调用。  
-> **首期目标**：**Kimi K3.1 Pro**（`KimiK31ForConditionalGeneration`）@ **NVIDIA Blackwell B300（SM103）**。  
 > **核心技术栈**：**自研 CuTe DSL（离线 AOT 编译为独立 `.so`） + 部分 Triton**，运行时零编译器依赖、微秒级调用、原生兼容 CUDA Graph。
 
 ---
@@ -33,7 +32,7 @@
 │  · 统一签名与张量契约校验 · 按 runtime SM 架构 + 静态 key 路由               │
 │  · 优先级：预编译 AOT (.so)  ──►  Triton / 本地 JIT fallback                │
 └───────────────────┬────────────────────────────────────┬───────────────────┘
-                    │ 命中 manifest                       │ 开发态 / fallback
+                    │ 命中 manifest                       │ 开发态 
                     ▼                                    ▼
 ┌─────────────────────────────────────┐  ┌───────────────────────────────────┐
 │  _core/ + _compiled/<arch>/         │  │  kernels/（内部实现，按硬件隔离）   │
@@ -45,7 +44,7 @@
                     │ 离线构建：python -m laoyao_ops.aot build --profile ...
 ┌───────────────────┴────────────────────────────────────────────────────────┐
 │  aot/（离线 AOT 构建流水线）                                                │
-│  · profiles/kimi_k31p_sm103.py（按模型×卡型枚举静态特化变体矩阵）            │
+│  · profiles/<model>_<arch>.py（按模型×卡型枚举静态特化变体矩阵）             │
 │  · CuTe DSL export_to_c(.o) + 静态链接 libcuda_dialect_runtime_static.a     │
 │  · 合并链接 liblaoyao_ops.so 并写入 manifest.json                           │
 └────────────────────────────────────────────────────────────────────────────┘
@@ -103,9 +102,9 @@ laoyaoOps/
 │       ├── __main__.py                  # CLI: python -m laoyao_ops.aot build --profile ...
 │       ├── compiler.py                  # CuTe DSL export_to_c(.o) → 合并链接 .so → manifest
 │       └── profiles/
-│           └── kimi_k31p_sm103.py       # Kimi K3.1 Pro @ B300 静态变体矩阵
+│           └── <model>_<arch>.py        # 按「模型 × GPU 架构」声明静态变体矩阵
 ├── tests/                               # 单元测试（精度 vs ref + CUDA Graph + 槽 0 边界）
-└── benchmarks/                          # 单算子 & K3.1p 关键 shape 基准（对标 vLLM/SGLang）
+└── benchmarks/                          # 单算子与关键 shape 性能基准
 ```
 
 ### 阶段（Prefill / Decode）与精度/格式拆分原则
@@ -141,7 +140,7 @@ Attention、Linear Attention 与 MoE 在不同执行阶段与不同量化格式�
 4. **ABI 与架构指纹**：`manifest.json` 记录 `arch`（如 `sm_103a`）、`cuda_version`、`tvm_ffi_version`、`cutlass_version` 及每个 `(op_name, static_key) → symbol` 映射；运行期精确匹配 `sm_XXa`（Blackwell `tcgen05` 指令强绑定小版本架构），不匹配时报错或按配置降级至 Triton。
 
 ### 2. CUDA 工具链兼容规范
-- **发布构建基准**：面向 `gc003`（CUDA 13.0 / Driver 580）与 `bingji-b300`（CUDA 13.2）分发预编译 wheel 时，以**最低目标集群 CUDA 版本（CUDA 13.0）**工具链编译 `sm_103a` cubin，确保高版本驱动（`bingji-b300`）天然向下兼容。
+- **发布构建基准**：分发预编译 wheel 时，以**目标运行集群的最低 CUDA 工具链版本**编译对应 `sm_XXa` cubin，确保高版本驱动节点天然向下兼容。
 
 ---
 
@@ -158,22 +157,5 @@ Attention、Linear Attention 与 MoE 在不同执行阶段与不同量化格式�
    - 需要中间大缓冲的算子（如 KDA Chunk Prefill）通过 `_core/workspace.py` 按 `(device, cuda_stream)` 复用只增缓冲，避免每步反复分配冲击 PyTorch 显存分配器与 CUDA Graph 内存池。
 5. **数值对齐与测试红线**：
    - 每个算子必须配备 `kernels/ref/` 纯 PyTorch 数学真值实现。
-   - 单测必覆盖：**K3.1p 真实维度 + 边界奇偶长度 + 槽 0/padding 哨兵 + CUDA Graph capture/replay 数值一致**。
+   - 单测必覆盖：**边界奇偶长度 + 槽 0/padding 哨兵 + CUDA Graph capture/replay 数值一致**。
 
----
-
-## 五、Kimi K3.1 Pro 目标规格与分阶段路线图
-
-锚定真实 `/mnt/beegfs/models/Kimi-K3.1-Pro/config.json`：
-- **主干**：93 层（Layer 0 Dense `inter=33792` + Layer 1..92 Latent MoE），`hidden_size=7168`，`vocab_size=163840`，`rms_norm_eps=1e-5`，`attn_res_block_size=12`，`SiTU (beta=4.0, linear_beta=25.0)`。
-- **KDA（69 层）**：`num_heads=96`（TP8 下 12/rank），`head_dim=128`，3 路短卷积 `W=4`，`gate_lower_bound=-5.0`，`use_full_rank_gate=true`，`A_log` 截前 96 head。
-- **Gated Sparse-MLA + DSA（24 层）**：`num_heads=96`，`q_lora=1536`，`kv_lora=512`，`qk_nope=128`，`qk_rope=64`，`v_head=128`，NoPE + Output Gate；DSA Indexer `32 heads × 128 dim`，`index_topk=2048`，FP32 LayerNorm K-norm；FP8 KV `page_size=64` + Indexer FP8/MXFP4 KV。
-- **Latent MoE（92 层）**：**仅 896 routed experts 为 MXFP4（`group_size=32`, UE8M0 scale），其余线性层全 BF16**；Top-16（sigmoid + bias + renormalize）+ 2 shared experts（`6144`），`routed_expert_hidden_size=3584`（含 `routed_expert_norm`），`moe_intermediate_size=3072`。
-
-| 阶段 | 目标与交付算子 | 验证里程碑 |
-| --- | --- | --- |
-| **Stage 0（底座与链路）** | 仓库骨架、`_core` 加载/分发、`aot` 离线编译链接流水线；首批闭环算子：`mla_output_gate`（**CuTe DSL AOT**）、`situ_and_mul` & `rmsnorm`（**Triton**） | 在 `bingji-b300` 产出 `liblaoyao_ops.so` + wheel；单测覆盖精度 + CUDA Graph；验证无编译器直调 |
-| **Stage 1（基础与 K3 轻量算子全齐）** | `fused_add_rmsnorm`、`layernorm_fp32`、`mxfp8_quant`、`situ_and_mul_mxfp8_quant`、`fused_rmsnorm_gated`、**`attn_residual`**（Triton 通用 + SM100 CuTe DSL TMA 融合版） | K3.1p 全部非 Attention/非 MoE 基础算子就绪，单算子性能对标 SGLang/vLLM |
-| **Stage 2（KDA 线性注意力，69 层）** | `causal_conv1d_varlen` / `update`（含 COW）、`kda_prologue`（Triton）、**`kda_chunk_prefill`**（SM100 CuTe DSL `kkt_inv_uw` / `chunk_h` / `chunk_o`）、**`kda_fused_decode`**（SM100 CuTe DSL 三合一融合） | 单层与 69 层 KDA 在 `laoyaoInfer` 的 `LinearStateDelta` 协议下跑通 Prefill / Decode / 共享前缀 COW |
-| **Stage 3（Gated Sparse-MLA + DSA，24 层）** | DSA Indexer `k_norm_quant_insert` / `q_quant_fold` / MQA Logits + Top-2048；MLA FP8 KV write（`page_size=64`）；**Sparse MLA Prefill & Decode**（SM100 CuTe DSL） | 完整 93 层 Attention（69 KDA + 24 DSA/MLA）精度与延迟达标 |
-| **Stage 4（Latent MoE MXFP4 & 极致优化）** | `kimi_k3_fused_routing`（896→16 + MXFP8）、**SM100 `tcgen05` MXFP4×MXFP8 Grouped GEMM**（W13+SiTU+W2）、BF16 Skinny GEMM、Latent MoE Tail、通信融合与 DFLASH `kda_replayssm_verify` | 接入 `laoyaoInfer` 在 `gc003` 8×B300 跑通 **Kimi K3.1 Pro 真实权重 E2E** 并对标 vLLM/SGLang |
