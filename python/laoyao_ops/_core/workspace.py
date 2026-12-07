@@ -28,6 +28,14 @@ def get_workspace(
     key = (name, dev_idx, stream_ptr)
     aligned = max(256, ((num_bytes + 255) // 256) * 256)
 
+    # During CUDA Graph capture, always allocate directly in the graph's private
+    # memory pool and bypass the grow-only stream cache. Otherwise a captured graph
+    # could bake in a cached buffer pointer that is later freed when a larger call
+    # grows `_WORKSPACES[key]` or `clear_workspaces()` is called (use-after-free).
+    if torch.cuda.is_current_stream_capturing():
+        alloc_fn = torch.zeros if zero_init else torch.empty
+        return alloc_fn((aligned,), dtype=torch.uint8, device=dev)[:num_bytes]
+
     entry = _WORKSPACES.get(key)
     if entry is not None:
         buf, was_zero_init = entry
@@ -39,8 +47,7 @@ def get_workspace(
 
     alloc_fn = torch.zeros if zero_init else torch.empty
     buf = alloc_fn((aligned,), dtype=torch.uint8, device=dev)
-    if not torch.cuda.is_current_stream_capturing():
-        _WORKSPACES[key] = (buf, zero_init)
+    _WORKSPACES[key] = (buf, zero_init)
     return buf[:num_bytes]
 
 

@@ -20,7 +20,7 @@ _INT32_MAX = (1 << 31) - 1
 # Fixed workspace sizes matching kernels/sm100/basic/sampling.py (duplicated here so
 # runtime API NEVER imports cutlass).
 _ARGMAX_WS_PARTIALS_ELEMS = 1024  # int64 (8 KiB)
-_ARGMAX_WS_COUNTERS_ELEMS = 512   # int32 (2 KiB, zero-init once, self-resetting)
+_ARGMAX_WS_COUNTERS_ELEMS = 512   # int32 (2 KiB, unused by lock-free Split-V; kept for ABI)
 
 _TOPP_SPLIT_THRESHOLD = 64
 _TOPP_SPLIT_MAX_CTAS = 256
@@ -127,7 +127,7 @@ def argmax_sample(
         "sampling_argmax_partials", _ARGMAX_WS_PARTIALS_ELEMS, torch.int64, dev
     )
     ws_counters = get_typed_workspace(
-        "sampling_argmax_counters", _ARGMAX_WS_COUNTERS_ELEMS, torch.int32, dev, zero_init=True
+        "sampling_argmax_counters", _ARGMAX_WS_COUNTERS_ELEMS, torch.int32, dev, zero_init=False
     )
     aot_fn(logits, out_buf, ws_partials, ws_counters)
     return out_buf

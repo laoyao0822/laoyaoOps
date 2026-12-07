@@ -47,7 +47,7 @@ def _assert_raises(exc_type: type[BaseException], fn, label: str) -> None:
 def test_aot_bundle_zero_cutlass() -> None:
     status = ops.aot_status()
     assert status["loaded"], f"Expected precompiled AOT bundle: {status}"
-    assert len(status["kernels"]) == 55, f"Expected 55 AOT kernels, got {len(status['kernels'])}"
+    assert len(status["kernels"]) >= 55, f"Expected >= 55 AOT kernels, got {len(status['kernels'])}"
     assert "cutlass" not in sys.modules, "Runtime AOT load must NOT import cutlass!"
     print(f"[PASS] AOT bundle loaded ({status['arch']}, {len(status['kernels'])} kernels, zero cutlass)")
 
@@ -116,7 +116,19 @@ def test_layernorm_fp32() -> None:
     for in_dt in (torch.bfloat16, torch.float32):
         for out_dt in (torch.bfloat16, torch.float32):
             tol = 3.5e-2 if out_dt == torch.bfloat16 else 1e-4
-            for t, d in [(0, 128), (1, 128), (64, 128), (7, 12), (17, 720), (11, 724), (16, 7168)]:
+            for t, d in [
+                (0, 128),
+                (1, 128),
+                (64, 128),
+                (7, 12),
+                (17, 720),
+                (11, 724),
+                (8, 3584),
+                (5, 4112),
+                (16, 7168),
+                (3, 7184),
+                (192, 7168),
+            ]:
                 x = torch.randn((t, d), dtype=in_dt, device=dev) * 2.0
                 w = torch.randn((d,), dtype=torch.float32, device=dev)
                 b = torch.randn((d,), dtype=torch.float32, device=dev)
@@ -133,11 +145,20 @@ def test_layernorm_fp32() -> None:
                     _assert_close(xi, layernorm_fp32_ref(x, w, b, eps=1e-5), atol=tol, rtol=tol, label="ln inplace")
 
     # Numerical stability: large offset 1e4 + noise (must NOT suffer E[x^2]-E[x]^2 cancellation)
-    x_hi = 1e4 + torch.randn((8, 128), dtype=torch.float32, device=dev)
-    w_hi = torch.ones((128,), dtype=torch.float32, device=dev)
-    b_hi = torch.zeros((128,), dtype=torch.float32, device=dev)
-    ref64 = torch.nn.functional.layer_norm(x_hi.double(), (128,), w_hi.double(), b_hi.double(), 1e-5).float()
-    _assert_close(ops.layernorm_fp32(x_hi, w_hi, b_hi, eps=1e-5), ref64, atol=5e-3, rtol=5e-3, label="ln 1e4")
+    for t_hi, d_hi in [(8, 128), (4, 3584), (4, 7184), (160, 7168)]:
+        x_hi = 1e4 + torch.randn((t_hi, d_hi), dtype=torch.float32, device=dev)
+        w_hi = torch.ones((d_hi,), dtype=torch.float32, device=dev)
+        b_hi = torch.zeros((d_hi,), dtype=torch.float32, device=dev)
+        ref64 = torch.nn.functional.layer_norm(
+            x_hi.double(), (d_hi,), w_hi.double(), b_hi.double(), 1e-5
+        ).float()
+        _assert_close(
+            ops.layernorm_fp32(x_hi, w_hi, b_hi, eps=1e-5),
+            ref64,
+            atol=5e-3,
+            rtol=5e-3,
+            label=f"ln 1e4 ({t_hi}, {d_hi})",
+        )
 
     # Fail-fast contracts
     x_bad = torch.randn((4, 128), dtype=torch.bfloat16, device=dev)

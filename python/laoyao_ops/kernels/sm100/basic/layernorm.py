@@ -26,11 +26,14 @@ Key SM100/SM103 design features:
 - Universal `D = "dynamic"` path (zero shape whitelist, zero length cap):
   1. `D % 8 == 0, D <= 1024`: 1 warp/row, 4 rows/CTA, single-read register-
      cached `x`, ZERO SMEM and ZERO CTA barriers.
-  2. `D % 8 == 0, 1024 < D <= 8192`: 256 threads/row, single-read register-
-     cached `x` (packed `bf16x2` `uint32` words for bf16 input, in-place
-     centered `fp32` regs for fp32 input), exact IEEE `div.rn.f32` mean and
-     centered variance with two separate 32B SMEM warp buffers (race-free).
-  3. `D > 8192` or `D % 8 == 4`: universal three-pass L1-cached streaming loop
+  2. `D % 16 == 0, 1024 < D <= 8192` (32B-aligned, low-T decode `T <= 148`):
+     single-read, single-barrier lane-0 shifted exact moment LayerNorm with
+     256-bit `v8` I/O and analytical warp counts (256 threads for `D <= 4096`,
+     512 threads for `4096 < D <= 8192`).
+  3. `D % 8 == 0, 1024 < D <= 8192` (prefill `T > 148`, 16B-only aligned, or
+     `D % 16 == 8`): 256 threads/row, 48-reg high-occupancy single-read
+     register-cached `x` with exact centered variance.
+  4. `D > 8192` or `D % 8 == 4`: universal three-pass L1-cached streaming loop
      with 128-bit (`D % 8 == 0`) or safe 64-bit BF16 / 128-bit FP32
      (`D % 8 == 4`) vectors honoring 16-byte tensor alignment.
 - Strict zero-dereference guards for optional `weight` (`has_weight == 0`) and
@@ -56,6 +59,7 @@ from cutlass.cutlass_dsl import dsl_user_op
 from laoyao_ops._core.registry import CuteAotSpec, canonicalize_key
 from laoyao_ops.kernels.sm100._utils.ptx import (
     load_u32x4_addr,
+    load_u32x8_addr,
     pairwise_sum,
     ptr_to_i64,
     store_bf16x8,
@@ -228,6 +232,52 @@ def _store_f32x4(addr: Int64, vals: Any, *, loc=None, ip=None) -> None:
         operands,
         "st.global.v4.f32 [$0], {$1,$2,$3,$4};",
         "l,f,f,f,f,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _load_f32x8(
+    addr: Int64, *, policy: str = "L2::256B", loc=None, ip=None
+) -> tuple[Float32, ...]:
+    """256-bit global load (8 x fp32, 32B-aligned)."""
+    mod = f".{policy}" if policy else ""
+    res_ty = llvm.StructType.get_literal([Float32.mlir_type] * 8)
+    val = llvm.inline_asm(
+        res_ty,
+        [addr.ir_value(loc=loc, ip=ip)],
+        f"ld.global{mod}.v8.u32 {{$0,$1,$2,$3,$4,$5,$6,$7}}, [$8];",
+        "=f,=f,=f,=f,=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(Float32.mlir_type, val, [i], loc=loc, ip=ip))
+        for i in range(8)
+    )
+
+
+@dsl_user_op
+def _store_f32x8(addr: Int64, vals: Any, *, loc=None, ip=None) -> None:
+    """256-bit global store (8 x fp32, 32B-aligned)."""
+    operands = [addr.ir_value(loc=loc, ip=ip)] + [
+        Float32(v).ir_value(loc=loc, ip=ip) for v in vals
+    ]
+    llvm.inline_asm(
+        None,
+        operands,
+        "{ .reg .b32 t<8>; "
+        "mov.b32 t0, $1; mov.b32 t1, $2; mov.b32 t2, $3; mov.b32 t3, $4; "
+        "mov.b32 t4, $5; mov.b32 t5, $6; mov.b32 t6, $7; mov.b32 t7, $8; "
+        "st.global.v8.u32 [$0], {t0,t1,t2,t3,t4,t5,t6,t7}; }",
+        "l,f,f,f,f,f,f,f,f,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -812,6 +862,287 @@ class LayerNormStatic128Sm100:
 
 
 # ---------------------------------------------------------------------------
+# General Dynamic 1-Barrier Chan Parallel LayerNorm (1024 < D <= 8192, D%16==0)
+# ---------------------------------------------------------------------------
+
+CHAN_DECODE_MAX_ROWS: int = 148
+
+
+@dsl_user_op
+def _pack_bf16x8(vals: Any, *, loc=None, ip=None) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Pack 8 x fp32 -> 4 x bf16x2 (uint32) via cvt.rn.bf16x2.f32."""
+    res_ty = llvm.StructType.get_literal([Uint32.mlir_type] * 4)
+    operands = [Float32(v).ir_value(loc=loc, ip=ip) for v in vals]
+    val = llvm.inline_asm(
+        res_ty,
+        operands,
+        "cvt.rn.bf16x2.f32 $0, $5, $4; "
+        "cvt.rn.bf16x2.f32 $1, $7, $6; "
+        "cvt.rn.bf16x2.f32 $2, $9, $8; "
+        "cvt.rn.bf16x2.f32 $3, $11, $10;",
+        "=r,=r,=r,=r,f,f,f,f,f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(Uint32.mlir_type, val, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
+
+
+@dsl_user_op
+def _store_u32x8(addr: Int64, words: Any, *, loc=None, ip=None) -> None:
+    """256-bit global store (8 x uint32 = 16 x bf16, 32B-aligned)."""
+    operands = [addr.ir_value(loc=loc, ip=ip)] + [
+        Uint32(w).ir_value(loc=loc, ip=ip) for w in words
+    ]
+    llvm.inline_asm(
+        None,
+        operands,
+        "st.global.v8.u32 [$0], {$1,$2,$3,$4,$5,$6,$7,$8};",
+        "l,r,r,r,r,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def _load_f32x16_x(addr: Int64):
+    a = _load_f32x8(addr, policy="L2::256B")
+    b = _load_f32x8(addr + Int64(32), policy="L2::256B")
+    return a + b
+
+
+@cute.jit
+def _apply_affine_8(
+    d_vals,
+    inv_std: Float32,
+    w_vals,
+    b_vals,
+    has_weight: Int32,
+    has_bias: Int32,
+):
+    yv = []
+    for i in cutlass.range_constexpr(8):
+        yi = d_vals[i] * inv_std
+        if has_weight != Int32(0):
+            yi = yi * w_vals[i]
+        if has_bias != Int32(0):
+            yi = yi + b_vals[i]
+        yv.append(yi)
+    return yv
+
+
+@cute.jit
+def _warp_elem_count(hidden_size: Int32, warp_idx: Int32) -> Int32:
+    """Analytical active element count in [0, 512] owned by `warp_idx` (16 elems/lane)."""
+    rem = hidden_size - warp_idx * Int32(512)
+    if rem < Int32(0):
+        rem = Int32(0)
+    if rem > Int32(512):
+        rem = Int32(512)
+    return rem
+
+
+@cute.jit
+def _run_chan_v8_body(
+    x: cute.Tensor,
+    weight: cute.Tensor,
+    bias: cute.Tensor,
+    out: cute.Tensor,
+    eps: Float32,
+    has_weight: Int32,
+    has_bias: Int32,
+    hidden_size: Int32,
+    in_dtype: cutlass.Constexpr[str],
+    out_dtype: cutlass.Constexpr[str],
+    threads: cutlass.Constexpr[int],
+    min_full_warps: cutlass.Constexpr[int],
+    use_pdl: cutlass.Constexpr[bool],
+):
+    """Single-read, single-barrier general 1-chunk shifted-moment LayerNorm (256-bit I/O).
+
+    Supports any `min_full_warps * 512 < hidden_size <= threads * 16` with
+    `hidden_size % 16 == 0` and 32-byte aligned pointers:
+    - Each active thread owns exactly 16 contiguous elements (1 x 256-bit BF16 load).
+    - Analytical warp counts eliminate `s_n` SMEM traffic and the 3rd warp reduction.
+    - Division-free lane-0 shifted exact warp reduction + branch-free cross-warp merge.
+    """
+    if cutlass.const_expr(use_pdl):
+        cute.arch.griddepcontrol_wait()
+
+    tid, _, _ = cute.arch.thread_idx()
+    row, _, _ = cute.arch.block_idx()
+    wid = tid >> Int32(5)
+    lane = tid & Int32(31)
+
+    num_warps: cutlass.Constexpr[int] = threads // 32
+    in_elem_bytes: cutlass.Constexpr[int] = 2 if in_dtype == "bf16" else 4
+    out_elem_bytes: cutlass.Constexpr[int] = 2 if out_dtype == "bf16" else 4
+
+    smem = _SmemAllocator()
+    s_m = smem.allocate_tensor(Float32, cute.make_layout((num_warps,)), 16)
+    s_v = smem.allocate_tensor(Float32, cute.make_layout((num_warps,)), 16)
+
+    h_i64 = Int64(hidden_size)
+    x_row = ptr_to_i64(x.iterator) + Int64(row) * h_i64 * Int64(in_elem_bytes)
+    o_row = ptr_to_i64(out.iterator) + Int64(row) * h_i64 * Int64(out_elem_bytes)
+    w_base = ptr_to_i64(weight.iterator)
+    b_base = ptr_to_i64(bias.iterator)
+
+    col = Int64(tid) * Int64(16)
+    active = col < h_i64
+
+    m_t = Float32(0.0)
+    m2_t = Float32(0.0)
+    rW = cute.make_rmem_tensor((16,), Float32)
+    rB = cute.make_rmem_tensor((16,), Float32)
+
+    if cutlass.const_expr(in_dtype == "bf16"):
+        rX = cute.make_rmem_tensor((8,), Uint32)
+        if active:
+            # Issue x, weight, and bias loads back-to-back at kernel entry so all
+            # L2 latencies overlap in parallel (zero post-barrier stall in decode).
+            ws = load_u32x8_addr(x_row + col * Int64(2), policy="L2::256B")
+            if has_weight != Int32(0):
+                wl0 = _load_f32x8(w_base + col * Int64(4), policy="L2::256B")
+                wl1 = _load_f32x8(w_base + (col + Int64(8)) * Int64(4), policy="L2::256B")
+                for i in cutlass.range_constexpr(8):
+                    rW[i] = wl0[i]
+                    rW[8 + i] = wl1[i]
+            if has_bias != Int32(0):
+                bl0 = _load_f32x8(b_base + col * Int64(4), policy="L2::256B")
+                bl1 = _load_f32x8(b_base + (col + Int64(8)) * Int64(4), policy="L2::256B")
+                for i in cutlass.range_constexpr(8):
+                    rB[i] = bl0[i]
+                    rB[8 + i] = bl1[i]
+            vals = []
+            for i in cutlass.range_constexpr(8):
+                rX[i] = ws[i]
+                a, b_ = _unpack_bf16x2(ws[i])
+                vals.append(a)
+                vals.append(b_)
+            m_t = pairwise_sum(vals) * Float32(1.0 / 16.0)
+            sq = []
+            for i in cutlass.range_constexpr(8):
+                da = vals[2 * i] - m_t
+                db = vals[2 * i + 1] - m_t
+                sq.append(da * da + db * db)
+            m2_t = pairwise_sum(sq)
+    else:
+        rX = cute.make_rmem_tensor((16,), Float32)
+        if active:
+            xc = _load_f32x16_x(x_row + col * Int64(4))
+            if has_weight != Int32(0):
+                wl0 = _load_f32x8(w_base + col * Int64(4), policy="L2::256B")
+                wl1 = _load_f32x8(w_base + (col + Int64(8)) * Int64(4), policy="L2::256B")
+                for i in cutlass.range_constexpr(8):
+                    rW[i] = wl0[i]
+                    rW[8 + i] = wl1[i]
+            if has_bias != Int32(0):
+                bl0 = _load_f32x8(b_base + col * Int64(4), policy="L2::256B")
+                bl1 = _load_f32x8(b_base + (col + Int64(8)) * Int64(4), policy="L2::256B")
+                for i in cutlass.range_constexpr(8):
+                    rB[i] = bl0[i]
+                    rB[8 + i] = bl1[i]
+            m_t = pairwise_sum(list(xc)) * Float32(1.0 / 16.0)
+            sq = []
+            for i in cutlass.range_constexpr(8):
+                da = xc[2 * i] - m_t
+                db = xc[2 * i + 1] - m_t
+                rX[2 * i] = da
+                rX[2 * i + 1] = db
+                sq.append(da * da + db * db)
+            m2_t = pairwise_sum(sq)
+
+    # Division-free lane-0 shifted exact warp moment reduction (only 2 warp reduces, 0 s_n).
+    r_w = cute.arch.shuffle_sync(m_t, Int32(0))
+    d_l = Float32(0.0)
+    if active:
+        d_l = m_t - r_w
+    s1_lanes = warp_reduce_sum(d_l, 32)
+    s2_w = warp_reduce_sum(m2_t + Float32(16.0) * (d_l * d_l), 32)
+
+    if lane == Int32(0):
+        nw_self = _warp_elem_count(hidden_size, wid)
+        if nw_self > Int32(0):
+            s1_f = s1_lanes * Float32(16.0)
+            dm_w = _div_rn_f32(s1_f, Float32(nw_self))
+            m2_w = s2_w - s1_f * dm_w
+            if m2_w < Float32(0.0):
+                m2_w = Float32(0.0)
+            s_m[wid] = r_w + dm_w
+            s_v[wid] = m2_w
+        else:
+            s_m[wid] = Float32(0.0)
+            s_v[wid] = Float32(0.0)
+    cute.arch.sync_threads()
+
+    # Branch-free, cancellation-free single-barrier cross-warp Chan merge with analytical counts.
+    m_ref = s_m[0]
+    nw_list = []
+    d_terms = []
+    for k in cutlass.range_constexpr(num_warps):
+        if cutlass.const_expr(k < min_full_warps):
+            nwk = Float32(512.0)
+        else:
+            nwk = Float32(_warp_elem_count(hidden_size, Int32(k)))
+        nw_list.append(nwk)
+        d_terms.append((s_m[k] - m_ref) * nwk)
+    mean = m_ref + _div_rn_f32(pairwise_sum(d_terms), Float32(hidden_size))
+    v_terms = [
+        s_v[k] + ((s_m[k] - mean) * nw_list[k]) * (s_m[k] - mean)
+        for k in range(num_warps)
+    ]
+    total_var = pairwise_sum(v_terms)
+    inv_std = _compute_inv_std(total_var, eps, Float32(hidden_size))
+    dm = m_t - mean
+
+    if active:
+        w_lo = tuple(rW[i] for i in range(8))
+        b_lo = tuple(rB[i] for i in range(8))
+        if cutlass.const_expr(in_dtype == "bf16"):
+            d_lo = []
+            for i in cutlass.range_constexpr(4):
+                a, b_ = _unpack_bf16x2(rX[i])
+                d_lo.append((a - m_t) + dm)
+                d_lo.append((b_ - m_t) + dm)
+        else:
+            d_lo = [rX[i] + dm for i in range(8)]
+        y_lo = _apply_affine_8(d_lo, inv_std, w_lo, b_lo, has_weight, has_bias)
+        if cutlass.const_expr(out_dtype == "bf16"):
+            p_lo = _pack_bf16x8(y_lo)
+        else:
+            _store_f32x8(o_row + col * Int64(4), y_lo)
+
+        w_hi = tuple(rW[8 + i] for i in range(8))
+        b_hi = tuple(rB[8 + i] for i in range(8))
+        if cutlass.const_expr(in_dtype == "bf16"):
+            d_hi = []
+            for i in cutlass.range_constexpr(4, 8):
+                a, b_ = _unpack_bf16x2(rX[i])
+                d_hi.append((a - m_t) + dm)
+                d_hi.append((b_ - m_t) + dm)
+        else:
+            d_hi = [rX[8 + i] + dm for i in range(8)]
+        y_hi = _apply_affine_8(d_hi, inv_std, w_hi, b_hi, has_weight, has_bias)
+        if cutlass.const_expr(out_dtype == "bf16"):
+            p_hi = _pack_bf16x8(y_hi)
+            _store_u32x8(o_row + col * Int64(2), p_lo + p_hi)
+        else:
+            _store_f32x8(o_row + (col + Int64(8)) * Int64(4), y_hi)
+
+    if cutlass.const_expr(use_pdl):
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+# ---------------------------------------------------------------------------
 # Universal Dynamic-D SM100/SM103 LayerNorm (any D > 0, D % 4 == 0, any T >= 0)
 # ---------------------------------------------------------------------------
 
@@ -866,6 +1197,16 @@ class LayerNormDynamicSm100:
         num_rows = Int32(cute.size(x, mode=[0]))
         hidden_size = Int32(cute.size(x, mode=[1]))
         if num_rows > Int32(0) and hidden_size > Int32(0):
+            x_ptr = ptr_to_i64(x.iterator)
+            o_ptr = ptr_to_i64(out.iterator)
+            w_ptr = ptr_to_i64(weight.iterator)
+            b_ptr = ptr_to_i64(bias.iterator)
+            align_32b = (
+                ((x_ptr & Int64(31)) == Int64(0))
+                and ((o_ptr & Int64(31)) == Int64(0))
+                and ((has_weight == Int32(0)) or ((w_ptr & Int64(31)) == Int64(0)))
+                and ((has_bias == Int32(0)) or ((b_ptr & Int64(31)) == Int64(0)))
+            )
             if (hidden_size & Int32(7)) == Int32(0):
                 if hidden_size <= Int32(32 * self.reg_max_chunks * 8):
                     grid_x = (num_rows - Int32(1)) // Int32(
@@ -891,21 +1232,60 @@ class LayerNormDynamicSm100:
                     if hidden_size <= Int32(
                         self.block_threads * self.reg_max_chunks * 8
                     ):
-                        self.block_reg_vec8_kernel(
-                            x,
-                            weight,
-                            bias,
-                            out,
-                            eps,
-                            has_weight,
-                            has_bias,
-                            hidden_size,
-                        ).launch(
-                            grid=(num_rows, 1, 1),
-                            block=(self.block_threads, 1, 1),
-                            stream=stream,
-                            use_pdl=self.use_pdl,
-                        )
+                        if (
+                            (num_rows <= Int32(CHAN_DECODE_MAX_ROWS))
+                            and (hidden_size <= Int32(8192))
+                            and ((hidden_size & Int32(15)) == Int32(0))
+                            and align_32b
+                        ):
+                            if hidden_size <= Int32(4096):
+                                self.chan_v8_256_1c_kernel(
+                                    x,
+                                    weight,
+                                    bias,
+                                    out,
+                                    eps,
+                                    has_weight,
+                                    has_bias,
+                                    hidden_size,
+                                ).launch(
+                                    grid=(num_rows, 1, 1),
+                                    block=(256, 1, 1),
+                                    stream=stream,
+                                    use_pdl=self.use_pdl,
+                                )
+                            else:
+                                self.chan_v8_512_1c_kernel(
+                                    x,
+                                    weight,
+                                    bias,
+                                    out,
+                                    eps,
+                                    has_weight,
+                                    has_bias,
+                                    hidden_size,
+                                ).launch(
+                                    grid=(num_rows, 1, 1),
+                                    block=(512, 1, 1),
+                                    stream=stream,
+                                    use_pdl=self.use_pdl,
+                                )
+                        else:
+                            self.block_reg_vec8_kernel(
+                                x,
+                                weight,
+                                bias,
+                                out,
+                                eps,
+                                has_weight,
+                                has_bias,
+                                hidden_size,
+                            ).launch(
+                                grid=(num_rows, 1, 1),
+                                block=(self.block_threads, 1, 1),
+                                stream=stream,
+                                use_pdl=self.use_pdl,
+                            )
                     else:
                         self.block_stream_vec8_kernel(
                             x,
@@ -1370,6 +1750,40 @@ class LayerNormDynamicSm100:
         )
 
     @cute.kernel
+    def chan_v8_256_1c_kernel(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        bias: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        has_weight: Int32,
+        has_bias: Int32,
+        hidden_size: Int32,
+    ):
+        _run_chan_v8_body(
+            x, weight, bias, out, eps, has_weight, has_bias, hidden_size,
+            self.in_dtype, self.out_dtype, 256, 2, self.use_pdl,
+        )
+
+    @cute.kernel
+    def chan_v8_512_1c_kernel(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        bias: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        has_weight: Int32,
+        has_bias: Int32,
+        hidden_size: Int32,
+    ):
+        _run_chan_v8_body(
+            x, weight, bias, out, eps, has_weight, has_bias, hidden_size,
+            self.in_dtype, self.out_dtype, 512, 8, self.use_pdl,
+        )
+
+    @cute.kernel
     def block_stream_vec4_kernel(
         self,
         x: cute.Tensor,
@@ -1527,7 +1941,7 @@ def get_layernorm_aot_specs(*, use_pdl: bool = True) -> list[CuteAotSpec]:
                 description=(
                     f"Blackwell SM100/SM103 CuTe DSL FP32 LayerNorm "
                     f"(universal dynamic D % 4 == 0 & T, {in_dtype}->{out_dtype}, "
-                    f"FP32 weight/bias, register-cached/two-pass, PDL)"
+                    f"FP32 weight/bias, 1-barrier Chan/register-cached/streaming, PDL)"
                 ),
             )
         )

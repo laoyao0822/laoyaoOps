@@ -307,6 +307,44 @@ def test_fail_fast_and_cuda_graph() -> None:
         raq, ras = situ_and_mul_mxfp8_quant_ref(ngu, beta=4.0, linear_beta=25.0, swizzled=True)
         assert (act_s.to(torch.int16) - ras.to(torch.int16)).abs().max().item() <= 1
 
+    # Verify num_valid_rows active-row early exit (SiTU clamped/unclamped + SiLU, sentinel tail untouched)
+    gu_vr = torch.randn((512, 768), dtype=torch.bfloat16, device=dev)
+    for m_valid in (0, 128, 256):
+        nvr = torch.tensor([m_valid], dtype=torch.int32, device=dev)
+        out_q_vr = torch.full((512, 384), 0xA5, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+        out_s_vr = torch.full((512, 12), 0xAB, dtype=torch.uint8, device=dev)
+        ops.situ_and_mul_mxfp8_quant(
+            gu_vr, beta=4.0, linear_beta=25.0, swizzled=True,
+            out_q=out_q_vr, out_scale=out_s_vr, num_valid_rows=nvr,
+        )
+        if m_valid > 0:
+            dq, ds = ops.situ_and_mul_mxfp8_quant(gu_vr[:m_valid], beta=4.0, linear_beta=25.0, swizzled=True)
+            assert torch.equal(out_q_vr[:m_valid].view(torch.uint8), dq.view(torch.uint8))
+            assert torch.equal(out_s_vr[:m_valid], ds)
+        if m_valid < 512:
+            assert (out_q_vr[m_valid:].view(torch.uint8) == 0xA5).all()
+            assert (out_s_vr[m_valid:] == 0xAB).all()
+
+        out_q_silu = torch.full((512, 384), 0xA5, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+        out_s_silu = torch.full((512, 12), 0xAB, dtype=torch.uint8, device=dev)
+        ops.silu_and_mul_mxfp8_quant(
+            gu_vr, swizzled=True, out_q=out_q_silu, out_scale=out_s_silu, num_valid_rows=nvr,
+        )
+        if m_valid > 0:
+            dq2, ds2 = ops.silu_and_mul_mxfp8_quant(gu_vr[:m_valid], swizzled=True)
+            assert torch.equal(out_q_silu[:m_valid].view(torch.uint8), dq2.view(torch.uint8))
+            assert torch.equal(out_s_silu[:m_valid], ds2)
+        if m_valid < 512:
+            assert (out_q_silu[m_valid:].view(torch.uint8) == 0xA5).all()
+
+    _assert_raises(
+        ValueError,
+        lambda: ops.situ_and_mul_mxfp8_quant(
+            gu_vr, swizzled=False, num_valid_rows=torch.tensor([128], dtype=torch.int32, device=dev)
+        ),
+        "num_valid_rows requires swizzled=True",
+    )
+
     assert "cutlass" not in sys.modules
     print("[PASS] Quant fail-fast + unified CUDA Graph (zero cutlass)")
 

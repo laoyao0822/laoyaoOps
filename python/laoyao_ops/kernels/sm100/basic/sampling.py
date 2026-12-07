@@ -5,11 +5,12 @@ Provides two core primitives compiled AOT via TVM-FFI (`--enable-tvm-ffi`):
 1. `ArgmaxSampleSm100`:
    - Deterministic NaN-safe greedy argmax (NaNs treated as -inf; ties broken by
      lowest token index).
-   - 128-bit vectorized loads (`8 x bf16` via `uint32x4` + native SIMD `max.bf16x2`,
-     or `4 x fp32` via `max.f32`) with 4x vector unrolling (64 B/thread/iter) and
-     chunk-max fast filtering (skips per-element index tracking on ~97% of chunks).
-   - High-occupancy single-launch Split-V (`threads=256`, `target_ctas=1024`) with
-     self-resetting arrival counters, transitioning cleanly to S=1 at large B.
+   - 256-bit vectorized loads (`16 x bf16` via `v8.b32` + native SIMD `max.bf16x2`,
+     or `8 x fp32` via `v8.u32` + `max.f32`) with 2x unrolling (64 B/thread/iter)
+     and 128-bit `v4` path for 16B-only aligned inputs.
+   - Lock-free PDL-chained 2-stage Split-V (`threads=256`, `target_ctas=1024`,
+     `max_splits=40`) with zero GPU-scope atomics/fences and a 1-warp Stage-2
+     reduction, transitioning cleanly to single-launch S=1 when `splits == 1`.
 
 2. `TopPSampleSm100`:
    - Fused logits-to-token top-p (and optional top-k + top-p) sampler directly
@@ -48,7 +49,11 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cute_utils
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+from cutlass.cutlass_dsl import dsl_user_op
+
+from laoyao_ops.kernels.sm100._utils.ptx import load_u32x4_addr, load_u32x8_addr, ptr_to_i64
 
 SmemAllocator = getattr(getattr(cutlass, "memory", None), "SmemAllocator", None) or cute_utils.SmemAllocator
 
@@ -57,9 +62,9 @@ SmemAllocator = getattr(getattr(cutlass, "memory", None), "SmemAllocator", None)
 # ---------------------------------------------------------------------------
 
 ARGMAX_TARGET_CTAS = 1024  # fills 148 SMs with 4-7 CTAs/SM for peak HBM3e bandwidth
-ARGMAX_MAX_SPLITS = 64
+ARGMAX_MAX_SPLITS = 40
 ARGMAX_WS_PARTIALS_ELEMS = 1024  # int64 elements (8 KiB)
-ARGMAX_WS_COUNTERS_ELEMS = 512   # int32 elements (2 KiB, zero-init once, self-reset)
+ARGMAX_WS_COUNTERS_ELEMS = 512   # int32 elements (retained for ABI compatibility)
 
 TOPP_SPLIT_THRESHOLD = 64        # B < 64 uses Split-V across 148 SMs; B >= 64 uses 1 CTA/row (512 thr)
 TOPP_SPLIT_TARGET_CTAS = 148     # 148 SMs x 512 threads = 75,776 active threads!
@@ -112,24 +117,6 @@ def _u32_to_f32(bits: cutlass.Uint32) -> cutlass.Float32:
         "mov.b32 $0, $1;",
         write_only_types=[cutlass.Float32],
         read_only_args=[bits],
-    )
-
-
-@cute.jit
-def _i64_to_u64(val: cutlass.Int64) -> cutlass.Uint64:
-    return cute.arch.inline_ptx(
-        "mov.b64 $0, $1;",
-        write_only_types=[cutlass.Uint64],
-        read_only_args=[val],
-    )
-
-
-@cute.jit
-def _u64_to_i64(val: cutlass.Uint64) -> cutlass.Int64:
-    return cute.arch.inline_ptx(
-        "mov.b64 $0, $1;",
-        write_only_types=[cutlass.Int64],
-        read_only_args=[val],
     )
 
 
@@ -359,12 +346,174 @@ def _bitonic_sort_desc(
 
 
 # ---------------------------------------------------------------------------
-# Kernel 1: ArgmaxSampleSm100 (4x-Unrolled SIMD max.bf16x2 + Split-V)
+# Kernel 1: ArgmaxSampleSm100 (256-bit SIMD + Lock-Free PDL 2-Stage Split-V)
 # ---------------------------------------------------------------------------
 
 
+@dsl_user_op
+def _load_f32x8_addr(addr: cutlass.Int64, *, loc=None, ip=None) -> tuple[cutlass.Float32, ...]:
+    res_ty = llvm.StructType.get_literal([cutlass.Float32.mlir_type] * 8)
+    val = llvm.inline_asm(
+        res_ty,
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::256B.v8.u32 {$0,$1,$2,$3,$4,$5,$6,$7}, [$8];",
+        "=f,=f,=f,=f,=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        cutlass.Float32(llvm.extractvalue(cutlass.Float32.mlir_type, val, [i], loc=loc, ip=ip))
+        for i in range(8)
+    )
+
+
+@dsl_user_op
+def _load_f32x4_addr(addr: cutlass.Int64, *, loc=None, ip=None) -> tuple[cutlass.Float32, ...]:
+    res_ty = llvm.StructType.get_literal([cutlass.Float32.mlir_type] * 4)
+    val = llvm.inline_asm(
+        res_ty,
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::256B.v4.f32 {$0,$1,$2,$3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        cutlass.Float32(llvm.extractvalue(cutlass.Float32.mlir_type, val, [i], loc=loc, ip=ip))
+        for i in range(4)
+    )
+
+
+@dsl_user_op
+def _load_u64_addr(addr: cutlass.Int64, *, loc=None, ip=None) -> cutlass.Uint64:
+    val = llvm.inline_asm(
+        cutlass.Uint64.mlir_type,
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::256B.u64 $0, [$1];",
+        "=l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint64(val)
+
+
+@dsl_user_op
+def _store_u64_addr(addr: cutlass.Int64, val: cutlass.Uint64, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [addr.ir_value(loc=loc, ip=ip), val.ir_value(loc=loc, ip=ip)],
+        "st.global.u64 [$0], $1;",
+        "l,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _max_bf16x2_8_to_f32(
+    w0: cutlass.Uint32,
+    w1: cutlass.Uint32,
+    w2: cutlass.Uint32,
+    w3: cutlass.Uint32,
+    w4: cutlass.Uint32,
+    w5: cutlass.Uint32,
+    w6: cutlass.Uint32,
+    w7: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Float32:
+    val = llvm.inline_asm(
+        cutlass.Float32.mlir_type,
+        [w.ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3, w4, w5, w6, w7)],
+        "{ .reg .b32 m0, m1, m2, m3, lo, hi; .reg .f32 fl, fh; "
+        "max.bf16x2 m0, $1, $2; max.bf16x2 m1, $3, $4; "
+        "max.bf16x2 m2, $5, $6; max.bf16x2 m3, $7, $8; "
+        "max.bf16x2 m0, m0, m1; max.bf16x2 m2, m2, m3; max.bf16x2 m0, m0, m2; "
+        "shl.b32 lo, m0, 16; and.b32 hi, m0, 0xffff0000; "
+        "mov.b32 fl, lo; mov.b32 fh, hi; max.f32 $0, fl, fh; }",
+        "=f,r,r,r,r,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(val)
+
+
+@dsl_user_op
+def _max_bf16x2_4_to_f32(
+    w0: cutlass.Uint32,
+    w1: cutlass.Uint32,
+    w2: cutlass.Uint32,
+    w3: cutlass.Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Float32:
+    val = llvm.inline_asm(
+        cutlass.Float32.mlir_type,
+        [w.ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3)],
+        "{ .reg .b32 m0, m1, lo, hi; .reg .f32 fl, fh; "
+        "max.bf16x2 m0, $1, $2; max.bf16x2 m1, $3, $4; max.bf16x2 m0, m0, m1; "
+        "shl.b32 lo, m0, 16; and.b32 hi, m0, 0xffff0000; "
+        "mov.b32 fl, lo; mov.b32 fh, hi; max.f32 $0, fl, fh; }",
+        "=f,r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Float32(val)
+
+
+@dsl_user_op
+def _unpack_bf16x2_f32(
+    word: cutlass.Uint32, *, loc=None, ip=None
+) -> tuple[cutlass.Float32, cutlass.Float32]:
+    res_ty = llvm.StructType.get_literal([cutlass.Float32.mlir_type, cutlass.Float32.mlir_type])
+    val = llvm.inline_asm(
+        res_ty,
+        [word.ir_value(loc=loc, ip=ip)],
+        "shl.b32 $0, $2, 16; and.b32 $1, $2, 0xffff0000;",
+        "=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(cutlass.Float32.mlir_type, val, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(cutlass.Float32.mlir_type, val, [1], loc=loc, ip=ip)),
+    )
+
+
+@cute.jit
+def _warp_max_u64_width(val: cutlass.Uint64, width: cutlass.Constexpr[int] = 32) -> cutlass.Uint64:
+    cur = val
+    for shift in cutlass.range_constexpr(width.bit_length() - 2, -1, -1):
+        other = cute.arch.shuffle_sync_bfly(cur, offset=(1 << shift))
+        cur = other if other > cur else cur
+    return cur
+
+
 class ArgmaxSampleSm100:
-    """Deterministic NaN-safe greedy argmax with 4x-unrolled SIMD loads & Split-V on SM100/SM103."""
+    """Deterministic NaN-safe greedy argmax with 256-bit SIMD loads & lock-free PDL 2-stage Split-V."""
 
     def __init__(
         self,
@@ -393,10 +542,19 @@ class ArgmaxSampleSm100:
         ws_counters: cute.Tensor,
         stream: cuda.CUstream,
     ):
-        B = cute.size(logits, mode=[0])
-        V = cute.size(logits, mode=[1])
+        B = cutlass.Int32(cute.size(logits, mode=[0]))
+        V = cutlass.Int32(cute.size(logits, mode=[1]))
         if B > cutlass.Int32(0):
-            n_vecs = V // cutlass.Int32(self.vec_size)
+            elem_bytes: cutlass.Constexpr[int] = 2 if self.is_bf16 else 4
+            x_ptr = ptr_to_i64(logits.iterator)
+            ws_ptr = ptr_to_i64(ws_partials.iterator)
+            row_bytes = cutlass.Int64(V) * cutlass.Int64(elem_bytes)
+            align_32b = ((x_ptr & cutlass.Int64(31)) == cutlass.Int64(0)) and (
+                (row_bytes & cutlass.Int64(31)) == cutlass.Int64(0)
+            )
+
+            vec_v8: cutlass.Constexpr[int] = 16 if self.is_bf16 else 8
+            n_vecs = (V // cutlass.Int32(vec_v8)) if align_32b else (V // cutlass.Int32(self.vec_size))
             s_raw = cutlass.Int32(self.target_ctas) // B
             s_cap_vecs = n_vecs // cutlass.Int32(self.threads)
             if s_cap_vecs < cutlass.Int32(1):
@@ -408,28 +566,44 @@ class ArgmaxSampleSm100:
                 splits = s_cap_vecs
             if splits < cutlass.Int32(1):
                 splits = cutlass.Int32(1)
-            if B > cutlass.Int32(ARGMAX_WS_COUNTERS_ELEMS):
-                splits = cutlass.Int32(1)
             if (B * splits) > cutlass.Int32(ARGMAX_WS_PARTIALS_ELEMS):
                 splits = cutlass.Int32(ARGMAX_WS_PARTIALS_ELEMS) // B
                 if splits < cutlass.Int32(1):
                     splits = cutlass.Int32(1)
 
-            self.kernel(logits, out_tokens, ws_partials, ws_counters, splits).launch(
-                grid=(B, splits, 1),
-                block=(self.threads, 1, 1),
-                stream=stream,
-                use_pdl=self.use_pdl,
-            )
+            if align_32b:
+                self.stage1_v8_kernel(x_ptr, out_tokens, ws_ptr, V, n_vecs, splits).launch(
+                    grid=(splits, B, 1),
+                    block=(self.threads, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                self.stage1_v4_kernel(x_ptr, out_tokens, ws_ptr, V, n_vecs, splits).launch(
+                    grid=(splits, B, 1),
+                    block=(self.threads, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
 
-    @cute.kernel
-    def kernel(
+            if splits > cutlass.Int32(1):
+                self.stage2_kernel(out_tokens, ws_ptr, splits).launch(
+                    grid=(B, 1, 1),
+                    block=(32, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+
+    @cute.jit
+    def _stage1_body(
         self,
-        logits: cute.Tensor,
+        x_ptr: cutlass.Int64,
         out_tokens: cute.Tensor,
-        ws_partials: cute.Tensor,
-        ws_counters: cute.Tensor,
+        ws_ptr: cutlass.Int64,
+        V: cutlass.Int32,
+        n_vecs: cutlass.Int32,
         splits: cutlass.Int32,
+        use_v8: cutlass.Constexpr[bool],
     ):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
@@ -438,245 +612,221 @@ class ArgmaxSampleSm100:
         s_warp = smem.allocate_tensor(
             cutlass.Uint64, cute.make_layout((self.num_warps,)), byte_alignment=16
         )
-        s_flag = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1,)), byte_alignment=4)
 
         tidx, _, _ = cute.arch.thread_idx()
-        row_id, split_id, _ = cute.arch.block_idx()
+        split_id, row_id, _ = cute.arch.block_idx()
         lane = tidx & cutlass.Int32(31)
         wid = tidx >> cutlass.Int32(5)
 
+        elem_bytes: cutlass.Constexpr[int] = 2 if self.is_bf16 else 4
+        vec_bytes: cutlass.Constexpr[int] = 32 if use_v8 else 16
+        vec_elems: cutlass.Constexpr[int] = vec_bytes // elem_bytes
+        words_per_vec: cutlass.Constexpr[int] = vec_bytes // 4
+        row_ptr = x_ptr + cutlass.Int64(row_id) * cutlass.Int64(V) * cutlass.Int64(elem_bytes)
+
+        vecs_per_split = (n_vecs + splits - cutlass.Int32(1)) // splits
+        v_start = split_id * vecs_per_split
+        v_end = v_start + vecs_per_split
+        if v_end > n_vecs:
+            v_end = n_vecs
+
         best_val = cutlass.Float32(-float("inf"))
         best_idx = cutlass.Int32(_MAX_I32)
+        v = v_start + tidx
+        if v < v_end:
+            best_idx = v * cutlass.Int32(vec_elems)
+
+        stride2 = cutlass.Int32(self.threads * 2)
+        v_lim2 = v_end - cutlass.Int32(self.threads)
 
         if cutlass.const_expr(self.is_bf16):
-            # Reinterpret bf16 row as uint32 (packed bf16x2) for native SIMD max.bf16x2!
-            u32_row = cute.recast_tensor(_row_tensor_64(logits, row_id, self.vec_size), cutlass.Uint32)
-            gRow = cute.zipped_divide(u32_row, (4,))  # 4 x uint32 = 128 bits = 8 bf16
-            n_vecs = cute.size(gRow, mode=[1])
-
-            vecs_per_split = (n_vecs + splits - cutlass.Int32(1)) // splits
-            v_start = split_id * vecs_per_split
-            v_end = v_start + vecs_per_split
-            if v_end > n_vecs:
-                v_end = n_vecs
-
-            v0 = v_start + tidx
-            if v0 < v_end:
-                best_idx = v0 * cutlass.Int32(8)
-
-            r0 = cute.make_rmem_tensor((4,), cutlass.Uint32)
-            r1 = cute.make_rmem_tensor((4,), cutlass.Uint32)
-            r2 = cute.make_rmem_tensor((4,), cutlass.Uint32)
-            r3 = cute.make_rmem_tensor((4,), cutlass.Uint32)
-
-            stride4 = cutlass.Int32(self.threads * 4)
-            v = v0
-            v_lim4 = v_end - cutlass.Int32(self.threads * 3)
-            while v < v_lim4:
+            while v < v_lim2:
                 v1 = v + cutlass.Int32(self.threads)
-                v2 = v + cutlass.Int32(self.threads * 2)
-                v3 = v + cutlass.Int32(self.threads * 3)
-                cute.autovec_copy(gRow[None, v], r0)
-                cute.autovec_copy(gRow[None, v1], r1)
-                cute.autovec_copy(gRow[None, v2], r2)
-                cute.autovec_copy(gRow[None, v3], r3)
+                if cutlass.const_expr(use_v8):
+                    wa = load_u32x8_addr(row_ptr + cutlass.Int64(v) * cutlass.Int64(32), policy="L2::256B")
+                    wb = load_u32x8_addr(row_ptr + cutlass.Int64(v1) * cutlass.Int64(32), policy="L2::256B")
+                    ma = _max_bf16x2_8_to_f32(*wa)
+                    mb = _max_bf16x2_8_to_f32(*wb)
+                else:
+                    wa = load_u32x4_addr(row_ptr + cutlass.Int64(v) * cutlass.Int64(16), policy="L2::256B")
+                    wb = load_u32x4_addr(row_ptr + cutlass.Int64(v1) * cutlass.Int64(16), policy="L2::256B")
+                    ma = _max_bf16x2_4_to_f32(*wa)
+                    mb = _max_bf16x2_4_to_f32(*wb)
 
-                m0 = _max_bf16x2(_max_bf16x2(r0[0], r0[1]), _max_bf16x2(r0[2], r0[3]))
-                m1 = _max_bf16x2(_max_bf16x2(r1[0], r1[1]), _max_bf16x2(r1[2], r1[3]))
-                m2 = _max_bf16x2(_max_bf16x2(r2[0], r2[1]), _max_bf16x2(r2[2], r2[3]))
-                m3 = _max_bf16x2(_max_bf16x2(r3[0], r3[1]), _max_bf16x2(r3[2], r3[3]))
-                mall = _max_bf16x2(_max_bf16x2(m0, m1), _max_bf16x2(m2, m3))
-
-                if _bf16x2_max_to_f32(mall) > best_val:
-                    # Only ~3% of 4-vector chunks enter here! Scan in strictly increasing index order.
-                    if _bf16x2_max_to_f32(m0) > best_val:
-                        base = v * cutlass.Int32(8)
-                        for k in cutlass.range_constexpr(4):
-                            f_lo = _bf16x2_lo_to_f32(r0[k])
+                if _fmax_nan_safe(ma, mb) > best_val:
+                    if ma > best_val:
+                        base = v * cutlass.Int32(vec_elems)
+                        for k in cutlass.range_constexpr(words_per_vec):
+                            f_lo, f_hi = _unpack_bf16x2_f32(wa[k])
                             if f_lo > best_val:
                                 best_val = f_lo
                                 best_idx = base + cutlass.Int32(2 * k)
-                            f_hi = _bf16x2_hi_to_f32(r0[k])
                             if f_hi > best_val:
                                 best_val = f_hi
                                 best_idx = base + cutlass.Int32(2 * k + 1)
-                    if _bf16x2_max_to_f32(m1) > best_val:
-                        base = v1 * cutlass.Int32(8)
-                        for k in cutlass.range_constexpr(4):
-                            f_lo = _bf16x2_lo_to_f32(r1[k])
+                    if mb > best_val:
+                        base = v1 * cutlass.Int32(vec_elems)
+                        for k in cutlass.range_constexpr(words_per_vec):
+                            f_lo, f_hi = _unpack_bf16x2_f32(wb[k])
                             if f_lo > best_val:
                                 best_val = f_lo
                                 best_idx = base + cutlass.Int32(2 * k)
-                            f_hi = _bf16x2_hi_to_f32(r1[k])
                             if f_hi > best_val:
                                 best_val = f_hi
                                 best_idx = base + cutlass.Int32(2 * k + 1)
-                    if _bf16x2_max_to_f32(m2) > best_val:
-                        base = v2 * cutlass.Int32(8)
-                        for k in cutlass.range_constexpr(4):
-                            f_lo = _bf16x2_lo_to_f32(r2[k])
-                            if f_lo > best_val:
-                                best_val = f_lo
-                                best_idx = base + cutlass.Int32(2 * k)
-                            f_hi = _bf16x2_hi_to_f32(r2[k])
-                            if f_hi > best_val:
-                                best_val = f_hi
-                                best_idx = base + cutlass.Int32(2 * k + 1)
-                    if _bf16x2_max_to_f32(m3) > best_val:
-                        base = v3 * cutlass.Int32(8)
-                        for k in cutlass.range_constexpr(4):
-                            f_lo = _bf16x2_lo_to_f32(r3[k])
-                            if f_lo > best_val:
-                                best_val = f_lo
-                                best_idx = base + cutlass.Int32(2 * k)
-                            f_hi = _bf16x2_hi_to_f32(r3[k])
-                            if f_hi > best_val:
-                                best_val = f_hi
-                                best_idx = base + cutlass.Int32(2 * k + 1)
-                v = v + stride4
+                v = v + stride2
 
             while v < v_end:
-                cute.autovec_copy(gRow[None, v], r0)
-                m0 = _max_bf16x2(_max_bf16x2(r0[0], r0[1]), _max_bf16x2(r0[2], r0[3]))
-                if _bf16x2_max_to_f32(m0) > best_val:
-                    base = v * cutlass.Int32(8)
-                    for k in cutlass.range_constexpr(4):
-                        f_lo = _bf16x2_lo_to_f32(r0[k])
+                if cutlass.const_expr(use_v8):
+                    wa = load_u32x8_addr(row_ptr + cutlass.Int64(v) * cutlass.Int64(32), policy="L2::256B")
+                    ma = _max_bf16x2_8_to_f32(*wa)
+                else:
+                    wa = load_u32x4_addr(row_ptr + cutlass.Int64(v) * cutlass.Int64(16), policy="L2::256B")
+                    ma = _max_bf16x2_4_to_f32(*wa)
+                if ma > best_val:
+                    base = v * cutlass.Int32(vec_elems)
+                    for k in cutlass.range_constexpr(words_per_vec):
+                        f_lo, f_hi = _unpack_bf16x2_f32(wa[k])
                         if f_lo > best_val:
                             best_val = f_lo
                             best_idx = base + cutlass.Int32(2 * k)
-                        f_hi = _bf16x2_hi_to_f32(r0[k])
                         if f_hi > best_val:
                             best_val = f_hi
                             best_idx = base + cutlass.Int32(2 * k + 1)
                 v = v + cutlass.Int32(self.threads)
         else:
-            gRow = cute.zipped_divide(_row_tensor_64(logits, row_id, self.vec_size), (4,))
-            n_vecs = cute.size(gRow, mode=[1])
-
-            vecs_per_split = (n_vecs + splits - cutlass.Int32(1)) // splits
-            v_start = split_id * vecs_per_split
-            v_end = v_start + vecs_per_split
-            if v_end > n_vecs:
-                v_end = n_vecs
-
-            v0 = v_start + tidx
-            if v0 < v_end:
-                best_idx = v0 * cutlass.Int32(4)
-
-            r0 = cute.make_rmem_tensor((4,), cutlass.Float32)
-            r1 = cute.make_rmem_tensor((4,), cutlass.Float32)
-            r2 = cute.make_rmem_tensor((4,), cutlass.Float32)
-            r3 = cute.make_rmem_tensor((4,), cutlass.Float32)
-
-            stride4 = cutlass.Int32(self.threads * 4)
-            v = v0
-            v_lim4 = v_end - cutlass.Int32(self.threads * 3)
-            while v < v_lim4:
+            while v < v_lim2:
                 v1 = v + cutlass.Int32(self.threads)
-                v2 = v + cutlass.Int32(self.threads * 2)
-                v3 = v + cutlass.Int32(self.threads * 3)
-                cute.autovec_copy(gRow[None, v], r0)
-                cute.autovec_copy(gRow[None, v1], r1)
-                cute.autovec_copy(gRow[None, v2], r2)
-                cute.autovec_copy(gRow[None, v3], r3)
+                if cutlass.const_expr(use_v8):
+                    fa = _load_f32x8_addr(row_ptr + cutlass.Int64(v) * cutlass.Int64(32))
+                    fb = _load_f32x8_addr(row_ptr + cutlass.Int64(v1) * cutlass.Int64(32))
+                    ma = _fmax_nan_safe(
+                        _fmax_nan_safe(_fmax_nan_safe(fa[0], fa[1]), _fmax_nan_safe(fa[2], fa[3])),
+                        _fmax_nan_safe(_fmax_nan_safe(fa[4], fa[5]), _fmax_nan_safe(fa[6], fa[7])),
+                    )
+                    mb = _fmax_nan_safe(
+                        _fmax_nan_safe(_fmax_nan_safe(fb[0], fb[1]), _fmax_nan_safe(fb[2], fb[3])),
+                        _fmax_nan_safe(_fmax_nan_safe(fb[4], fb[5]), _fmax_nan_safe(fb[6], fb[7])),
+                    )
+                else:
+                    fa = _load_f32x4_addr(row_ptr + cutlass.Int64(v) * cutlass.Int64(16))
+                    fb = _load_f32x4_addr(row_ptr + cutlass.Int64(v1) * cutlass.Int64(16))
+                    ma = _fmax_nan_safe(_fmax_nan_safe(fa[0], fa[1]), _fmax_nan_safe(fa[2], fa[3]))
+                    mb = _fmax_nan_safe(_fmax_nan_safe(fb[0], fb[1]), _fmax_nan_safe(fb[2], fb[3]))
 
-                m0 = _fmax_nan_safe(_fmax_nan_safe(r0[0], r0[1]), _fmax_nan_safe(r0[2], r0[3]))
-                m1 = _fmax_nan_safe(_fmax_nan_safe(r1[0], r1[1]), _fmax_nan_safe(r1[2], r1[3]))
-                m2 = _fmax_nan_safe(_fmax_nan_safe(r2[0], r2[1]), _fmax_nan_safe(r2[2], r2[3]))
-                m3 = _fmax_nan_safe(_fmax_nan_safe(r3[0], r3[1]), _fmax_nan_safe(r3[2], r3[3]))
-                mall = _fmax_nan_safe(_fmax_nan_safe(m0, m1), _fmax_nan_safe(m2, m3))
-
-                if mall > best_val:
-                    if m0 > best_val:
-                        base = v * cutlass.Int32(4)
-                        for k in cutlass.range_constexpr(4):
-                            if r0[k] > best_val:
-                                best_val = r0[k]
+                if _fmax_nan_safe(ma, mb) > best_val:
+                    if ma > best_val:
+                        base = v * cutlass.Int32(vec_elems)
+                        for k in cutlass.range_constexpr(vec_elems):
+                            if fa[k] > best_val:
+                                best_val = fa[k]
                                 best_idx = base + cutlass.Int32(k)
-                    if m1 > best_val:
-                        base = v1 * cutlass.Int32(4)
-                        for k in cutlass.range_constexpr(4):
-                            if r1[k] > best_val:
-                                best_val = r1[k]
+                    if mb > best_val:
+                        base = v1 * cutlass.Int32(vec_elems)
+                        for k in cutlass.range_constexpr(vec_elems):
+                            if fb[k] > best_val:
+                                best_val = fb[k]
                                 best_idx = base + cutlass.Int32(k)
-                    if m2 > best_val:
-                        base = v2 * cutlass.Int32(4)
-                        for k in cutlass.range_constexpr(4):
-                            if r2[k] > best_val:
-                                best_val = r2[k]
-                                best_idx = base + cutlass.Int32(k)
-                    if m3 > best_val:
-                        base = v3 * cutlass.Int32(4)
-                        for k in cutlass.range_constexpr(4):
-                            if r3[k] > best_val:
-                                best_val = r3[k]
-                                best_idx = base + cutlass.Int32(k)
-                v = v + stride4
+                v = v + stride2
 
             while v < v_end:
-                cute.autovec_copy(gRow[None, v], r0)
-                m0 = _fmax_nan_safe(_fmax_nan_safe(r0[0], r0[1]), _fmax_nan_safe(r0[2], r0[3]))
-                if m0 > best_val:
-                    base = v * cutlass.Int32(4)
-                    for k in cutlass.range_constexpr(4):
-                        if r0[k] > best_val:
-                            best_val = r0[k]
+                if cutlass.const_expr(use_v8):
+                    fa = _load_f32x8_addr(row_ptr + cutlass.Int64(v) * cutlass.Int64(32))
+                    ma = _fmax_nan_safe(
+                        _fmax_nan_safe(_fmax_nan_safe(fa[0], fa[1]), _fmax_nan_safe(fa[2], fa[3])),
+                        _fmax_nan_safe(_fmax_nan_safe(fa[4], fa[5]), _fmax_nan_safe(fa[6], fa[7])),
+                    )
+                else:
+                    fa = _load_f32x4_addr(row_ptr + cutlass.Int64(v) * cutlass.Int64(16))
+                    ma = _fmax_nan_safe(_fmax_nan_safe(fa[0], fa[1]), _fmax_nan_safe(fa[2], fa[3]))
+                if ma > best_val:
+                    base = v * cutlass.Int32(vec_elems)
+                    for k in cutlass.range_constexpr(vec_elems):
+                        if fa[k] > best_val:
+                            best_val = fa[k]
                             best_idx = base + cutlass.Int32(k)
                 v = v + cutlass.Int32(self.threads)
 
-        packed = _pack_val_idx(best_val, best_idx)
-        packed = _warp_max_u64(packed)
+        packed = _warp_max_u64_width(_pack_val_idx(best_val, best_idx), 32)
         if lane == cutlass.Int32(0):
             s_warp[wid] = packed
         cute.arch.sync_threads()
 
         if wid == cutlass.Int32(0):
-            w_val = (
-                s_warp[lane]
-                if lane < cutlass.Int32(self.num_warps)
-                else cutlass.Uint64(0)
-            )
-            cta_best = _warp_max_u64(w_val)
-
-            if splits == cutlass.Int32(1):
-                if lane == cutlass.Int32(0):
+            w_val = s_warp[lane] if lane < cutlass.Int32(self.num_warps) else cutlass.Uint64(0)
+            cta_best = _warp_max_u64_width(w_val, self.num_warps)
+            if lane == cutlass.Int32(0):
+                if splits == cutlass.Int32(1):
                     out_tokens[row_id] = _unpack_idx(cta_best)
-            else:
-                if lane == cutlass.Int32(0):
-                    ws_partials[row_id * splits + split_id] = _u64_to_i64(cta_best)
-                    cute.arch.fence_acq_rel_gpu()
-                    old = cute.arch.atomic_add(
-                        ws_counters.iterator + row_id,
-                        cutlass.Int32(1),
-                        sem="acq_rel",
-                        scope="gpu",
+                else:
+                    _store_u64_addr(
+                        ws_ptr + cutlass.Int64(row_id * splits + split_id) * cutlass.Int64(8),
+                        cta_best,
                     )
-                    s_flag[0] = cutlass.Int32(1) if old == (splits - cutlass.Int32(1)) else cutlass.Int32(0)
-
-                cute.arch.sync_warp()
-                if s_flag[0] == cutlass.Int32(1):
-                    cute.arch.fence_acq_rel_gpu()
-                    final_p = cutlass.Uint64(0)
-                    s_i = lane
-                    while s_i < splits:
-                        cand_i64 = cute.arch.load(
-                            ws_partials.iterator + (row_id * splits + s_i),
-                            cutlass.Int64,
-                            sem="acquire",
-                            scope="gpu",
-                        )
-                        cand_u64 = _i64_to_u64(cand_i64)
-                        if cand_u64 > final_p:
-                            final_p = cand_u64
-                        s_i = s_i + cutlass.Int32(32)
-                    final_p = _warp_max_u64(final_p)
-                    if lane == cutlass.Int32(0):
-                        ws_counters[row_id] = cutlass.Int32(0)
-                        out_tokens[row_id] = _unpack_idx(final_p)
 
         if cutlass.const_expr(self.use_pdl):
-            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.kernel
+    def stage1_v8_kernel(
+        self,
+        x_ptr: cutlass.Int64,
+        out_tokens: cute.Tensor,
+        ws_ptr: cutlass.Int64,
+        V: cutlass.Int32,
+        n_vecs: cutlass.Int32,
+        splits: cutlass.Int32,
+    ):
+        self._stage1_body(x_ptr, out_tokens, ws_ptr, V, n_vecs, splits, True)
+
+    @cute.kernel
+    def stage1_v4_kernel(
+        self,
+        x_ptr: cutlass.Int64,
+        out_tokens: cute.Tensor,
+        ws_ptr: cutlass.Int64,
+        V: cutlass.Int32,
+        n_vecs: cutlass.Int32,
+        splits: cutlass.Int32,
+    ):
+        self._stage1_body(x_ptr, out_tokens, ws_ptr, V, n_vecs, splits, False)
+
+    @cute.kernel
+    def stage2_kernel(
+        self,
+        out_tokens: cute.Tensor,
+        ws_ptr: cutlass.Int64,
+        splits: cutlass.Int32,
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        lane, _, _ = cute.arch.thread_idx()
+        row_id, _, _ = cute.arch.block_idx()
+        row_ws = ws_ptr + cutlass.Int64(row_id * splits) * cutlass.Int64(8)
+
+        best = cutlass.Uint64(0)
+        if splits <= cutlass.Int32(64):
+            if lane < splits:
+                best = _load_u64_addr(row_ws + cutlass.Int64(lane) * cutlass.Int64(8))
+            s1 = lane + cutlass.Int32(32)
+            if s1 < splits:
+                c1 = _load_u64_addr(row_ws + cutlass.Int64(s1) * cutlass.Int64(8))
+                if c1 > best:
+                    best = c1
+        else:
+            s = lane
+            while s < splits:
+                cand = _load_u64_addr(row_ws + cutlass.Int64(s) * cutlass.Int64(8))
+                if cand > best:
+                    best = cand
+                s = s + cutlass.Int32(32)
+
+        best = _warp_max_u64_width(best, 32)
+        if lane == cutlass.Int32(0):
+            out_tokens[row_id] = _unpack_idx(best)
+
+        if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
 
 
@@ -3395,13 +3545,13 @@ def get_sampling_aot_specs() -> list[Any]:
             op_name="argmax_sample",
             static_key=canonicalize_key(dtype="bf16"),
             compile_fn=lambda arch: compile_argmax_sample_sm100(arch, dtype="bf16"),
-            description="SM100/SM103 NaN-safe 4x-SIMD Split-V greedy argmax (bf16, dynamic B & V div 8)",
+            description="SM100/SM103 NaN-safe 256-bit SIMD lock-free PDL 2-stage Split-V greedy argmax (bf16, dynamic B & V div 8)",
         ),
         CuteAotSpec(
             op_name="argmax_sample",
             static_key=canonicalize_key(dtype="fp32"),
             compile_fn=lambda arch: compile_argmax_sample_sm100(arch, dtype="fp32"),
-            description="SM100/SM103 NaN-safe 4x-unrolled Split-V greedy argmax (fp32, dynamic B & V div 4)",
+            description="SM100/SM103 NaN-safe 256-bit lock-free PDL 2-stage Split-V greedy argmax (fp32, dynamic B & V div 4)",
         ),
         CuteAotSpec(
             op_name="top_p_sample",

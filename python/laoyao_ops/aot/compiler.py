@@ -13,7 +13,7 @@ import time
 from typing import Optional
 
 from laoyao_ops._core.arch import get_arch_tag
-from laoyao_ops._core.registry import PROFILE_REGISTRY
+from laoyao_ops._core.registry import CudaAotSpec, PROFILE_REGISTRY
 
 # Standalone C++ shim resolving cutlass >= 4.8.0 TVM-FFI CUDA error helpers without
 # linking the 41MB libcute_dsl_runtime.so, keeping liblaoyao_ops.so zero-dependency
@@ -84,20 +84,50 @@ def _find_cuda_dialect_static_lib() -> Path:
     )
 
 
+def _cuda_toolkit_root() -> Path:
+    import os
+
+    env_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    if env_home and Path(env_home).is_dir():
+        return Path(env_home)
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        cand = Path(nvcc).resolve().parent.parent
+        if (cand / "include").is_dir():
+            return cand
+    return Path("/usr/local/cuda")
+
+
 def _find_cuda_lib_dirs() -> list[str]:
+    root = _cuda_toolkit_root()
     dirs: list[str] = []
-    for base in (Path("/usr/local/cuda/lib64"), Path("/usr/local/cuda/lib64/stubs")):
+    for base in (root / "lib64", root / "lib64" / "stubs"):
         if base.is_dir():
             dirs.append(str(base))
     return dirs
 
 
 def _find_cuda_include_dirs() -> list[str]:
-    dirs: list[str] = []
-    for base in (Path("/usr/local/cuda/include"),):
-        if base.is_dir():
-            dirs.append(str(base))
-    return dirs
+    root = _cuda_toolkit_root()
+    inc = root / "include"
+    return [str(inc)] if inc.is_dir() else []
+
+
+def _find_nvcc() -> str:
+    root_nvcc = _cuda_toolkit_root() / "bin" / "nvcc"
+    for cand in (str(root_nvcc), "/usr/local/cuda/bin/nvcc", shutil.which("nvcc")):
+        if cand and Path(cand).is_file():
+            return str(cand)
+    raise RuntimeError("nvcc not found in CUDA_HOME, /usr/local/cuda/bin, or PATH")
+
+
+def _find_tvm_ffi_include_dir() -> str:
+    import tvm_ffi
+
+    inc = Path(tvm_ffi.__file__).resolve().parent / "include"
+    if not inc.is_dir():
+        raise FileNotFoundError(f"tvm_ffi include dir not found at {inc}")
+    return str(inc)
 
 
 def _detect_cuda_version() -> str:
@@ -151,14 +181,39 @@ def build_profile(
             t0 = time.monotonic()
             if verbose:
                 print(f"[{idx}/{len(specs)}] Compiling {spec.manifest_key} -> {spec.symbol_name} ({tag}) ...")
-            compiled = spec.compile_fn(tag)
             obj_path = work_dir / f"{spec.symbol_name}.o"
-            compiled.export_to_c(
-                object_file_path=str(obj_path),
-                function_name=spec.symbol_name,
-            )
+            if isinstance(spec, CudaAotSpec):
+                nvcc_path = _find_nvcc()
+                tvm_inc = _find_tvm_ffi_include_dir()
+                src_path = Path(spec.source_path).resolve()
+                if not src_path.is_file():
+                    raise FileNotFoundError(f"CUDA AOT source not found: {src_path}")
+                nvcc_cmd = [
+                    nvcc_path,
+                    f"-arch={tag}",
+                    "-O3",
+                    "-std=c++17",
+                    "-Xcompiler",
+                    "-fPIC",
+                    f"-I{tvm_inc}",
+                    f"-I{src_path.parent}",
+                    *[f"-I{d}" for d in spec.include_dirs],
+                    f"-DLAOYAO_EXPORT_SYMBOL={spec.symbol_name}",
+                    *spec.extra_nvcc_flags,
+                    "-c",
+                    str(src_path),
+                    "-o",
+                    str(obj_path),
+                ]
+                subprocess.run(nvcc_cmd, check=True)
+            else:
+                compiled = spec.compile_fn(tag)
+                compiled.export_to_c(
+                    object_file_path=str(obj_path),
+                    function_name=spec.symbol_name,
+                )
             if not obj_path.is_file():
-                raise RuntimeError(f"export_to_c did not emit expected object file: {obj_path}")
+                raise RuntimeError(f"AOT build did not emit expected object file: {obj_path}")
             obj_files.append(obj_path)
             manifest_kernels[spec.manifest_key] = {
                 "op_name": spec.op_name,

@@ -27,9 +27,16 @@ _SITU_MXFP8_KEYS: dict[tuple[bool, bool], StaticKey] = {
     for lb in (True, False)
     for sw in (False, True)
 }
+_SITU_MXFP8_VALID_ROWS_KEYS: dict[bool, StaticKey] = {
+    lb: canonicalize_key(dtype="bf16", has_linear_beta=lb, has_valid_rows=True, swizzled=True)
+    for lb in (True, False)
+}
 _SILU_MXFP8_KEYS: dict[bool, StaticKey] = {
     sw: canonicalize_key(dtype="bf16", swizzled=sw) for sw in (False, True)
 }
+_SILU_MXFP8_VALID_ROWS_KEY: StaticKey = canonicalize_key(
+    dtype="bf16", has_valid_rows=True, swizzled=True
+)
 
 
 def _validate_positive_f32(name: str, val: float) -> float:
@@ -318,6 +325,29 @@ def _prepare_activation_mxfp8(
     return gu_2d, out_q_u8, out_scale_arg, out_q_buf, out_scale_buf
 
 
+def _validate_num_valid_rows(
+    op_name: str,
+    num_valid_rows: torch.Tensor,
+    swizzled: bool,
+    dev: torch.device,
+    out_q_buf: torch.Tensor,
+    out_scale_buf: torch.Tensor,
+) -> None:
+    if not swizzled:
+        raise ValueError(f"{op_name}: num_valid_rows is only supported when swizzled=True")
+    if (
+        not isinstance(num_valid_rows, torch.Tensor)
+        or not num_valid_rows.is_cuda
+        or num_valid_rows.device != dev
+        or num_valid_rows.dtype != torch.int32
+        or num_valid_rows.shape != (1,)
+        or not num_valid_rows.is_contiguous()
+    ):
+        raise ValueError(f"{op_name}: num_valid_rows must be contiguous CUDA int32 tensor of shape (1,)")
+    if _buffers_overlap(out_q_buf, num_valid_rows) or _buffers_overlap(out_scale_buf, num_valid_rows):
+        raise ValueError(f"{op_name}: outputs must not alias num_valid_rows")
+
+
 def situ_and_mul_mxfp8_quant(
     gate_up: torch.Tensor,
     beta: float = 4.0,
@@ -325,13 +355,15 @@ def situ_and_mul_mxfp8_quant(
     swizzled: bool = False,
     out_q: Optional[torch.Tensor] = None,
     out_scale: Optional[torch.Tensor] = None,
+    num_valid_rows: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Kimi-K3 SiTU-GLU activation + OCP MXFP8 (`group_size=32`) quantization.
 
     Computes SiTU-GLU in FP32 registers and quantizes directly to E4M3FN + UE8M0 scales in a
     single HBM pass (zero intermediate BF16 materialization). Supports both linear `[..., D//32]`
-    and Blackwell `SWIZZLE_32_4_4` 128x4 zero-padded scales (`swizzled=True`).
-    Always executes precompiled CuTe DSL AOT `.so` kernels (fail-fast, zero silent fallback).
+    and Blackwell `SWIZZLE_32_4_4` 128x4 zero-padded scales (`swizzled=True`). When `num_valid_rows`
+    (`[1]` int32 GPU scalar, `swizzled=True` only) is passed, rows beyond `num_valid_rows[0]` are
+    skipped in O(1) without D2H sync (100% CUDA Graph safe for varlen MoE prefill).
     """
     beta = _validate_positive_f32("beta", beta)
     if linear_beta is not None:
@@ -341,6 +373,27 @@ def situ_and_mul_mxfp8_quant(
         "situ_and_mul_mxfp8_quant", gate_up, swizzled, out_q, out_scale
     )
     has_lb = linear_beta is not None
+    if num_valid_rows is not None:
+        _validate_num_valid_rows(
+            "situ_and_mul_mxfp8_quant", num_valid_rows, swizzled, gate_up.device, out_q_buf, out_scale_buf
+        )
+        aot_fn = require_aot_kernel(
+            "situ_and_mul_mxfp8_quant",
+            _SITU_MXFP8_VALID_ROWS_KEYS[has_lb],
+            device_index=gate_up.device.index,
+        )
+        if gu_2d.shape[0] == 0:
+            return out_q_buf, out_scale_buf
+        aot_fn(
+            gu_2d,
+            out_q_u8,
+            out_scale_arg,
+            float(beta),
+            float(linear_beta) if has_lb else 0.0,
+            num_valid_rows,
+        )
+        return out_q_buf, out_scale_buf
+
     aot_fn = require_aot_kernel(
         "situ_and_mul_mxfp8_quant",
         _SITU_MXFP8_KEYS[(has_lb, swizzled)],
@@ -358,15 +411,31 @@ def silu_and_mul_mxfp8_quant(
     swizzled: bool = False,
     out_q: Optional[torch.Tensor] = None,
     out_scale: Optional[torch.Tensor] = None,
+    num_valid_rows: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused SwiGLU (`silu_and_mul`) activation + OCP MXFP8 (`group_size=32`) quantization.
 
     Supports both linear `[..., D//32]` and Blackwell `SWIZZLE_32_4_4` 128x4 zero-padded scales
-    (`swizzled=True`). Always executes precompiled CuTe DSL AOT `.so` kernels (fail-fast).
+    (`swizzled=True`). When `num_valid_rows` (`[1]` int32 GPU scalar, `swizzled=True` only) is
+    passed, trailing inactive rows are skipped in O(1) (100% CUDA Graph safe).
     """
     gu_2d, out_q_u8, out_scale_arg, out_q_buf, out_scale_buf = _prepare_activation_mxfp8(
         "silu_and_mul_mxfp8_quant", gate_up, swizzled, out_q, out_scale
     )
+    if num_valid_rows is not None:
+        _validate_num_valid_rows(
+            "silu_and_mul_mxfp8_quant", num_valid_rows, swizzled, gate_up.device, out_q_buf, out_scale_buf
+        )
+        aot_fn = require_aot_kernel(
+            "silu_and_mul_mxfp8_quant",
+            _SILU_MXFP8_VALID_ROWS_KEY,
+            device_index=gate_up.device.index,
+        )
+        if gu_2d.shape[0] == 0:
+            return out_q_buf, out_scale_buf
+        aot_fn(gu_2d, out_q_u8, out_scale_arg, num_valid_rows)
+        return out_q_buf, out_scale_buf
+
     aot_fn = require_aot_kernel(
         "silu_and_mul_mxfp8_quant",
         _SILU_MXFP8_KEYS[swizzled],

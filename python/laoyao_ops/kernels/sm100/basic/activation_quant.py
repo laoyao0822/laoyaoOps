@@ -33,16 +33,21 @@ SINGLE HBM pass with zero intermediate BF16 materialization and zero shared memo
     Programmatic Dependent Launch (`use_pdl=True`).
 
 TVM-FFI ABI (stream auto-injected via TVM-FFI env stream):
-  - `situ_and_mul_mxfp8_quant`:
+  - `situ_and_mul_mxfp8_quant` (dense):
       fn(gate_up, out_q_u8, out_scale_u8, beta, linear_beta)
-  - `silu_and_mul_mxfp8_quant`:
+  - `situ_and_mul_mxfp8_quant` (`has_valid_rows=True`, `swizzled=True`, MoE active-row early exit):
+      fn(gate_up, out_q_u8, out_scale_u8, beta, linear_beta, num_valid_rows)
+  - `silu_and_mul_mxfp8_quant` (dense):
       fn(gate_up, out_q_u8, out_scale_u8)
+  - `silu_and_mul_mxfp8_quant` (`has_valid_rows=True`, `swizzled=True`, MoE active-row early exit):
+      fn(gate_up, out_q_u8, out_scale_u8, num_valid_rows)
   where:
-    gate_up:      BF16 2D `[M, 2*D]`, stride `(S_in, 1)`, `S_in % 8 == 0`, `D % 32 == 0`, align 16
-    out_q_u8:     Uint8 contiguous 2D `[M, D]` (`.view(torch.uint8)` of `float8_e4m3fn`), align 16
-    out_scale_u8: Uint8 contiguous 2D `[M, D // 32]` when `swizzled=False` (align 16);
-                  Uint8 contiguous 1D `[padded_m * padded_g]` when `swizzled=True` (align 16),
-                  where `padded_m = ceil(M / 128) * 128`, `padded_g = ceil((D // 32) / 4) * 4`.
+    gate_up:        BF16 2D `[M, 2*D]`, stride `(S_in, 1)`, `S_in % 8 == 0`, `D % 32 == 0`, align 16
+    out_q_u8:       Uint8 contiguous 2D `[M, D]` (`.view(torch.uint8)` of `float8_e4m3fn`), align 16
+    out_scale_u8:   Uint8 contiguous 2D `[M, D // 32]` when `swizzled=False` (align 16);
+                    Uint8 contiguous 1D `[padded_m * padded_g]` when `swizzled=True` (align 16),
+                    where `padded_m = ceil(M / 128) * 128`, `padded_g = ceil((D // 32) / 4) * 4`.
+    num_valid_rows: Int32 contiguous 1D `[1]` device scalar (`0 <= m_valid <= M`), align 4.
 """
 
 from __future__ import annotations
@@ -376,6 +381,26 @@ def _store_u8_addr(addr: Int64, val: Uint32, *, loc=None, ip=None) -> None:
         loc=loc,
         ip=ip,
     )
+
+
+_VALID_ROWS_MAX_CTAS = 4736
+
+
+@dsl_user_op
+def _load_i32_coherent(ptr_addr: Int64, *, loc=None, ip=None) -> Int32:
+    """Coherent L2-cached 32-bit global load (no `.nc`; safe on PDL-produced device scalars)."""
+    val = llvm.inline_asm(
+        Int32.mlir_type,
+        [ptr_addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::256B.s32 $0, [$1];",
+        "=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(val)
 
 
 @dsl_user_op
@@ -1506,6 +1531,732 @@ class SiluAndMulMxfp8QuantSm100:
 
 
 # ---------------------------------------------------------------------------
+# Active-Row Early-Exit Variants (`has_valid_rows=True`) for MoE Prefill
+# ---------------------------------------------------------------------------
+
+
+@cute.jit
+def _body_v8_valid_rows(
+    gate_up: cute.Tensor,
+    out_q_u8: cute.Tensor,
+    out_scale_u8: cute.Tensor,
+    num_valid_rows: cute.Tensor,
+    stride_in_bytes: Int64,
+    d_bytes_bf16: Int64,
+    d_bytes_u8: Int64,
+    m_rows: Int32,
+    num_groups: Int32,
+    fdd_g: cute.FastDivmodDivisorV2,
+    n_col_blocks: Int32,
+    g_last: Int32,
+    g_pad_rem: Int32,
+    grid_x: Int32,
+    beta: Float32,
+    inv_beta: Float32,
+    linear_beta: Float32,
+    inv_linear_beta: Float32,
+    act_mode: cutlass.Constexpr[str],
+    swizzled: cutlass.Constexpr[bool],
+    threads: cutlass.Constexpr[int],
+    use_pdl: cutlass.Constexpr[bool],
+):
+    bx, _, _ = cute.arch.block_idx()
+    tx, _, _ = cute.arch.thread_idx()
+    if cutlass.const_expr(use_pdl):
+        cute.arch.griddepcontrol_wait()
+
+    m_valid = _load_i32_coherent(ptr_to_i64(num_valid_rows.iterator))
+    if m_valid < Int32(0):
+        m_valid = Int32(0)
+    if m_valid > m_rows:
+        m_valid = m_rows
+
+    if m_valid > Int32(0):
+        active_groups = Int64(m_valid) * Int64(num_groups)
+        base_in = ptr_to_i64(gate_up.iterator)
+        base_q = ptr_to_i64(out_q_u8.iterator)
+        base_scale = ptr_to_i64(out_scale_u8.iterator)
+
+        groups_per_cta: cutlass.Constexpr[int] = threads // 4
+        group_in_cta = Int64(tx >> Int32(2))
+        sub_lane = tx & Int32(3)
+        step_groups = Int64(grid_x) * Int64(groups_per_cta)
+        gid_base = Int64(bx) * Int64(groups_per_cta)
+
+        while gid_base < active_groups:
+            group_id = gid_base + group_in_cta
+            in_bounds = group_id < active_groups
+            safe_gid = Int32(group_id) if in_bounds else Int32(0)
+            row, g = divmod(safe_gid, fdd_g)
+            row64 = Int64(row)
+            col_elem = Int64(g) * Int64(32) + Int64(sub_lane) * Int64(8)
+            in_ptr = base_in + row64 * stride_in_bytes + col_elem * Int64(2)
+            out_q_ptr = base_q + row64 * d_bytes_u8 + col_elem
+
+            y0 = Float32(0.0)
+            y1 = Float32(0.0)
+            y2 = Float32(0.0)
+            y3 = Float32(0.0)
+            y4 = Float32(0.0)
+            y5 = Float32(0.0)
+            y6 = Float32(0.0)
+            y7 = Float32(0.0)
+            amax = Float32(0.0)
+            if in_bounds:
+                gs = load_bf16x8_evict_first(in_ptr)
+                us = load_bf16x8_evict_first(in_ptr + d_bytes_bf16)
+                if cutlass.const_expr(act_mode == "situ_lb"):
+                    y0 = _situ_f32_with_linear_beta(gs[0], us[0], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y1 = _situ_f32_with_linear_beta(gs[1], us[1], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y2 = _situ_f32_with_linear_beta(gs[2], us[2], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y3 = _situ_f32_with_linear_beta(gs[3], us[3], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y4 = _situ_f32_with_linear_beta(gs[4], us[4], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y5 = _situ_f32_with_linear_beta(gs[5], us[5], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y6 = _situ_f32_with_linear_beta(gs[6], us[6], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y7 = _situ_f32_with_linear_beta(gs[7], us[7], beta, inv_beta, linear_beta, inv_linear_beta)
+                elif cutlass.const_expr(act_mode == "situ_nolb"):
+                    y0 = _situ_f32_no_linear_beta(gs[0], us[0], beta, inv_beta)
+                    y1 = _situ_f32_no_linear_beta(gs[1], us[1], beta, inv_beta)
+                    y2 = _situ_f32_no_linear_beta(gs[2], us[2], beta, inv_beta)
+                    y3 = _situ_f32_no_linear_beta(gs[3], us[3], beta, inv_beta)
+                    y4 = _situ_f32_no_linear_beta(gs[4], us[4], beta, inv_beta)
+                    y5 = _situ_f32_no_linear_beta(gs[5], us[5], beta, inv_beta)
+                    y6 = _situ_f32_no_linear_beta(gs[6], us[6], beta, inv_beta)
+                    y7 = _situ_f32_no_linear_beta(gs[7], us[7], beta, inv_beta)
+                else:
+                    y0 = _silu_f32(gs[0], us[0])
+                    y1 = _silu_f32(gs[1], us[1])
+                    y2 = _silu_f32(gs[2], us[2])
+                    y3 = _silu_f32(gs[3], us[3])
+                    y4 = _silu_f32(gs[4], us[4])
+                    y5 = _silu_f32(gs[5], us[5])
+                    y6 = _silu_f32(gs[6], us[6])
+                    y7 = _silu_f32(gs[7], us[7])
+                amax = _absmax8_f32((y0, y1, y2, y3, y4, y5, y6, y7))
+
+            amax = _max_f32(amax, cute.arch.shuffle_sync_bfly(amax, 2))
+            amax = _max_f32(amax, cute.arch.shuffle_sync_bfly(amax, 1))
+
+            if in_bounds:
+                sf_u32, inv_scale = _ue8m0_from_amax(amax)
+                _quant_store_e4m3x8(out_q_ptr, (y0, y1, y2, y3, y4, y5, y6, y7), inv_scale)
+                if sub_lane == Int32(0):
+                    _store_scale_group(
+                        base_scale,
+                        row,
+                        g,
+                        num_groups,
+                        n_col_blocks,
+                        g_last,
+                        g_pad_rem,
+                        sf_u32,
+                        swizzled,
+                    )
+            gid_base = gid_base + step_groups
+
+        if cutlass.const_expr(swizzled):
+            pad_rows = (Int32(128) - (m_valid & Int32(127))) & Int32(127)
+            if pad_rows > Int32(0):
+                last_row_tile = m_valid >> Int32(7)
+                total_pad_quads = pad_rows * n_col_blocks
+                pad_step = grid_x * Int32(threads)
+                pad_idx = bx * Int32(threads) + tx
+                while pad_idx < total_pad_quads:
+                    cb = pad_idx // pad_rows
+                    pr = pad_idx - cb * pad_rows
+                    r = m_valid + pr
+                    r_mod128 = r & Int32(127)
+                    quad_off = (
+                        (Int64(last_row_tile) * Int64(n_col_blocks) + Int64(cb)) * Int64(512)
+                        + Int64((r_mod128 & Int32(31)) * Int32(16) + (r_mod128 >> Int32(5)) * Int32(4))
+                    )
+                    _store_u32_addr(base_scale + quad_off, Uint32(0))
+                    pad_idx = pad_idx + pad_step
+
+    if cutlass.const_expr(use_pdl):
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+@cute.jit
+def _body_v16_valid_rows(
+    gate_up: cute.Tensor,
+    out_q_u8: cute.Tensor,
+    out_scale_u8: cute.Tensor,
+    num_valid_rows: cute.Tensor,
+    stride_in_bytes: Int64,
+    d_bytes_bf16: Int64,
+    d_bytes_u8: Int64,
+    m_rows: Int32,
+    num_groups: Int32,
+    fdd_g: cute.FastDivmodDivisorV2,
+    n_col_blocks: Int32,
+    g_last: Int32,
+    g_pad_rem: Int32,
+    grid_x: Int32,
+    beta: Float32,
+    inv_beta: Float32,
+    linear_beta: Float32,
+    inv_linear_beta: Float32,
+    act_mode: cutlass.Constexpr[str],
+    swizzled: cutlass.Constexpr[bool],
+    threads: cutlass.Constexpr[int],
+    use_pdl: cutlass.Constexpr[bool],
+):
+    bx, _, _ = cute.arch.block_idx()
+    tx, _, _ = cute.arch.thread_idx()
+    if cutlass.const_expr(use_pdl):
+        cute.arch.griddepcontrol_wait()
+
+    m_valid = _load_i32_coherent(ptr_to_i64(num_valid_rows.iterator))
+    if m_valid < Int32(0):
+        m_valid = Int32(0)
+    if m_valid > m_rows:
+        m_valid = m_rows
+
+    if m_valid > Int32(0):
+        active_groups = Int64(m_valid) * Int64(num_groups)
+        base_in = ptr_to_i64(gate_up.iterator)
+        base_q = ptr_to_i64(out_q_u8.iterator)
+        base_scale = ptr_to_i64(out_scale_u8.iterator)
+
+        groups_per_cta: cutlass.Constexpr[int] = threads // 2
+        group_in_cta = Int64(tx >> Int32(1))
+        sub_lane = tx & Int32(1)
+        step_groups = Int64(grid_x) * Int64(groups_per_cta)
+        gid_base = Int64(bx) * Int64(groups_per_cta)
+
+        while gid_base < active_groups:
+            group_id = gid_base + group_in_cta
+            in_bounds = group_id < active_groups
+            safe_gid = Int32(group_id) if in_bounds else Int32(0)
+            row, g = divmod(safe_gid, fdd_g)
+            row64 = Int64(row)
+            col_elem = Int64(g) * Int64(32) + Int64(sub_lane) * Int64(16)
+            in_ptr = base_in + row64 * stride_in_bytes + col_elem * Int64(2)
+            out_q_ptr = base_q + row64 * d_bytes_u8 + col_elem
+
+            y0 = Float32(0.0)
+            y1 = Float32(0.0)
+            y2 = Float32(0.0)
+            y3 = Float32(0.0)
+            y4 = Float32(0.0)
+            y5 = Float32(0.0)
+            y6 = Float32(0.0)
+            y7 = Float32(0.0)
+            y8 = Float32(0.0)
+            y9 = Float32(0.0)
+            y10 = Float32(0.0)
+            y11 = Float32(0.0)
+            y12 = Float32(0.0)
+            y13 = Float32(0.0)
+            y14 = Float32(0.0)
+            y15 = Float32(0.0)
+            amax = Float32(0.0)
+            if in_bounds:
+                gs = load_bf16x16_evict_first(in_ptr)
+                us = load_bf16x16_evict_first(in_ptr + d_bytes_bf16)
+                if cutlass.const_expr(act_mode == "situ_lb"):
+                    y0 = _situ_f32_with_linear_beta(gs[0], us[0], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y1 = _situ_f32_with_linear_beta(gs[1], us[1], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y2 = _situ_f32_with_linear_beta(gs[2], us[2], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y3 = _situ_f32_with_linear_beta(gs[3], us[3], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y4 = _situ_f32_with_linear_beta(gs[4], us[4], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y5 = _situ_f32_with_linear_beta(gs[5], us[5], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y6 = _situ_f32_with_linear_beta(gs[6], us[6], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y7 = _situ_f32_with_linear_beta(gs[7], us[7], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y8 = _situ_f32_with_linear_beta(gs[8], us[8], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y9 = _situ_f32_with_linear_beta(gs[9], us[9], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y10 = _situ_f32_with_linear_beta(gs[10], us[10], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y11 = _situ_f32_with_linear_beta(gs[11], us[11], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y12 = _situ_f32_with_linear_beta(gs[12], us[12], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y13 = _situ_f32_with_linear_beta(gs[13], us[13], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y14 = _situ_f32_with_linear_beta(gs[14], us[14], beta, inv_beta, linear_beta, inv_linear_beta)
+                    y15 = _situ_f32_with_linear_beta(gs[15], us[15], beta, inv_beta, linear_beta, inv_linear_beta)
+                elif cutlass.const_expr(act_mode == "situ_nolb"):
+                    y0 = _situ_f32_no_linear_beta(gs[0], us[0], beta, inv_beta)
+                    y1 = _situ_f32_no_linear_beta(gs[1], us[1], beta, inv_beta)
+                    y2 = _situ_f32_no_linear_beta(gs[2], us[2], beta, inv_beta)
+                    y3 = _situ_f32_no_linear_beta(gs[3], us[3], beta, inv_beta)
+                    y4 = _situ_f32_no_linear_beta(gs[4], us[4], beta, inv_beta)
+                    y5 = _situ_f32_no_linear_beta(gs[5], us[5], beta, inv_beta)
+                    y6 = _situ_f32_no_linear_beta(gs[6], us[6], beta, inv_beta)
+                    y7 = _situ_f32_no_linear_beta(gs[7], us[7], beta, inv_beta)
+                    y8 = _situ_f32_no_linear_beta(gs[8], us[8], beta, inv_beta)
+                    y9 = _situ_f32_no_linear_beta(gs[9], us[9], beta, inv_beta)
+                    y10 = _situ_f32_no_linear_beta(gs[10], us[10], beta, inv_beta)
+                    y11 = _situ_f32_no_linear_beta(gs[11], us[11], beta, inv_beta)
+                    y12 = _situ_f32_no_linear_beta(gs[12], us[12], beta, inv_beta)
+                    y13 = _situ_f32_no_linear_beta(gs[13], us[13], beta, inv_beta)
+                    y14 = _situ_f32_no_linear_beta(gs[14], us[14], beta, inv_beta)
+                    y15 = _situ_f32_no_linear_beta(gs[15], us[15], beta, inv_beta)
+                else:
+                    y0 = _silu_f32(gs[0], us[0])
+                    y1 = _silu_f32(gs[1], us[1])
+                    y2 = _silu_f32(gs[2], us[2])
+                    y3 = _silu_f32(gs[3], us[3])
+                    y4 = _silu_f32(gs[4], us[4])
+                    y5 = _silu_f32(gs[5], us[5])
+                    y6 = _silu_f32(gs[6], us[6])
+                    y7 = _silu_f32(gs[7], us[7])
+                    y8 = _silu_f32(gs[8], us[8])
+                    y9 = _silu_f32(gs[9], us[9])
+                    y10 = _silu_f32(gs[10], us[10])
+                    y11 = _silu_f32(gs[11], us[11])
+                    y12 = _silu_f32(gs[12], us[12])
+                    y13 = _silu_f32(gs[13], us[13])
+                    y14 = _silu_f32(gs[14], us[14])
+                    y15 = _silu_f32(gs[15], us[15])
+                amax_lo = _absmax8_f32((y0, y1, y2, y3, y4, y5, y6, y7))
+                amax_hi = _absmax8_f32((y8, y9, y10, y11, y12, y13, y14, y15))
+                amax = _max_f32(amax_lo, amax_hi)
+
+            amax = _max_f32(amax, cute.arch.shuffle_sync_bfly(amax, 1))
+
+            if in_bounds:
+                sf_u32, inv_scale = _ue8m0_from_amax(amax)
+                _quant_store_e4m3x16(
+                    out_q_ptr,
+                    (y0, y1, y2, y3, y4, y5, y6, y7, y8, y9, y10, y11, y12, y13, y14, y15),
+                    inv_scale,
+                )
+                if sub_lane == Int32(0):
+                    _store_scale_group(
+                        base_scale,
+                        row,
+                        g,
+                        num_groups,
+                        n_col_blocks,
+                        g_last,
+                        g_pad_rem,
+                        sf_u32,
+                        swizzled,
+                    )
+            gid_base = gid_base + step_groups
+
+        if cutlass.const_expr(swizzled):
+            pad_rows = (Int32(128) - (m_valid & Int32(127))) & Int32(127)
+            if pad_rows > Int32(0):
+                last_row_tile = m_valid >> Int32(7)
+                total_pad_quads = pad_rows * n_col_blocks
+                pad_step = grid_x * Int32(threads)
+                pad_idx = bx * Int32(threads) + tx
+                while pad_idx < total_pad_quads:
+                    cb = pad_idx // pad_rows
+                    pr = pad_idx - cb * pad_rows
+                    r = m_valid + pr
+                    r_mod128 = r & Int32(127)
+                    quad_off = (
+                        (Int64(last_row_tile) * Int64(n_col_blocks) + Int64(cb)) * Int64(512)
+                        + Int64((r_mod128 & Int32(31)) * Int32(16) + (r_mod128 >> Int32(5)) * Int32(4))
+                    )
+                    _store_u32_addr(base_scale + quad_off, Uint32(0))
+                    pad_idx = pad_idx + pad_step
+
+    if cutlass.const_expr(use_pdl):
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+class _ActivationMxfp8QuantValidRowsBase:
+    """Shared host launch & persistent kernels for active-row early-exit activation+MXFP8."""
+
+    def __init__(
+        self,
+        *,
+        act_mode: str,
+        swizzled: bool = True,
+        decode_threads: int = 64,
+        prefill_threads: int = 256,
+        v16_threads: int = 256,
+        decode_max_groups: int = 148 * 32,
+        v16_min_groups: int = 12288,
+        use_pdl: bool = True,
+    ) -> None:
+        self.act_mode = act_mode
+        self.swizzled = swizzled
+        self.decode_threads = decode_threads
+        self.prefill_threads = prefill_threads
+        self.v16_threads = v16_threads
+        self.decode_max_groups = decode_max_groups
+        self.v16_min_groups = v16_min_groups
+        self.use_pdl = use_pdl
+
+    @cute.jit
+    def _launch_valid_rows(
+        self,
+        gate_up: cute.Tensor,
+        out_q_u8: cute.Tensor,
+        out_scale_u8: cute.Tensor,
+        num_valid_rows: cute.Tensor,
+        beta: Float32,
+        linear_beta: Float32,
+        stream: cuda.CUstream,
+    ):
+        M = Int32(gate_up.shape[0])
+        D = Int32(out_q_u8.shape[1])
+        if M > Int32(0) and D > Int32(0):
+            inv_beta = (
+                Float32(1.0) / beta
+                if cutlass.const_expr(self.act_mode != "silu")
+                else Float32(0.0)
+            )
+            inv_linear_beta = (
+                Float32(1.0) / linear_beta
+                if cutlass.const_expr(self.act_mode == "situ_lb")
+                else Float32(0.0)
+            )
+            num_groups = D >> Int32(5)
+            stride_in = Int64(gate_up.stride[0])
+            stride_in_bytes = stride_in * Int64(2)
+            d_bytes_bf16 = Int64(D) * Int64(2)
+            d_bytes_u8 = Int64(D)
+            total_groups = Int32(Int64(M) * Int64(num_groups))
+            fdd_g = cute.fast_divmod_create_divisor_v2(num_groups)
+
+            base_in = ptr_to_i64(gate_up.iterator)
+            use_v16 = (
+                (total_groups >= Int32(self.v16_min_groups))
+                and ((stride_in & Int64(15)) == Int64(0))
+                and ((base_in & Int64(31)) == Int64(0))
+            )
+
+            n_col_blocks = (num_groups + Int32(3)) >> Int32(2)
+            padded_g = n_col_blocks << Int32(2)
+            g_pad_rem = padded_g - num_groups
+            g_last = num_groups - Int32(1)
+
+            if use_v16:
+                groups_per_cta = self.v16_threads // 2
+                n_main_ctas = (total_groups - Int32(1)) // Int32(groups_per_cta) + Int32(1)
+                grid_x = (
+                    n_main_ctas
+                    if n_main_ctas < Int32(_VALID_ROWS_MAX_CTAS)
+                    else Int32(_VALID_ROWS_MAX_CTAS)
+                )
+                self._kernel_v16(
+                    gate_up,
+                    out_q_u8,
+                    out_scale_u8,
+                    num_valid_rows,
+                    stride_in_bytes,
+                    d_bytes_bf16,
+                    d_bytes_u8,
+                    M,
+                    num_groups,
+                    fdd_g,
+                    n_col_blocks,
+                    g_last,
+                    g_pad_rem,
+                    grid_x,
+                    beta,
+                    inv_beta,
+                    linear_beta,
+                    inv_linear_beta,
+                ).launch(
+                    grid=(grid_x, 1, 1),
+                    block=(self.v16_threads, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+            else:
+                if total_groups <= Int32(self.decode_max_groups):
+                    groups_per_cta = self.decode_threads // 4
+                    n_main_ctas = (total_groups - Int32(1)) // Int32(groups_per_cta) + Int32(1)
+                    grid_x = (
+                        n_main_ctas
+                        if n_main_ctas < Int32(_VALID_ROWS_MAX_CTAS)
+                        else Int32(_VALID_ROWS_MAX_CTAS)
+                    )
+                    self._kernel_v8_dec(
+                        gate_up,
+                        out_q_u8,
+                        out_scale_u8,
+                        num_valid_rows,
+                        stride_in_bytes,
+                        d_bytes_bf16,
+                        d_bytes_u8,
+                        M,
+                        num_groups,
+                        fdd_g,
+                        n_col_blocks,
+                        g_last,
+                        g_pad_rem,
+                        grid_x,
+                        beta,
+                        inv_beta,
+                        linear_beta,
+                        inv_linear_beta,
+                    ).launch(
+                        grid=(grid_x, 1, 1),
+                        block=(self.decode_threads, 1, 1),
+                        stream=stream,
+                        use_pdl=self.use_pdl,
+                    )
+                else:
+                    groups_per_cta = self.prefill_threads // 4
+                    n_main_ctas = (total_groups - Int32(1)) // Int32(groups_per_cta) + Int32(1)
+                    grid_x = (
+                        n_main_ctas
+                        if n_main_ctas < Int32(_VALID_ROWS_MAX_CTAS)
+                        else Int32(_VALID_ROWS_MAX_CTAS)
+                    )
+                    self._kernel_v8_pre(
+                        gate_up,
+                        out_q_u8,
+                        out_scale_u8,
+                        num_valid_rows,
+                        stride_in_bytes,
+                        d_bytes_bf16,
+                        d_bytes_u8,
+                        M,
+                        num_groups,
+                        fdd_g,
+                        n_col_blocks,
+                        g_last,
+                        g_pad_rem,
+                        grid_x,
+                        beta,
+                        inv_beta,
+                        linear_beta,
+                        inv_linear_beta,
+                    ).launch(
+                        grid=(grid_x, 1, 1),
+                        block=(self.prefill_threads, 1, 1),
+                        stream=stream,
+                        use_pdl=self.use_pdl,
+                    )
+
+    @cute.kernel
+    def _kernel_v8_dec(
+        self,
+        gate_up: cute.Tensor,
+        out_q_u8: cute.Tensor,
+        out_scale_u8: cute.Tensor,
+        num_valid_rows: cute.Tensor,
+        stride_in_bytes: Int64,
+        d_bytes_bf16: Int64,
+        d_bytes_u8: Int64,
+        m_rows: Int32,
+        num_groups: Int32,
+        fdd_g: cute.FastDivmodDivisorV2,
+        n_col_blocks: Int32,
+        g_last: Int32,
+        g_pad_rem: Int32,
+        grid_x: Int32,
+        beta: Float32,
+        inv_beta: Float32,
+        linear_beta: Float32,
+        inv_linear_beta: Float32,
+    ):
+        _body_v8_valid_rows(
+            gate_up,
+            out_q_u8,
+            out_scale_u8,
+            num_valid_rows,
+            stride_in_bytes,
+            d_bytes_bf16,
+            d_bytes_u8,
+            m_rows,
+            num_groups,
+            fdd_g,
+            n_col_blocks,
+            g_last,
+            g_pad_rem,
+            grid_x,
+            beta,
+            inv_beta,
+            linear_beta,
+            inv_linear_beta,
+            self.act_mode,
+            self.swizzled,
+            self.decode_threads,
+            self.use_pdl,
+        )
+
+    @cute.kernel
+    def _kernel_v8_pre(
+        self,
+        gate_up: cute.Tensor,
+        out_q_u8: cute.Tensor,
+        out_scale_u8: cute.Tensor,
+        num_valid_rows: cute.Tensor,
+        stride_in_bytes: Int64,
+        d_bytes_bf16: Int64,
+        d_bytes_u8: Int64,
+        m_rows: Int32,
+        num_groups: Int32,
+        fdd_g: cute.FastDivmodDivisorV2,
+        n_col_blocks: Int32,
+        g_last: Int32,
+        g_pad_rem: Int32,
+        grid_x: Int32,
+        beta: Float32,
+        inv_beta: Float32,
+        linear_beta: Float32,
+        inv_linear_beta: Float32,
+    ):
+        _body_v8_valid_rows(
+            gate_up,
+            out_q_u8,
+            out_scale_u8,
+            num_valid_rows,
+            stride_in_bytes,
+            d_bytes_bf16,
+            d_bytes_u8,
+            m_rows,
+            num_groups,
+            fdd_g,
+            n_col_blocks,
+            g_last,
+            g_pad_rem,
+            grid_x,
+            beta,
+            inv_beta,
+            linear_beta,
+            inv_linear_beta,
+            self.act_mode,
+            self.swizzled,
+            self.prefill_threads,
+            self.use_pdl,
+        )
+
+    @cute.kernel
+    def _kernel_v16(
+        self,
+        gate_up: cute.Tensor,
+        out_q_u8: cute.Tensor,
+        out_scale_u8: cute.Tensor,
+        num_valid_rows: cute.Tensor,
+        stride_in_bytes: Int64,
+        d_bytes_bf16: Int64,
+        d_bytes_u8: Int64,
+        m_rows: Int32,
+        num_groups: Int32,
+        fdd_g: cute.FastDivmodDivisorV2,
+        n_col_blocks: Int32,
+        g_last: Int32,
+        g_pad_rem: Int32,
+        grid_x: Int32,
+        beta: Float32,
+        inv_beta: Float32,
+        linear_beta: Float32,
+        inv_linear_beta: Float32,
+    ):
+        _body_v16_valid_rows(
+            gate_up,
+            out_q_u8,
+            out_scale_u8,
+            num_valid_rows,
+            stride_in_bytes,
+            d_bytes_bf16,
+            d_bytes_u8,
+            m_rows,
+            num_groups,
+            fdd_g,
+            n_col_blocks,
+            g_last,
+            g_pad_rem,
+            grid_x,
+            beta,
+            inv_beta,
+            linear_beta,
+            inv_linear_beta,
+            self.act_mode,
+            self.swizzled,
+            self.v16_threads,
+            self.use_pdl,
+        )
+
+
+class SituAndMulMxfp8QuantValidRowsSm100(_ActivationMxfp8QuantValidRowsBase):
+    """Active-row early-exit variant of `situ_and_mul_mxfp8_quant` (CUDA Graph safe).
+
+    Runtime TVM-FFI invocation signature (stream auto-injected via TVM-FFI env stream):
+        fn(gate_up, out_q_u8, out_scale_u8, beta, linear_beta, num_valid_rows)
+    """
+
+    def __init__(
+        self,
+        *,
+        has_linear_beta: bool = True,
+        swizzled: bool = True,
+        decode_threads: int = 64,
+        prefill_threads: int = 256,
+        v16_threads: int = 256,
+        decode_max_groups: int = 148 * 32,
+        v16_min_groups: int = 12288,
+        use_pdl: bool = True,
+    ) -> None:
+        super().__init__(
+            act_mode="situ_lb" if has_linear_beta else "situ_nolb",
+            swizzled=swizzled,
+            decode_threads=decode_threads,
+            prefill_threads=prefill_threads,
+            v16_threads=v16_threads,
+            decode_max_groups=decode_max_groups,
+            v16_min_groups=v16_min_groups,
+            use_pdl=use_pdl,
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        gate_up: cute.Tensor,
+        out_q_u8: cute.Tensor,
+        out_scale_u8: cute.Tensor,
+        beta: Float32,
+        linear_beta: Float32,
+        num_valid_rows: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        self._launch_valid_rows(
+            gate_up, out_q_u8, out_scale_u8, num_valid_rows, beta, linear_beta, stream
+        )
+
+
+class SiluAndMulMxfp8QuantValidRowsSm100(_ActivationMxfp8QuantValidRowsBase):
+    """Active-row early-exit variant of `silu_and_mul_mxfp8_quant` (CUDA Graph safe).
+
+    Runtime TVM-FFI invocation signature (stream auto-injected via TVM-FFI env stream):
+        fn(gate_up, out_q_u8, out_scale_u8, num_valid_rows)
+    """
+
+    def __init__(
+        self,
+        *,
+        swizzled: bool = True,
+        decode_threads: int = 64,
+        prefill_threads: int = 256,
+        v16_threads: int = 256,
+        decode_max_groups: int = 148 * 32,
+        v16_min_groups: int = 12288,
+        use_pdl: bool = True,
+    ) -> None:
+        super().__init__(
+            act_mode="silu",
+            swizzled=swizzled,
+            decode_threads=decode_threads,
+            prefill_threads=prefill_threads,
+            v16_threads=v16_threads,
+            decode_max_groups=decode_max_groups,
+            v16_min_groups=v16_min_groups,
+            use_pdl=use_pdl,
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        gate_up: cute.Tensor,
+        out_q_u8: cute.Tensor,
+        out_scale_u8: cute.Tensor,
+        num_valid_rows: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        self._launch_valid_rows(
+            gate_up, out_q_u8, out_scale_u8, num_valid_rows, Float32(0.0), Float32(0.0), stream
+        )
+
+
+# ---------------------------------------------------------------------------
 # AOT compilation entrypoints & CuteAotSpec helpers
 # ---------------------------------------------------------------------------
 
@@ -1553,22 +2304,44 @@ def compile_situ_and_mul_mxfp8_quant_sm100(
     *,
     has_linear_beta: bool = True,
     swizzled: bool = False,
+    has_valid_rows: bool = False,
     decode_threads: int = 64,
     prefill_threads: int = 256,
-    v16_threads: int = 128,
+    v16_threads: int | None = None,
     use_pdl: bool = True,
 ) -> Any:
-    """Compile SituAndMulMxfp8QuantSm100 with TVM-FFI ABI and dynamic SymInt shapes."""
+    """Compile SituAndMulMxfp8QuantSm100 (or ValidRows variant) with TVM-FFI ABI."""
     fake_gate_up, fake_out_q, fake_out_scale, fake_stream = _make_fake_activation_quant_tensors(
         swizzled=swizzled
     )
+    resolved_v16_threads = (256 if has_valid_rows else 128) if v16_threads is None else v16_threads
+    if has_valid_rows:
+        fake_num_valid = make_fake_compact_tensor(Int32, (1,), assumed_align=4)
+        return cute.compile(
+            SituAndMulMxfp8QuantValidRowsSm100(
+                has_linear_beta=has_linear_beta,
+                swizzled=swizzled,
+                decode_threads=decode_threads,
+                prefill_threads=prefill_threads,
+                v16_threads=resolved_v16_threads,
+                use_pdl=use_pdl,
+            ),
+            fake_gate_up,
+            fake_out_q,
+            fake_out_scale,
+            Float32(4.0),
+            Float32(25.0),
+            fake_num_valid,
+            fake_stream,
+            options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
+        )
     return cute.compile(
         SituAndMulMxfp8QuantSm100(
             has_linear_beta=has_linear_beta,
             swizzled=swizzled,
             decode_threads=decode_threads,
             prefill_threads=prefill_threads,
-            v16_threads=v16_threads,
+            v16_threads=resolved_v16_threads,
             use_pdl=use_pdl,
         ),
         fake_gate_up,
@@ -1585,21 +2358,40 @@ def compile_silu_and_mul_mxfp8_quant_sm100(
     arch_tag: str,
     *,
     swizzled: bool = False,
+    has_valid_rows: bool = False,
     decode_threads: int = 64,
     prefill_threads: int = 256,
-    v16_threads: int = 128,
+    v16_threads: int | None = None,
     use_pdl: bool = True,
 ) -> Any:
-    """Compile SiluAndMulMxfp8QuantSm100 with TVM-FFI ABI and dynamic SymInt shapes."""
+    """Compile SiluAndMulMxfp8QuantSm100 (or ValidRows variant) with TVM-FFI ABI."""
     fake_gate_up, fake_out_q, fake_out_scale, fake_stream = _make_fake_activation_quant_tensors(
         swizzled=swizzled
     )
+    resolved_v16_threads = (256 if has_valid_rows else 128) if v16_threads is None else v16_threads
+    if has_valid_rows:
+        fake_num_valid = make_fake_compact_tensor(Int32, (1,), assumed_align=4)
+        return cute.compile(
+            SiluAndMulMxfp8QuantValidRowsSm100(
+                swizzled=swizzled,
+                decode_threads=decode_threads,
+                prefill_threads=prefill_threads,
+                v16_threads=resolved_v16_threads,
+                use_pdl=use_pdl,
+            ),
+            fake_gate_up,
+            fake_out_q,
+            fake_out_scale,
+            fake_num_valid,
+            fake_stream,
+            options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
+        )
     return cute.compile(
         SiluAndMulMxfp8QuantSm100(
             swizzled=swizzled,
             decode_threads=decode_threads,
             prefill_threads=prefill_threads,
-            v16_threads=v16_threads,
+            v16_threads=resolved_v16_threads,
             use_pdl=use_pdl,
         ),
         fake_gate_up,
@@ -1611,7 +2403,7 @@ def compile_silu_and_mul_mxfp8_quant_sm100(
 
 
 def get_activation_quant_aot_specs() -> list[CuteAotSpec]:
-    """Return 6 CuteAotSpec entries for fused SiTU/SiLU + OCP MXFP8 quantization."""
+    """Return 9 CuteAotSpec entries (6 dense + 3 `has_valid_rows=True` MoE prefill specs)."""
     specs: list[CuteAotSpec] = []
     for lb in (True, False):
         lb_tag = "with up softcap (linear_beta)" if lb else "without up softcap (linear_beta=None)"
@@ -1632,6 +2424,24 @@ def get_activation_quant_aot_specs() -> list[CuteAotSpec]:
                     ),
                 )
             )
+        specs.append(
+            CuteAotSpec(
+                op_name="situ_and_mul_mxfp8_quant",
+                static_key=canonicalize_key(
+                    dtype="bf16", has_linear_beta=lb, has_valid_rows=True, swizzled=True
+                ),
+                compile_fn=partial(
+                    compile_situ_and_mul_mxfp8_quant_sm100,
+                    has_linear_beta=lb,
+                    swizzled=True,
+                    has_valid_rows=True,
+                ),
+                description=(
+                    f"Fused Kimi-K3.1 SiTU-GLU ({lb_tag}) + OCP MXFP8 (group=32, SWIZZLE_32_4_4), "
+                    "device-scalar active-row early exit (num_valid_rows), CUDA Graph safe + PDL"
+                ),
+            )
+        )
     for sw in (False, True):
         sw_tag = "SWIZZLE_32_4_4 zero-padded" if sw else "linear"
         specs.append(
@@ -1648,4 +2458,19 @@ def get_activation_quant_aot_specs() -> list[CuteAotSpec]:
                 ),
             )
         )
+    specs.append(
+        CuteAotSpec(
+            op_name="silu_and_mul_mxfp8_quant",
+            static_key=canonicalize_key(dtype="bf16", has_valid_rows=True, swizzled=True),
+            compile_fn=partial(
+                compile_silu_and_mul_mxfp8_quant_sm100,
+                swizzled=True,
+                has_valid_rows=True,
+            ),
+            description=(
+                "Fused SwiGLU (silu_and_mul) + OCP MXFP8 (group=32, SWIZZLE_32_4_4), "
+                "device-scalar active-row early exit (num_valid_rows), CUDA Graph safe + PDL"
+            ),
+        )
+    )
     return specs

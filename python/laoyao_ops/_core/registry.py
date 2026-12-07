@@ -58,14 +58,37 @@ class CuteAotSpec:
         return make_symbol_name(self.op_name, self.static_key)
 
 
+@dataclass(frozen=True)
+class CudaAotSpec:
+    """Declarative build unit describing one offline-compiled CUDA (.cu -> .o) TVM-FFI kernel."""
+
+    op_name: str
+    static_key: StaticKey
+    source_path: str
+    extra_nvcc_flags: tuple[str, ...] = ()
+    include_dirs: tuple[str, ...] = ()
+    description: str = ""
+
+    @property
+    def manifest_key(self) -> str:
+        return key_to_manifest_str(self.op_name, self.static_key)
+
+    @property
+    def symbol_name(self) -> str:
+        return make_symbol_name(self.op_name, self.static_key)
+
+
+AotSpec = CuteAotSpec | CudaAotSpec
+
+
 class ProfileRegistry:
     """Container of AOT build specs grouped by `<model>_<arch>` profile."""
 
     def __init__(self) -> None:
-        self._profiles: dict[str, Callable[[], Sequence[CuteAotSpec]]] = {}
+        self._profiles: dict[str, Callable[[], Sequence[AotSpec]]] = {}
 
-    def register(self, name: str) -> Callable[[Callable[[], Sequence[CuteAotSpec]]], Callable[[], Sequence[CuteAotSpec]]]:
-        def decorator(fn: Callable[[], Sequence[CuteAotSpec]]) -> Callable[[], Sequence[CuteAotSpec]]:
+    def register(self, name: str) -> Callable[[Callable[[], Sequence[AotSpec]]], Callable[[], Sequence[AotSpec]]]:
+        def decorator(fn: Callable[[], Sequence[AotSpec]]) -> Callable[[], Sequence[AotSpec]]:
             if name in self._profiles:
                 raise ValueError(f"duplicate AOT profile: {name}")
             self._profiles[name] = fn
@@ -73,7 +96,7 @@ class ProfileRegistry:
 
         return decorator
 
-    def get(self, name: str) -> Sequence[CuteAotSpec]:
+    def get(self, name: str) -> Sequence[AotSpec]:
         if name not in self._profiles:
             avail = ", ".join(sorted(self._profiles)) or "<none>"
             raise KeyError(f"unknown AOT profile {name!r}; available: {avail}")
