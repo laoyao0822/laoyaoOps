@@ -47,7 +47,7 @@ def _assert_raises(exc_type: type[BaseException], fn, label: str) -> None:
 def test_aot_bundle_zero_cutlass() -> None:
     status = ops.aot_status()
     assert status["loaded"], f"Expected precompiled AOT bundle: {status}"
-    assert len(status["kernels"]) == 76, f"Expected 76 AOT kernels, got {len(status['kernels'])}"
+    assert len(status["kernels"]) == 55, f"Expected 55 AOT kernels, got {len(status['kernels'])}"
     assert "cutlass" not in sys.modules, "Runtime AOT load must NOT import cutlass!"
     print(f"[PASS] AOT bundle loaded ({status['arch']}, {len(status['kernels'])} kernels, zero cutlass)")
 
@@ -298,8 +298,6 @@ def test_unified_cuda_graph() -> None:
     ar_cw = torch.randn((7168,), dtype=torch.bfloat16, device=dev) * 0.25
     ar_ow = torch.ones((7168,), dtype=torch.bfloat16, device=dev)
     ar_o = torch.empty_like(ar_p)
-    gw = torch.randn((1536, 7168), dtype=torch.bfloat16, device=dev) * (7168 ** -0.5)
-    go = torch.empty((bs, 1536), dtype=torch.bfloat16, device=dev)
     am = torch.empty((bs,), dtype=torch.int32, device=dev)
     ln_x = torch.randn((bs, 128), dtype=torch.bfloat16, device=dev)
     ln_w = torch.ones((128,), dtype=torch.float32, device=dev)
@@ -319,8 +317,7 @@ def test_unified_cuda_graph() -> None:
         ops.layernorm_fp32(ln_x, ln_w, ln_b, eps=1e-5, out=ln_o)
         ops.fused_rmsnorm_gated(rg_x, rg_g, rg_w, eps=1e-5, activation="sigmoid", out=rg_o)
         ops.attn_residual(ar_p, ar_b, ar_cw, ar_ow, nvb=4, write_prefix=True, out=ar_o)
-        ops.bf16_gemm_decode(o_norm, gw, out=go)
-        ops.argmax_sample(go, out=am)
+        ops.argmax_sample(o_situ, out=am)
     torch.cuda.synchronize()
 
     for step in range(2):
@@ -344,9 +341,7 @@ def test_unified_cuda_graph() -> None:
         ref_ar = attn_residual_ref(nap, nab.clone(), ar_cw, ar_ow, nvb=4, write_prefix=True)
         assert torch.equal(ar_b[:, 4, :], nap)
         _assert_close(ar_o, ref_ar, atol=2e-2, rtol=2e-2, label=f"g attn_res {step}")
-        ref_g = torch.nn.functional.linear(o_norm.float(), gw.float()).to(torch.bfloat16)
-        _assert_close(go, ref_g, atol=2.5e-2, rtol=2.5e-2, label=f"g gemm {step}")
-        assert torch.equal(am, go.argmax(dim=-1).to(torch.int32))
+        assert torch.equal(am, o_situ.argmax(dim=-1).to(torch.int32))
 
     # Missing bundle fail-fast check
     prev = os.environ.get("LAOYAO_OPS_COMPILED_DIR")

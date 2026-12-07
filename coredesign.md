@@ -15,7 +15,7 @@
    - 推理运行环境只需极轻量的 `tvm_ffi` 运行时即可直接加载 `.so` 并零拷贝接收 PyTorch Tensor，无需安装 `nvidia-cutlass-dsl` 编译器链，消除启动期几十秒的 MLIR/PTX 编译卡顿。
    - **严禁静默回退（Fail-Fast）**：内部绝不提供任何隐式 fallback（既不从 CuTe DSL AOT 静默降级到 Triton/PyTorch，也不因对齐/形状/架构不匹配而偷偷走慢路径）；未命中预编译符号或违反张量契约时直接抛异常暴露问题。
 3. **自研双栈清晰分工**：
-   - **CuTe DSL（主力，AOT `.so`）**：吃满 Blackwell SM103 的 `tcgen05`（含原生 MXFP4/MXFP8 TensorCore）、TMA、Warp Specialization 与 PDL，负责 MoE Grouped GEMM、KDA 主计算、Sparse MLA / DSA、AttnRes TMA 融合与 Decode Skinny GEMM。
+   - **CuTe DSL（主力，AOT `.so`）**：吃满 Blackwell SM103 的 `tcgen05`（含原生 MXFP4/MXFP8 TensorCore）、TMA、Warp Specialization 与 PDL，负责 MoE Grouped GEMM、KDA 主计算、Sparse MLA / DSA、AttnRes TMA 融合及基础 Norm/激活/量化/采样核（通用 Dense BF16 GEMM 直接交由 cuBLASLt `nvjet_sm103`）。
    - **Triton（轻量 / 访存）**：负责 elementwise、Norm、SiTU、量化/cache 写入 prologue、Router/Sampling 等显式选定由 Triton 承载的算子；热路径固定变体支持通过 `triton.tools.compile` 冻结 AOT，其余源码随包 + 共享持久化缓存。
 4. **通用动态 Shape 优先，不限制长度范围与上层白名单**：
    - 算子不得仅对少数写死的静态 shape 或人为长度范围（如 `M <= 64`）启用，避免向上层推理引擎转嫁 shape/长度判断复杂度。
@@ -95,7 +95,7 @@ laoyaoOps/
 │   │   │   └── kimi_k3/                 # attn_res_triton
 │   │   ├── sm100/                       # Blackwell (SM100/SM103) CuTe DSL 实现
 │   │   │   ├── _utils/                  # Blackwell 公共原语（tcgen05 / TMA / PDL / swizzle）
-│   │   │   ├── basic/                   # mla_output_gate / skinny_gemm_bf16
+│   │   │   ├── basic/                   # norm / activation / quant / sampling / mla_output_gate
 │   │   │   ├── kda/                     # 按阶段拆：prefill/{chunk_kkt,chunk_h,chunk_o} · decode/fused_decode
 │   │   │   ├── mla_dsa/                 # 按阶段×精度拆：prefill/ & decode/ 下独立实现 bf16 / fp8 / fp8_ds / mxfp4
 │   │   │   ├── moe/                     # 按阶段拆：prefill/ & decode/ 下独立实现 grouped_gemm_mxfp4

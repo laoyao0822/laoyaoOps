@@ -7,7 +7,6 @@ from laoyao_ops.api.activation import (
     situ_and_mul_mxfp8_quant,
 )
 from laoyao_ops.api.attention import mla_output_gate
-from laoyao_ops.api.gemm import bf16_gemm, bf16_gemm_decode
 from laoyao_ops.api.norm import (
     fused_add_rmsnorm,
     fused_rmsnorm_gated,
@@ -21,8 +20,6 @@ from laoyao_ops.api.sampling import argmax_sample, top_k_top_p_sample, top_p_sam
 __all__ = [
     "argmax_sample",
     "attn_residual",
-    "bf16_gemm",
-    "bf16_gemm_decode",
     "fp8_quant",
     "fused_add_rmsnorm",
     "fused_rmsnorm_gated",
