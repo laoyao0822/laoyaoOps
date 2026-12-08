@@ -73,6 +73,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     )
     from laoyao_ops.kernels.sm100.moe.combine import get_moe_combine_aot_specs
     from laoyao_ops.kernels.sm100.moe.decode.mxfp4_moe_decode import get_mxfp4_moe_decode_aot_specs
+    from laoyao_ops.kernels.sm100.moe.mega_moe.mxfp4_mega_moe import get_mxfp4_mega_moe_aot_specs
     from laoyao_ops.kernels.sm100.moe.permute import get_moe_permute_aot_specs
     from laoyao_ops.kernels.sm100.moe.prefill.grouped_gemm_mxfp4 import (
         get_mxfp4_grouped_gemm_prefill_aot_specs,
@@ -111,6 +112,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_moe_combine_aot_specs())
     specs.extend(get_mxfp4_grouped_gemm_prefill_aot_specs())
     specs.extend(get_mxfp4_moe_decode_aot_specs())
+    specs.extend(get_mxfp4_mega_moe_aot_specs())
     specs.extend(get_kda_conv1d_prefill_aot_specs())
     specs.extend(get_kda_chunk_prefill_aot_specs())
     specs.extend(get_kda_fused_decode_aot_specs())

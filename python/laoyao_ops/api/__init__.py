@@ -45,6 +45,11 @@ from laoyao_ops.api.kda import (
     pack_kda_recoverssm_commit_table,
     pack_kda_state_copy_table,
 )
+from laoyao_ops.api.mega_moe import (
+    MegaMoESymmBuffer,
+    create_mxfp4_mega_moe_buffer,
+    mxfp4_mega_moe,
+)
 from laoyao_ops.api.moe import (
     moe_align_permute_mxfp8,
     moe_max_padded_tokens,
@@ -85,8 +90,10 @@ from laoyao_ops.api.sampling import (
 __all__ = [
     "KdaRecoverSsmCommitTable",
     "KdaStateCopyTable",
+    "MegaMoESymmBuffer",
     "argmax_sample",
     "attn_residual",
+    "create_mxfp4_mega_moe_buffer",
     "deepgemm_packed_scale_shape",
     "dense_mla_fwd",
     "dsa_fused_mqa_topk_prefill",
@@ -126,6 +133,7 @@ __all__ = [
     "moe_topk_routing",
     "moe_unpermute_combine",
     "mxfp4_grouped_gemm_prefill",
+    "mxfp4_mega_moe",
     "mxfp4_moe_decode",
     "mxfp4_moe_prefill",
     "mxfp4_quant",
