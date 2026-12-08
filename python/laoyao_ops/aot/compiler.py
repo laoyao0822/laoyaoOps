@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import hashlib
+import inspect
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -136,12 +141,96 @@ def _detect_cuda_version() -> str:
     return str(torch.version.cuda or "unknown")
 
 
+def _spec_cache_key(spec, tag: str) -> str:
+    h = hashlib.sha256()
+    h.update(f"v1|{tag}|{spec.symbol_name}|{spec.manifest_key}".encode())
+    if isinstance(spec, CudaAotSpec):
+        src_path = Path(spec.source_path).resolve()
+        h.update(str(spec.extra_nvcc_flags).encode())
+        h.update(src_path.read_bytes())
+        for hdr in sorted(src_path.parent.glob("*.cuh")) + sorted(src_path.parent.glob("*.h")):
+            h.update(hdr.name.encode())
+            h.update(hdr.read_bytes())
+    else:
+        fn = spec.compile_fn
+        target_fn = getattr(fn, "func", fn)
+        mod_file = inspect.getsourcefile(target_fn)
+        if mod_file and Path(mod_file).is_file():
+            h.update(Path(mod_file).read_bytes())
+        ptx_file = Path(__file__).resolve().parents[1] / "kernels" / "sm100" / "_utils" / "ptx.py"
+        if ptx_file.is_file():
+            h.update(ptx_file.read_bytes())
+    return f"{spec.symbol_name}_{h.hexdigest()[:16]}.o"
+
+
+def _compile_single_spec(
+    spec,
+    tag: str,
+    obj_path: Path,
+) -> tuple[str, float, int]:
+    t0 = time.monotonic()
+    if isinstance(spec, CudaAotSpec):
+        nvcc_path = _find_nvcc()
+        tvm_inc = _find_tvm_ffi_include_dir()
+        src_path = Path(spec.source_path).resolve()
+        if not src_path.is_file():
+            raise FileNotFoundError(f"CUDA AOT source not found: {src_path}")
+        arch_flag = (
+            f"-gencode=arch=compute_{tag[3:]},code={tag}"
+            if tag.startswith("sm_")
+            else f"-arch={tag}"
+        )
+        nvcc_cmd = [
+            nvcc_path,
+            arch_flag,
+            "-O3",
+            "-std=c++17",
+            "-Xcompiler",
+            "-fPIC",
+            f"-I{tvm_inc}",
+            f"-I{src_path.parent}",
+            *[f"-I{d}" for d in spec.include_dirs],
+            f"-DLAOYAO_EXPORT_SYMBOL={spec.symbol_name}",
+            *spec.extra_nvcc_flags,
+            "-c",
+            str(src_path),
+            "-o",
+            str(obj_path),
+        ]
+        subprocess.run(nvcc_cmd, check=True)
+    else:
+        compiled = spec.compile_fn(tag)
+        compiled.export_to_c(
+            object_file_path=str(obj_path),
+            function_name=spec.symbol_name,
+        )
+    if not obj_path.is_file():
+        raise RuntimeError(f"AOT build did not emit expected object file: {obj_path}")
+    return spec.manifest_key, time.monotonic() - t0, obj_path.stat().st_size
+
+
+def _compile_spec_worker(
+    profile_name: str,
+    spec_idx: int,
+    tag: str,
+    obj_path_str: str,
+) -> tuple[int, str, float, int]:
+    import laoyao_ops.aot.profiles  # noqa: F401
+
+    specs = list(PROFILE_REGISTRY.get(profile_name))
+    spec = specs[spec_idx]
+    mkey, dt, sz = _compile_single_spec(spec, tag, Path(obj_path_str))
+    return spec_idx, mkey, dt, sz
+
+
 def build_profile(
     profile_name: str,
     *,
     arch_tag: Optional[str] = None,
     output_root: Optional[Path] = None,
     cxx: str = "g++",
+    jobs: int = 1,
+    obj_cache_dir: Optional[Path] = None,
     verbose: bool = True,
 ) -> Path:
     """Compile all CuTe DSL specs in `profile_name` and link a standalone TVM-FFI .so."""
@@ -149,6 +238,9 @@ def build_profile(
     import laoyao_ops.aot.profiles  # noqa: F401
     import cutlass
     import tvm_ffi
+
+    if jobs < 1:
+        raise ValueError(f"jobs must be >= 1, got {jobs}")
 
     specs = list(PROFILE_REGISTRY.get(profile_name))
     if not specs:
@@ -166,65 +258,88 @@ def build_profile(
 
     manifest_kernels: dict[str, dict[str, str]] = {}
     seen_symbols: set[str] = set()
+    for spec in specs:
+        if spec.manifest_key in manifest_kernels:
+            raise ValueError(f"Duplicate AOT manifest key in profile {profile_name!r}: {spec.manifest_key}")
+        if spec.symbol_name in seen_symbols:
+            raise ValueError(f"Duplicate AOT C symbol in profile {profile_name!r}: {spec.symbol_name}")
+        seen_symbols.add(spec.symbol_name)
+        manifest_kernels[spec.manifest_key] = {
+            "op_name": spec.op_name,
+            "symbol": spec.symbol_name,
+            "description": spec.description,
+        }
+
     t_start = time.monotonic()
 
     with tempfile.TemporaryDirectory(prefix=f"laoyao_aot_{profile_name}_") as td:
         work_dir = Path(td)
-        obj_files: list[Path] = []
+        obj_paths = [work_dir / f"{spec.symbol_name}.o" for spec in specs]
+        cache_dir = Path(obj_cache_dir).expanduser().resolve() if obj_cache_dir is not None else None
+        if cache_dir is not None:
+            cache_dir.mkdir(parents=True, exist_ok=True)
 
-        for idx, spec in enumerate(specs, start=1):
-            if spec.manifest_key in manifest_kernels:
-                raise ValueError(f"Duplicate AOT manifest key in profile {profile_name!r}: {spec.manifest_key}")
-            if spec.symbol_name in seen_symbols:
-                raise ValueError(f"Duplicate AOT C symbol in profile {profile_name!r}: {spec.symbol_name}")
-            seen_symbols.add(spec.symbol_name)
-            t0 = time.monotonic()
-            if verbose:
-                print(f"[{idx}/{len(specs)}] Compiling {spec.manifest_key} -> {spec.symbol_name} ({tag}) ...")
-            obj_path = work_dir / f"{spec.symbol_name}.o"
-            if isinstance(spec, CudaAotSpec):
-                nvcc_path = _find_nvcc()
-                tvm_inc = _find_tvm_ffi_include_dir()
-                src_path = Path(spec.source_path).resolve()
-                if not src_path.is_file():
-                    raise FileNotFoundError(f"CUDA AOT source not found: {src_path}")
-                nvcc_cmd = [
-                    nvcc_path,
-                    f"-arch={tag}",
-                    "-O3",
-                    "-std=c++17",
-                    "-Xcompiler",
-                    "-fPIC",
-                    f"-I{tvm_inc}",
-                    f"-I{src_path.parent}",
-                    *[f"-I{d}" for d in spec.include_dirs],
-                    f"-DLAOYAO_EXPORT_SYMBOL={spec.symbol_name}",
-                    *spec.extra_nvcc_flags,
-                    "-c",
-                    str(src_path),
-                    "-o",
-                    str(obj_path),
-                ]
-                subprocess.run(nvcc_cmd, check=True)
+        to_compile: list[tuple[int, Path, Optional[Path]]] = []
+        cached_hits = 0
+        for idx, (spec, obj_path) in enumerate(zip(specs, obj_paths)):
+            if cache_dir is not None:
+                cpath = cache_dir / _spec_cache_key(spec, tag)
+                if cpath.is_file():
+                    shutil.copy2(cpath, obj_path)
+                    cached_hits += 1
+                    continue
+                to_compile.append((idx, obj_path, cpath))
             else:
-                compiled = spec.compile_fn(tag)
-                compiled.export_to_c(
-                    object_file_path=str(obj_path),
-                    function_name=spec.symbol_name,
-                )
-            if not obj_path.is_file():
-                raise RuntimeError(f"AOT build did not emit expected object file: {obj_path}")
-            obj_files.append(obj_path)
-            manifest_kernels[spec.manifest_key] = {
-                "op_name": spec.op_name,
-                "symbol": spec.symbol_name,
-                "description": spec.description,
-            }
+                to_compile.append((idx, obj_path, None))
+
+        if verbose and cache_dir is not None:
+            print(
+                f"Obj cache ({cache_dir}): {cached_hits}/{len(specs)} hit(s), "
+                f"{len(to_compile)} kernel(s) to compile"
+            )
+
+        eff_jobs = min(jobs, max(1, len(to_compile)), os.cpu_count() or 1)
+        if not to_compile:
+            pass
+        elif eff_jobs == 1:
+            for pos, (idx, obj_path, cpath) in enumerate(to_compile, start=1):
+                spec = specs[idx]
+                if verbose:
+                    print(f"[{pos}/{len(to_compile)}] Compiling {spec.manifest_key} -> {spec.symbol_name} ({tag}) ...")
+                _, dt, sz = _compile_single_spec(spec, tag, obj_path)
+                if cpath is not None:
+                    tmp_c = cpath.with_suffix(".o.tmp")
+                    shutil.copy2(obj_path, tmp_c)
+                    tmp_c.replace(cpath)
+                if verbose:
+                    print(f"    done in {dt:.2f}s ({sz / 1024:.1f} KiB)")
+        else:
             if verbose:
-                print(
-                    f"    done in {time.monotonic() - t0:.2f}s "
-                    f"({obj_path.stat().st_size / 1024:.1f} KiB)"
-                )
+                print(f"Compiling {len(to_compile)} kernel(s) for {tag} with {eff_jobs} parallel worker(s) ...")
+            ctx = multiprocessing.get_context("spawn")
+            done_count = 0
+            cpath_by_idx = {idx: cpath for idx, _, cpath in to_compile}
+            obj_by_idx = {idx: obj_path for idx, obj_path, _ in to_compile}
+            with ProcessPoolExecutor(max_workers=eff_jobs, mp_context=ctx) as pool:
+                futs = [
+                    pool.submit(_compile_spec_worker, profile_name, idx, tag, str(obj_path))
+                    for idx, obj_path, _ in to_compile
+                ]
+                for fut in as_completed(futs):
+                    spec_idx, mkey, dt, sz = fut.result()
+                    cpath = cpath_by_idx[spec_idx]
+                    if cpath is not None:
+                        tmp_c = cpath.with_suffix(".o.tmp")
+                        shutil.copy2(obj_by_idx[spec_idx], tmp_c)
+                        tmp_c.replace(cpath)
+                    done_count += 1
+                    if verbose:
+                        print(
+                            f"[{done_count}/{len(to_compile)}] {mkey} -> {specs[spec_idx].symbol_name} "
+                            f"({dt:.2f}s, {sz / 1024:.1f} KiB)"
+                        )
+
+        obj_files: list[Path] = list(obj_paths)
 
         # Compile standalone error shim (resolves cutlass >= 4.8.0 symbols without libcute_dsl_runtime.so).
         shim_cpp = work_dir / "cutedsl_err_shim.cpp"

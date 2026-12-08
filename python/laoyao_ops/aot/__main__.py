@@ -22,6 +22,8 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--arch", default=None, help="Target GPU arch (e.g. sm_103a); defaults to active GPU")
     p_build.add_argument("--output-root", type=Path, default=None, help="Override _compiled output root directory")
     p_build.add_argument("--cxx", default="g++", help="C++ linker binary")
+    p_build.add_argument("-j", "--jobs", type=int, default=1, help="Parallel compile workers (default: 1)")
+    p_build.add_argument("--obj-cache", type=Path, default=None, help="Optional content-hashed .o cache dir")
 
     args = parser.parse_args(argv)
     if args.cmd == "list":
@@ -38,6 +40,8 @@ def main(argv: list[str] | None = None) -> int:
             arch_tag=args.arch,
             output_root=args.output_root,
             cxx=args.cxx,
+            jobs=args.jobs,
+            obj_cache_dir=args.obj_cache,
         )
         return 0
 
