@@ -13,14 +13,20 @@ serving both `rotary_embedding` and `index_rope` with zero shape whitelists:
   `cos = cache[pos, :rope_half]` and `sin = cache[pos, cache_half : cache_half + rope_half]`.
 - Both NeoX half-split (`neox=True`: pairs `(i, half + i)`) and GPT-J interleaved
   (`neox=False`: pairs `(2*i, 2*i + 1)`), FP32 compute -> BF16 round-to-nearest-even store.
-- Dual-regime warp scheduling (128 threads = 4 warps/CTA, 100% SM occupancy):
-  - `total_heads == 1`: 4 tokens per CTA (`grid=(ceil(T/4), 1, 1)`), optimal for MQA/DSpark
-    `k_pe` (`H_q=1, key=None`).
-  - `total_heads > 1`: 4 heads of the same token per CTA (`grid=(T, ceil(total_heads/4), 1)`),
-    sharing `positions[t]` and L1-hot `cos`/`sin` across all warps in the CTA, supporting
-    `T` up to `INT32_MAX`.
-- Vectorized 32-bit `bf16x2` loads/stores on aligned interleaved and large even-half NeoX
-  heads, with automatic alignment-safe scalar BF16 path for arbitrary strides and odd halves.
+- Static 128-thread (`4 warps/CTA`, auto `nvvm.reqntid`) vectorized fast path with zero
+  shape whitelists and zero GPU integer divisions (`mul.hi.u32` fast-div):
+  - 256-bit `ld.global.L2::256B.v8.b32` / `st.global.v8.b32` for GPT-J interleaved (`neox=False`,
+    8 pairs = 32B/thread) and interleaved low-register 128-bit `v4` pair loads/stores for NeoX
+    (`neox=True`, 8 pairs = 32B/thread), both yielding `n_chunks = rope_half >> 3` (`4` threads/head
+    at `D=64`, `32` heads/step/CTA).
+  - Decoupled single-launch Q+K grid (`grid=(q_ctas + k_ctas, 1, 1)`): Q uses step-aligned
+    2x-pipelined head splits targeting Blackwell SM103 occupancy without CTA storms or `+1`
+    tail-head bloat; small `H_k < heads_per_step` (MLA/DSA `H_k=1`, GQA `H_k=8`) packs multiple
+    tokens per CTA in parallel with Q.
+  - `total_heads < heads_per_step`: multi-token packed CTA (`packed_tok_vec_kernel`) for
+    single-head `k_pe` (`H_q=1, key=None`) and small-head regimes.
+  - Alignment-safe warp/scalar BF16 fallback paths for unaligned strides, 2B odd offsets, and
+    arbitrary even `rope_dim`.
 - Programmatic Dependent Launch (`use_pdl=True`) and TVM-FFI env stream auto-injection.
 
 Runtime TVM-FFI signature (stream auto-injected via `use_tvm_ffi_env_stream=True`):
@@ -43,8 +49,10 @@ from cutlass.cutlass_dsl import dsl_user_op
 from laoyao_ops._core.registry import CuteAotSpec, canonicalize_key
 from laoyao_ops.kernels.sm100._utils.ptx import (
     load_u32x4_addr,
+    load_u32x8_addr,
     ptr_to_i64,
     store_u32x4_addr,
+    store_u32x8_addr,
 )
 
 SUPPORTED_CACHE_DTYPES: tuple[str, ...] = ("bf16", "fp32")
@@ -216,47 +224,143 @@ def _pack_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
-def _load_f32x4_nc(addr: Int64, *, loc=None, ip=None) -> tuple[Float32, Float32, Float32, Float32]:
-    """128-bit read-only global load of 4 x FP32 (16-byte aligned)."""
-    res_ty = llvm.StructType.get_literal([Float32.mlir_type] * 4)
+def _load_f32x8_nc(addr: Int64, *, loc=None, ip=None) -> tuple[Float32, ...]:
+    """256-bit read-only global load of 8 x FP32 (32-byte aligned)."""
+    res_ty = llvm.StructType.get_literal([Float32.mlir_type] * 8)
     val = llvm.inline_asm(
         res_ty,
         [addr.ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.L2::256B.v4.f32 {$0,$1,$2,$3}, [$4];",
-        "=f,=f,=f,=f,l",
+        "ld.global.nc.L2::256B.v8.f32 {$0,$1,$2,$3,$4,$5,$6,$7}, [$8];",
+        "=f,=f,=f,=f,=f,=f,=f,=f,l",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
     )
-    return (
-        Float32(llvm.extractvalue(Float32.mlir_type, val, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(Float32.mlir_type, val, [1], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(Float32.mlir_type, val, [2], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(Float32.mlir_type, val, [3], loc=loc, ip=ip)),
+    return tuple(
+        Float32(llvm.extractvalue(Float32.mlir_type, val, [i], loc=loc, ip=ip))
+        for i in range(8)
     )
 
 
 @dsl_user_op
-def _load_u32x2_nc(addr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uint32]:
-    """64-bit read-only global load of 2 x uint32 = 4 x BF16 (8-byte aligned)."""
-    res_ty = llvm.StructType.get_literal([Uint32.mlir_type, Uint32.mlir_type])
+def _load_u32x8_pair(
+    addr0: Int64, addr1: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, ...]:
+    """Emit two back-to-back 256-bit global loads (64B/thread MLP) locked against reordering."""
+    res_ty = llvm.StructType.get_literal([Uint32.mlir_type] * 16)
     val = llvm.inline_asm(
         res_ty,
-        [addr.ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.L2::256B.v2.b32 {$0,$1}, [$2];",
-        "=r,=r,l",
+        [addr0.ir_value(loc=loc, ip=ip), addr1.ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::256B.v8.b32 {$0,$1,$2,$3,$4,$5,$6,$7}, [$16]; "
+        "ld.global.L2::256B.v8.b32 {$8,$9,$10,$11,$12,$13,$14,$15}, [$17];",
+        ",".join(["=r"] * 16 + ["l", "l"]),
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
     )
-    return (
-        Uint32(llvm.extractvalue(Uint32.mlir_type, val, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(Uint32.mlir_type, val, [1], loc=loc, ip=ip)),
+    return tuple(
+        Uint32(llvm.extractvalue(Uint32.mlir_type, val, [i], loc=loc, ip=ip))
+        for i in range(16)
     )
+
+
+@dsl_user_op
+def _load_u32x4_quad(
+    x0: Int64, y0: Int64, x1: Int64, y1: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, ...]:
+    """Emit four back-to-back 128-bit global loads (64B/thread NeoX MLP) locked against reordering."""
+    res_ty = llvm.StructType.get_literal([Uint32.mlir_type] * 16)
+    val = llvm.inline_asm(
+        res_ty,
+        [
+            x0.ir_value(loc=loc, ip=ip),
+            y0.ir_value(loc=loc, ip=ip),
+            x1.ir_value(loc=loc, ip=ip),
+            y1.ir_value(loc=loc, ip=ip),
+        ],
+        "ld.global.L2::256B.v4.b32 {$0,$1,$2,$3}, [$16]; "
+        "ld.global.L2::256B.v4.b32 {$4,$5,$6,$7}, [$17]; "
+        "ld.global.L2::256B.v4.b32 {$8,$9,$10,$11}, [$18]; "
+        "ld.global.L2::256B.v4.b32 {$12,$13,$14,$15}, [$19];",
+        ",".join(["=r"] * 16 + ["l", "l", "l", "l"]),
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(Uint32.mlir_type, val, [i], loc=loc, ip=ip))
+        for i in range(16)
+    )
+
+
+@dsl_user_op
+def _umulhi(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
+    """High 32 bits of unsigned 32x32 -> 64-bit multiplication (`mul.hi.u32`)."""
+    val = llvm.inline_asm(
+        Uint32.mlir_type,
+        [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
+        "mul.hi.u32 $0, $1, $2;",
+        "=r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Uint32(val)
+
+
+@cute.jit
+def _fast_div_params(d: Int32) -> tuple[Uint32, Int32]:
+    """Compute exact unsigned magic `(mul, shift)` for `n // d` (`0 <= n < 2^31`, `d >= 1`)."""
+    mul = Uint32(0)
+    shift = Int32(0)
+    if d > Int32(1):
+        tmp = d >> Int32(1)
+        while tmp > Int32(0):
+            shift = shift + Int32(1)
+            tmp = tmp >> Int32(1)
+        if (d & (d - Int32(1))) != Int32(0):
+            d64 = Int64(d)
+            num = (Int64(1) << (Int64(32) + Int64(shift))) + d64 - Int64(1)
+            mul = Uint32(num // d64)
+    return mul, shift
+
+
+@cute.jit
+def _fast_div(n: Int32, mul: Uint32, shift: Int32) -> Int32:
+    """Exact unsigned division `n // d` using precomputed `(mul, shift)` (`0 <= n < 2^31`)."""
+    res = Int32(0)
+    if mul == Uint32(0):
+        res = n >> shift
+    else:
+        res = Int32(_umulhi(Uint32(n), mul) >> Uint32(shift))
+    return res
+
+
+@cute.jit
+def _plan_head_splits(
+    num_tokens: Int32,
+    n_heads: Int32,
+    heads_per_step: Int32,
+) -> tuple[Int32, Int32]:
+    """Choose step-aligned `(splits, heads_per_cta)` targeting ~4 CTAs/SM (592 on 148 SMs)."""
+    steps_total = (n_heads + heads_per_step - Int32(1)) // heads_per_step
+    desired_splits = Int32(592) // num_tokens
+    if desired_splits > steps_total:
+        desired_splits = steps_total
+    if desired_splits < Int32(1):
+        desired_splits = Int32(1)
+    steps_per_cta = (steps_total + desired_splits - Int32(1)) // desired_splits
+    heads_per_cta = steps_per_cta * heads_per_step
+    splits = (n_heads + heads_per_cta - Int32(1)) // heads_per_cta
+    return splits, heads_per_cta
 
 
 # ---------------------------------------------------------------------------
@@ -319,67 +423,156 @@ class RotaryEmbeddingSm100:
             cache_row_stride_bytes = Int64(cos_sin_cache.stride[0]) * Int64(cache_elem_bytes)
             cache_half = Int32(cos_sin_cache.shape[1]) >> Int32(1)
 
-            q_ts_ok = (num_tokens == Int32(1)) or ((q_tok_stride_bytes & Int64(15)) == Int64(0))
-            q_hs_ok = (h_q <= Int32(1)) or ((q_head_stride_bytes & Int64(15)) == Int64(0))
-            k_ts_ok = (num_tokens == Int32(1)) or ((k_tok_stride_bytes & Int64(15)) == Int64(0))
-            k_hs_ok = (h_k <= Int32(1)) or ((k_head_stride_bytes & Int64(15)) == Int64(0))
-            vec_align_q = ((q_ptr & Int64(15)) == Int64(0)) and q_ts_ok and q_hs_ok
+            vec_align_mask: cutlass.Constexpr[int] = 15 if self.neox else 31
+            q_ts_ok = (num_tokens == Int32(1)) or (
+                (q_tok_stride_bytes & Int64(vec_align_mask)) == Int64(0)
+            )
+            q_hs_ok = (h_q <= Int32(1)) or (
+                (q_head_stride_bytes & Int64(vec_align_mask)) == Int64(0)
+            )
+            k_ts_ok = (num_tokens == Int32(1)) or (
+                (k_tok_stride_bytes & Int64(vec_align_mask)) == Int64(0)
+            )
+            k_hs_ok = (h_k <= Int32(1)) or (
+                (k_head_stride_bytes & Int64(vec_align_mask)) == Int64(0)
+            )
+            vec_align_q = ((q_ptr & Int64(vec_align_mask)) == Int64(0)) and q_ts_ok and q_hs_ok
             vec_align_k = (has_key == Int32(0)) or (
-                ((k_ptr & Int64(15)) == Int64(0)) and k_ts_ok and k_hs_ok
+                ((k_ptr & Int64(vec_align_mask)) == Int64(0)) and k_ts_ok and k_hs_ok
+            )
+            cache_align_mask: cutlass.Constexpr[int] = 15 if self.cache_is_bf16 else 31
+            cache_vec_align = (
+                ((cache_ptr & Int64(cache_align_mask)) == Int64(0))
+                and ((cache_row_stride_bytes & Int64(cache_align_mask)) == Int64(0))
+                and ((cache_half & Int32(7)) == Int32(0))
             )
 
-            vec_div_mask: cutlass.Constexpr[int] = 7 if self.neox else 3
-            vec_shift: cutlass.Constexpr[int] = 3 if self.neox else 2
-            n_chunks = rope_half >> Int32(vec_shift)
+            n_chunks = rope_half >> Int32(3)
             can_vec = (
                 vec_align_q
                 and vec_align_k
-                and ((rope_half & Int32(vec_div_mask)) == Int32(0))
+                and cache_vec_align
+                and ((rope_half & Int32(7)) == Int32(0))
                 and (n_chunks > Int32(0))
                 and (n_chunks <= Int32(128))
+                and ((n_chunks & (n_chunks - Int32(1))) == Int32(0))
             )
 
             if can_vec:
-                heads_per_step = Int32(128) // n_chunks
+                chunk_shift = Int32(0)
+                tmp_c = n_chunks >> Int32(1)
+                while tmp_c > Int32(0):
+                    chunk_shift = chunk_shift + Int32(1)
+                    tmp_c = tmp_c >> Int32(1)
+                chunk_mask = n_chunks - Int32(1)
+                heads_per_step = Int32(128) >> chunk_shift
                 if total_heads >= heads_per_step:
-                    max_splits = (total_heads + heads_per_step - Int32(1)) // heads_per_step
-                    target_splits = (Int32(1024) + num_tokens - Int32(1)) // num_tokens
-                    ctas_per_tok = max_splits if max_splits < target_splits else target_splits
-                    if ctas_per_tok < Int32(1):
-                        ctas_per_tok = Int32(1)
-                    heads_per_cta = (total_heads + ctas_per_tok - Int32(1)) // ctas_per_tok
-                    self.multi_head_vec_kernel(
-                        pos_ptr,
-                        q_ptr,
-                        k_ptr,
-                        cache_ptr,
-                        pos_stride_bytes,
-                        q_tok_stride_bytes,
-                        q_head_stride_bytes,
-                        k_tok_stride_bytes,
-                        k_head_stride_bytes,
-                        cache_row_stride_bytes,
-                        h_q,
-                        total_heads,
-                        heads_per_cta,
-                        n_chunks,
-                        heads_per_step,
-                        rope_half,
-                        cache_half,
-                    ).launch(
-                        grid=(num_tokens, ctas_per_tok, 1),
-                        block=(128, 1, 1),
-                        stream=stream,
-                        use_pdl=self.use_pdl,
+                    q_splits, q_heads_per_cta = _plan_head_splits(num_tokens, h_q, heads_per_step)
+                    q_div_mul, q_div_shift = _fast_div_params(q_splits)
+                    q_ctas = num_tokens * q_splits
+
+                    k_ctas = Int32(0)
+                    k_toks_per_cta = Int32(0)
+                    k_splits = Int32(1)
+                    k_heads_per_cta = Int32(0)
+                    k_div_mul = Uint32(0)
+                    k_div_shift = Int32(0)
+                    if h_k > Int32(0):
+                        if h_k < heads_per_step:
+                            k_toks_per_cta = heads_per_step // h_k
+                            k_ctas = (num_tokens + k_toks_per_cta - Int32(1)) // k_toks_per_cta
+                            k_div_mul, k_div_shift = _fast_div_params(h_k)
+                        else:
+                            k_splits, k_heads_per_cta = _plan_head_splits(
+                                num_tokens, h_k, heads_per_step
+                            )
+                            k_div_mul, k_div_shift = _fast_div_params(k_splits)
+                            k_ctas = num_tokens * k_splits
+
+                    is_single_step = (q_heads_per_cta == heads_per_step) and (
+                        (h_k == Int32(0))
+                        or (k_toks_per_cta > Int32(0))
+                        or (k_heads_per_cta == heads_per_step)
                     )
+                    if is_single_step:
+                        self.single_step_vec_kernel(
+                            pos_ptr,
+                            q_ptr,
+                            k_ptr,
+                            cache_ptr,
+                            pos_stride_bytes,
+                            q_tok_stride_bytes,
+                            q_head_stride_bytes,
+                            k_tok_stride_bytes,
+                            k_head_stride_bytes,
+                            cache_row_stride_bytes,
+                            num_tokens,
+                            h_q,
+                            h_k,
+                            q_ctas,
+                            q_splits,
+                            q_div_mul,
+                            q_div_shift,
+                            k_toks_per_cta,
+                            k_splits,
+                            k_div_mul,
+                            k_div_shift,
+                            chunk_shift,
+                            chunk_mask,
+                            heads_per_step,
+                            rope_half,
+                            cache_half,
+                        ).launch(
+                            grid=(q_ctas + k_ctas, 1, 1),
+                            block=(128, 1, 1),
+                            stream=stream,
+                            use_pdl=self.use_pdl,
+                        )
+                    else:
+                        self.multi_head_vec_kernel(
+                            pos_ptr,
+                            q_ptr,
+                            k_ptr,
+                            cache_ptr,
+                            pos_stride_bytes,
+                            q_tok_stride_bytes,
+                            q_head_stride_bytes,
+                            k_tok_stride_bytes,
+                            k_head_stride_bytes,
+                            cache_row_stride_bytes,
+                            num_tokens,
+                            h_q,
+                            h_k,
+                            q_ctas,
+                            q_splits,
+                            q_div_mul,
+                            q_div_shift,
+                            q_heads_per_cta,
+                            k_toks_per_cta,
+                            k_splits,
+                            k_div_mul,
+                            k_div_shift,
+                            k_heads_per_cta,
+                            chunk_shift,
+                            chunk_mask,
+                            heads_per_step,
+                            rope_half,
+                            cache_half,
+                        ).launch(
+                            grid=(q_ctas + k_ctas, 1, 1),
+                            block=(128, 1, 1),
+                            stream=stream,
+                            use_pdl=self.use_pdl,
+                        )
                 else:
                     max_toks_pack = heads_per_step // total_heads
-                    toks_per_cta = (num_tokens + Int32(591)) // Int32(592)
+                    toks_per_cta = (num_tokens + Int32(295)) // Int32(296)
                     if toks_per_cta < Int32(1):
                         toks_per_cta = Int32(1)
                     if toks_per_cta > max_toks_pack:
                         toks_per_cta = max_toks_pack
                     grid_x = (num_tokens + toks_per_cta - Int32(1)) // toks_per_cta
+                    th_div_mul, th_div_shift = _fast_div_params(total_heads)
                     self.packed_tok_vec_kernel(
                         pos_ptr,
                         q_ptr,
@@ -394,8 +587,11 @@ class RotaryEmbeddingSm100:
                         num_tokens,
                         h_q,
                         total_heads,
+                        th_div_mul,
+                        th_div_shift,
                         toks_per_cta,
-                        n_chunks,
+                        chunk_shift,
+                        chunk_mask,
                         rope_half,
                         cache_half,
                     ).launch(
@@ -487,40 +683,129 @@ class RotaryEmbeddingSm100:
         return v0, v1
 
     @cute.jit
-    def _load_cache_f32x4(
+    def _load_cache_f32x8_aligned(
         self, base: Int64, elem_off: Int32
-    ) -> tuple[Float32, Float32, Float32, Float32]:
+    ) -> tuple[Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32]:
         v0 = Float32(0.0)
         v1 = Float32(0.0)
         v2 = Float32(0.0)
         v3 = Float32(0.0)
+        v4 = Float32(0.0)
+        v5 = Float32(0.0)
+        v6 = Float32(0.0)
+        v7 = Float32(0.0)
         if cutlass.const_expr(self.cache_is_bf16):
             addr = base + Int64(elem_off) * Int64(2)
-            if (addr & Int64(7)) == Int64(0):
-                w0, w1 = _load_u32x2_nc(addr)
-                v0, v1 = _unpack_bf16x2(w0)
-                v2, v3 = _unpack_bf16x2(w1)
-            else:
-                v0 = _load_bf16_f32(addr, policy="nc.L2::256B")
-                v1 = _load_bf16_f32(addr + Int64(2), policy="nc.L2::256B")
-                v2 = _load_bf16_f32(addr + Int64(4), policy="nc.L2::256B")
-                v3 = _load_bf16_f32(addr + Int64(6), policy="nc.L2::256B")
+            w0, w1, w2, w3 = load_u32x4_addr(addr, policy="nc.L2::256B")
+            v0, v1 = _unpack_bf16x2(w0)
+            v2, v3 = _unpack_bf16x2(w1)
+            v4, v5 = _unpack_bf16x2(w2)
+            v6, v7 = _unpack_bf16x2(w3)
         else:
             addr = base + Int64(elem_off) * Int64(4)
-            if (addr & Int64(15)) == Int64(0):
-                v0, v1, v2, v3 = _load_f32x4_nc(addr)
-            else:
-                v0 = _load_f32_nc(addr)
-                v1 = _load_f32_nc(addr + Int64(4))
-                v2 = _load_f32_nc(addr + Int64(8))
-                v3 = _load_f32_nc(addr + Int64(12))
-        return v0, v1, v2, v3
+            v0, v1, v2, v3, v4, v5, v6, v7 = _load_f32x8_nc(addr)
+        return v0, v1, v2, v3, v4, v5, v6, v7
 
     @cute.jit
-    def _rotate_head_neox_v4(
+    def _compute_store_neox_v4(
         self,
-        head_addr: Int64,
-        chunk_boff: Int64,
+        x_addr: Int64,
+        y_addr: Int64,
+        xw0: Uint32,
+        xw1: Uint32,
+        xw2: Uint32,
+        xw3: Uint32,
+        yw0: Uint32,
+        yw1: Uint32,
+        yw2: Uint32,
+        yw3: Uint32,
+        c0: Float32,
+        c1: Float32,
+        c2: Float32,
+        c3: Float32,
+        c4: Float32,
+        c5: Float32,
+        c6: Float32,
+        c7: Float32,
+        s0: Float32,
+        s1: Float32,
+        s2: Float32,
+        s3: Float32,
+        s4: Float32,
+        s5: Float32,
+        s6: Float32,
+        s7: Float32,
+    ):
+        x0, x1 = _unpack_bf16x2(xw0)
+        y0, y1 = _unpack_bf16x2(yw0)
+        oxw0 = _pack_bf16x2(x0 * c0 - y0 * s0, x1 * c1 - y1 * s1)
+        oyw0 = _pack_bf16x2(y0 * c0 + x0 * s0, y1 * c1 + x1 * s1)
+        x2, x3 = _unpack_bf16x2(xw1)
+        y2, y3 = _unpack_bf16x2(yw1)
+        oxw1 = _pack_bf16x2(x2 * c2 - y2 * s2, x3 * c3 - y3 * s3)
+        oyw1 = _pack_bf16x2(y2 * c2 + x2 * s2, y3 * c3 + x3 * s3)
+        x4, x5 = _unpack_bf16x2(xw2)
+        y4, y5 = _unpack_bf16x2(yw2)
+        oxw2 = _pack_bf16x2(x4 * c4 - y4 * s4, x5 * c5 - y5 * s5)
+        oyw2 = _pack_bf16x2(y4 * c4 + x4 * s4, y5 * c5 + x5 * s5)
+        x6, x7 = _unpack_bf16x2(xw3)
+        y6, y7 = _unpack_bf16x2(yw3)
+        oxw3 = _pack_bf16x2(x6 * c6 - y6 * s6, x7 * c7 - y7 * s7)
+        oyw3 = _pack_bf16x2(y6 * c6 + x6 * s6, y7 * c7 + x7 * s7)
+        store_u32x4_addr(x_addr, (oxw0, oxw1, oxw2, oxw3))
+        store_u32x4_addr(y_addr, (oyw0, oyw1, oyw2, oyw3))
+
+    @cute.jit
+    def _compute_store_gptj_v8(
+        self,
+        xy_addr: Int64,
+        w0: Uint32,
+        w1: Uint32,
+        w2: Uint32,
+        w3: Uint32,
+        w4: Uint32,
+        w5: Uint32,
+        w6: Uint32,
+        w7: Uint32,
+        c0: Float32,
+        c1: Float32,
+        c2: Float32,
+        c3: Float32,
+        c4: Float32,
+        c5: Float32,
+        c6: Float32,
+        c7: Float32,
+        s0: Float32,
+        s1: Float32,
+        s2: Float32,
+        s3: Float32,
+        s4: Float32,
+        s5: Float32,
+        s6: Float32,
+        s7: Float32,
+    ):
+        x0, y0 = _unpack_bf16x2(w0)
+        ow0 = _pack_bf16x2(x0 * c0 - y0 * s0, y0 * c0 + x0 * s0)
+        x1, y1 = _unpack_bf16x2(w1)
+        ow1 = _pack_bf16x2(x1 * c1 - y1 * s1, y1 * c1 + x1 * s1)
+        x2, y2 = _unpack_bf16x2(w2)
+        ow2 = _pack_bf16x2(x2 * c2 - y2 * s2, y2 * c2 + x2 * s2)
+        x3, y3 = _unpack_bf16x2(w3)
+        ow3 = _pack_bf16x2(x3 * c3 - y3 * s3, y3 * c3 + x3 * s3)
+        x4, y4 = _unpack_bf16x2(w4)
+        ow4 = _pack_bf16x2(x4 * c4 - y4 * s4, y4 * c4 + x4 * s4)
+        x5, y5 = _unpack_bf16x2(w5)
+        ow5 = _pack_bf16x2(x5 * c5 - y5 * s5, y5 * c5 + x5 * s5)
+        x6, y6 = _unpack_bf16x2(w6)
+        ow6 = _pack_bf16x2(x6 * c6 - y6 * s6, y6 * c6 + x6 * s6)
+        x7, y7 = _unpack_bf16x2(w7)
+        ow7 = _pack_bf16x2(x7 * c7 - y7 * s7, y7 * c7 + x7 * s7)
+        store_u32x8_addr(xy_addr, (ow0, ow1, ow2, ow3, ow4, ow5, ow6, ow7))
+
+    @cute.jit
+    def _rotate_head_vec(
+        self,
+        addr: Int64,
         y_byte_off: Int64,
         c0: Float32,
         c1: Float32,
@@ -539,54 +824,261 @@ class RotaryEmbeddingSm100:
         s6: Float32,
         s7: Float32,
     ):
-        x_addr = head_addr + chunk_boff
-        y_addr = x_addr + y_byte_off
-        xw0, xw1, xw2, xw3 = load_u32x4_addr(x_addr, policy="L2::256B")
-        yw0, yw1, yw2, yw3 = load_u32x4_addr(y_addr, policy="L2::256B")
-        x0, x1 = _unpack_bf16x2(xw0)
-        x2, x3 = _unpack_bf16x2(xw1)
-        x4, x5 = _unpack_bf16x2(xw2)
-        x6, x7 = _unpack_bf16x2(xw3)
-        y0, y1 = _unpack_bf16x2(yw0)
-        y2, y3 = _unpack_bf16x2(yw1)
-        y4, y5 = _unpack_bf16x2(yw2)
-        y6, y7 = _unpack_bf16x2(yw3)
-        oxw0 = _pack_bf16x2(x0 * c0 - y0 * s0, x1 * c1 - y1 * s1)
-        oxw1 = _pack_bf16x2(x2 * c2 - y2 * s2, x3 * c3 - y3 * s3)
-        oxw2 = _pack_bf16x2(x4 * c4 - y4 * s4, x5 * c5 - y5 * s5)
-        oxw3 = _pack_bf16x2(x6 * c6 - y6 * s6, x7 * c7 - y7 * s7)
-        oyw0 = _pack_bf16x2(y0 * c0 + x0 * s0, y1 * c1 + x1 * s1)
-        oyw1 = _pack_bf16x2(y2 * c2 + x2 * s2, y3 * c3 + x3 * s3)
-        oyw2 = _pack_bf16x2(y4 * c4 + x4 * s4, y5 * c5 + x5 * s5)
-        oyw3 = _pack_bf16x2(y6 * c6 + x6 * s6, y7 * c7 + x7 * s7)
-        store_u32x4_addr(x_addr, (oxw0, oxw1, oxw2, oxw3))
-        store_u32x4_addr(y_addr, (oyw0, oyw1, oyw2, oyw3))
+        if cutlass.const_expr(self.neox):
+            y_addr = addr + y_byte_off
+            xw0, xw1, xw2, xw3 = load_u32x4_addr(addr, policy="L2::256B")
+            yw0, yw1, yw2, yw3 = load_u32x4_addr(y_addr, policy="L2::256B")
+            self._compute_store_neox_v4(
+                addr, y_addr,
+                xw0, xw1, xw2, xw3, yw0, yw1, yw2, yw3,
+                c0, c1, c2, c3, c4, c5, c6, c7,
+                s0, s1, s2, s3, s4, s5, s6, s7,
+            )
+        else:
+            w0, w1, w2, w3, w4, w5, w6, w7 = load_u32x8_addr(addr, policy="L2::256B")
+            self._compute_store_gptj_v8(
+                addr,
+                w0, w1, w2, w3, w4, w5, w6, w7,
+                c0, c1, c2, c3, c4, c5, c6, c7,
+                s0, s1, s2, s3, s4, s5, s6, s7,
+            )
 
     @cute.jit
-    def _rotate_head_gptj_v4(
+    def _rotate_2heads_vec(
         self,
-        head_addr: Int64,
-        chunk_boff: Int64,
+        addr0: Int64,
+        addr1: Int64,
+        y_byte_off: Int64,
         c0: Float32,
         c1: Float32,
         c2: Float32,
         c3: Float32,
+        c4: Float32,
+        c5: Float32,
+        c6: Float32,
+        c7: Float32,
         s0: Float32,
         s1: Float32,
         s2: Float32,
         s3: Float32,
+        s4: Float32,
+        s5: Float32,
+        s6: Float32,
+        s7: Float32,
     ):
-        xy_addr = head_addr + chunk_boff
-        w0, w1, w2, w3 = load_u32x4_addr(xy_addr, policy="L2::256B")
-        x0, y0 = _unpack_bf16x2(w0)
-        x1, y1 = _unpack_bf16x2(w1)
-        x2, y2 = _unpack_bf16x2(w2)
-        x3, y3 = _unpack_bf16x2(w3)
-        ow0 = _pack_bf16x2(x0 * c0 - y0 * s0, y0 * c0 + x0 * s0)
-        ow1 = _pack_bf16x2(x1 * c1 - y1 * s1, y1 * c1 + x1 * s1)
-        ow2 = _pack_bf16x2(x2 * c2 - y2 * s2, y2 * c2 + x2 * s2)
-        ow3 = _pack_bf16x2(x3 * c3 - y3 * s3, y3 * c3 + x3 * s3)
-        store_u32x4_addr(xy_addr, (ow0, ow1, ow2, ow3))
+        """Issue loads for two heads back-to-back (64B/thread MLP) with early store0 release."""
+        if cutlass.const_expr(self.neox):
+            y0_addr = addr0 + y_byte_off
+            y1_addr = addr1 + y_byte_off
+            (
+                xw0, xw1, xw2, xw3,
+                yw0, yw1, yw2, yw3,
+                x1w0, x1w1, x1w2, x1w3,
+                y1w0, y1w1, y1w2, y1w3,
+            ) = _load_u32x4_quad(addr0, y0_addr, addr1, y1_addr)
+            # Consume word 0 of head 1 first so ptxas must issue all 4 LDGs before compute,
+            # while still retiring store(addr0) early to keep register count <= 64.
+            bx0, bx1 = _unpack_bf16x2(x1w0)
+            by0, by1 = _unpack_bf16x2(y1w0)
+            ox1w0 = _pack_bf16x2(bx0 * c0 - by0 * s0, bx1 * c1 - by1 * s1)
+            oy1w0 = _pack_bf16x2(by0 * c0 + bx0 * s0, by1 * c1 + bx1 * s1)
+
+            self._compute_store_neox_v4(
+                addr0, y0_addr,
+                xw0, xw1, xw2, xw3, yw0, yw1, yw2, yw3,
+                c0, c1, c2, c3, c4, c5, c6, c7,
+                s0, s1, s2, s3, s4, s5, s6, s7,
+            )
+
+            bx2, bx3 = _unpack_bf16x2(x1w1)
+            by2, by3 = _unpack_bf16x2(y1w1)
+            ox1w1 = _pack_bf16x2(bx2 * c2 - by2 * s2, bx3 * c3 - by3 * s3)
+            oy1w1 = _pack_bf16x2(by2 * c2 + bx2 * s2, by3 * c3 + bx3 * s3)
+            bx4, bx5 = _unpack_bf16x2(x1w2)
+            by4, by5 = _unpack_bf16x2(y1w2)
+            ox1w2 = _pack_bf16x2(bx4 * c4 - by4 * s4, bx5 * c5 - by5 * s5)
+            oy1w2 = _pack_bf16x2(by4 * c4 + bx4 * s4, by5 * c5 + bx5 * s5)
+            bx6, bx7 = _unpack_bf16x2(x1w3)
+            by6, by7 = _unpack_bf16x2(y1w3)
+            ox1w3 = _pack_bf16x2(bx6 * c6 - by6 * s6, bx7 * c7 - by7 * s7)
+            oy1w3 = _pack_bf16x2(by6 * c6 + bx6 * s6, by7 * c7 + bx7 * s7)
+            store_u32x4_addr(addr1, (ox1w0, ox1w1, ox1w2, ox1w3))
+            store_u32x4_addr(y1_addr, (oy1w0, oy1w1, oy1w2, oy1w3))
+        else:
+            (
+                w0, w1, w2, w3, w4, w5, w6, w7,
+                v0, v1, v2, v3, v4, v5, v6, v7,
+            ) = _load_u32x8_pair(addr0, addr1)
+            # Consume word 0 of head 1 early so ptxas must issue both LDG.256s back-to-back,
+            # while still retiring store(addr0) immediately after head 0 finishes.
+            vx0, vy0 = _unpack_bf16x2(v0)
+            ov0 = _pack_bf16x2(vx0 * c0 - vy0 * s0, vy0 * c0 + vx0 * s0)
+
+            self._compute_store_gptj_v8(
+                addr0,
+                w0, w1, w2, w3, w4, w5, w6, w7,
+                c0, c1, c2, c3, c4, c5, c6, c7,
+                s0, s1, s2, s3, s4, s5, s6, s7,
+            )
+
+            x1, y1 = _unpack_bf16x2(v1)
+            ov1 = _pack_bf16x2(x1 * c1 - y1 * s1, y1 * c1 + x1 * s1)
+            x2, y2 = _unpack_bf16x2(v2)
+            ov2 = _pack_bf16x2(x2 * c2 - y2 * s2, y2 * c2 + x2 * s2)
+            x3, y3 = _unpack_bf16x2(v3)
+            ov3 = _pack_bf16x2(x3 * c3 - y3 * s3, y3 * c3 + x3 * s3)
+            x4, y4 = _unpack_bf16x2(v4)
+            ov4 = _pack_bf16x2(x4 * c4 - y4 * s4, y4 * c4 + x4 * s4)
+            x5, y5 = _unpack_bf16x2(v5)
+            ov5 = _pack_bf16x2(x5 * c5 - y5 * s5, y5 * c5 + x5 * s5)
+            x6, y6 = _unpack_bf16x2(v6)
+            ov6 = _pack_bf16x2(x6 * c6 - y6 * s6, y6 * c6 + x6 * s6)
+            x7, y7 = _unpack_bf16x2(v7)
+            ov7 = _pack_bf16x2(x7 * c7 - y7 * s7, y7 * c7 + x7 * s7)
+            store_u32x8_addr(addr1, (ov0, ov1, ov2, ov3, ov4, ov5, ov6, ov7))
+
+    @cute.kernel
+    def single_step_vec_kernel(
+        self,
+        pos_ptr: Int64,
+        q_ptr: Int64,
+        k_ptr: Int64,
+        cache_ptr: Int64,
+        pos_stride_bytes: Int64,
+        q_tok_stride_bytes: Int64,
+        q_head_stride_bytes: Int64,
+        k_tok_stride_bytes: Int64,
+        k_head_stride_bytes: Int64,
+        cache_row_stride_bytes: Int64,
+        num_tokens: Int32,
+        h_q: Int32,
+        h_k: Int32,
+        q_ctas: Int32,
+        q_splits: Int32,
+        q_div_mul: Uint32,
+        q_div_shift: Int32,
+        k_toks_per_cta: Int32,
+        k_splits: Int32,
+        k_div_mul: Uint32,
+        k_div_shift: Int32,
+        chunk_shift: Int32,
+        chunk_mask: Int32,
+        heads_per_step: Int32,
+        rope_half: Int32,
+        cache_half: Int32,
+    ):
+        """Register-lean 1-step-per-CTA vectorized kernel (small/mid T & index_rope)."""
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+
+        h_local = tidx >> chunk_shift
+        chunk = tidx & chunk_mask
+        cache_elem_bytes: cutlass.Constexpr[int] = 2 if self.cache_is_bf16 else 4
+        chunk_bytes: cutlass.Constexpr[int] = 16 if self.neox else 32
+        chunk_boff = Int64(chunk) * Int64(chunk_bytes)
+        y_byte_off = Int64(rope_half) * Int64(2)
+        elem0 = chunk << Int32(3)
+
+        if bidx < q_ctas:
+            tok = bidx
+            head_tile = Int32(0)
+            if q_splits > Int32(1):
+                tok = _fast_div(bidx, q_div_mul, q_div_shift)
+                head_tile = bidx - tok * q_splits
+            h = head_tile * heads_per_step + h_local
+            if h < h_q:
+                pos = self._load_pos(pos_ptr + Int64(tok) * pos_stride_bytes)
+                if pos >= Int64(0):
+                    cos_base = cache_ptr + pos * cache_row_stride_bytes
+                    sin_base = cos_base + Int64(cache_half) * Int64(cache_elem_bytes)
+                    c0, c1, c2, c3, c4, c5, c6, c7 = self._load_cache_f32x8_aligned(
+                        cos_base, elem0
+                    )
+                    s0, s1, s2, s3, s4, s5, s6, s7 = self._load_cache_f32x8_aligned(
+                        sin_base, elem0
+                    )
+                    head_addr = (
+                        q_ptr
+                        + Int64(tok) * q_tok_stride_bytes
+                        + Int64(h) * q_head_stride_bytes
+                        + chunk_boff
+                    )
+                    self._rotate_head_vec(
+                        head_addr,
+                        y_byte_off,
+                        c0, c1, c2, c3, c4, c5, c6, c7,
+                        s0, s1, s2, s3, s4, s5, s6, s7,
+                    )
+        else:
+            k_bidx = bidx - q_ctas
+            if k_toks_per_cta > Int32(0):
+                slots_per_cta = k_toks_per_cta * h_k
+                if h_local < slots_per_cta:
+                    tok_local = h_local
+                    kh = Int32(0)
+                    if h_k > Int32(1):
+                        tok_local = _fast_div(h_local, k_div_mul, k_div_shift)
+                        kh = h_local - tok_local * h_k
+                    tok = k_bidx * k_toks_per_cta + tok_local
+                    if tok < num_tokens:
+                        pos = self._load_pos(pos_ptr + Int64(tok) * pos_stride_bytes)
+                        if pos >= Int64(0):
+                            cos_base = cache_ptr + pos * cache_row_stride_bytes
+                            sin_base = cos_base + Int64(cache_half) * Int64(cache_elem_bytes)
+                            c0, c1, c2, c3, c4, c5, c6, c7 = self._load_cache_f32x8_aligned(
+                                cos_base, elem0
+                            )
+                            s0, s1, s2, s3, s4, s5, s6, s7 = self._load_cache_f32x8_aligned(
+                                sin_base, elem0
+                            )
+                            head_addr = (
+                                k_ptr
+                                + Int64(tok) * k_tok_stride_bytes
+                                + Int64(kh) * k_head_stride_bytes
+                                + chunk_boff
+                            )
+                            self._rotate_head_vec(
+                                head_addr,
+                                y_byte_off,
+                                c0, c1, c2, c3, c4, c5, c6, c7,
+                                s0, s1, s2, s3, s4, s5, s6, s7,
+                            )
+            else:
+                tok = k_bidx
+                head_tile = Int32(0)
+                if k_splits > Int32(1):
+                    tok = _fast_div(k_bidx, k_div_mul, k_div_shift)
+                    head_tile = k_bidx - tok * k_splits
+                kh = head_tile * heads_per_step + h_local
+                if kh < h_k:
+                    pos = self._load_pos(pos_ptr + Int64(tok) * pos_stride_bytes)
+                    if pos >= Int64(0):
+                        cos_base = cache_ptr + pos * cache_row_stride_bytes
+                        sin_base = cos_base + Int64(cache_half) * Int64(cache_elem_bytes)
+                        c0, c1, c2, c3, c4, c5, c6, c7 = self._load_cache_f32x8_aligned(
+                            cos_base, elem0
+                        )
+                        s0, s1, s2, s3, s4, s5, s6, s7 = self._load_cache_f32x8_aligned(
+                            sin_base, elem0
+                        )
+                        head_addr = (
+                            k_ptr
+                            + Int64(tok) * k_tok_stride_bytes
+                            + Int64(kh) * k_head_stride_bytes
+                            + chunk_boff
+                        )
+                        self._rotate_head_vec(
+                            head_addr,
+                            y_byte_off,
+                            c0, c1, c2, c3, c4, c5, c6, c7,
+                            s0, s1, s2, s3, s4, s5, s6, s7,
+                        )
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.kernel
     def multi_head_vec_kernel(
@@ -601,77 +1093,160 @@ class RotaryEmbeddingSm100:
         k_tok_stride_bytes: Int64,
         k_head_stride_bytes: Int64,
         cache_row_stride_bytes: Int64,
+        num_tokens: Int32,
         h_q: Int32,
-        total_heads: Int32,
-        heads_per_cta: Int32,
-        n_chunks: Int32,
+        h_k: Int32,
+        q_ctas: Int32,
+        q_splits: Int32,
+        q_div_mul: Uint32,
+        q_div_shift: Int32,
+        q_heads_per_cta: Int32,
+        k_toks_per_cta: Int32,
+        k_splits: Int32,
+        k_div_mul: Uint32,
+        k_div_shift: Int32,
+        k_heads_per_cta: Int32,
+        chunk_shift: Int32,
+        chunk_mask: Int32,
         heads_per_step: Int32,
         rope_half: Int32,
         cache_half: Int32,
     ):
+        """Multi-step 2x-pipelined vectorized kernel with decoupled Q/K grid."""
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
         tidx, _, _ = cute.arch.thread_idx()
-        tok, head_tile, _ = cute.arch.block_idx()
+        bidx, _, _ = cute.arch.block_idx()
 
-        h_local = tidx // n_chunks
-        chunk = tidx - h_local * n_chunks
-        h_begin = head_tile * heads_per_cta
-        h_end = h_begin + heads_per_cta
-        if h_end > total_heads:
-            h_end = total_heads
+        h_local = tidx >> chunk_shift
+        chunk = tidx & chunk_mask
+        cache_elem_bytes: cutlass.Constexpr[int] = 2 if self.cache_is_bf16 else 4
+        chunk_bytes: cutlass.Constexpr[int] = 16 if self.neox else 32
+        chunk_boff = Int64(chunk) * Int64(chunk_bytes)
+        y_byte_off = Int64(rope_half) * Int64(2)
+        elem0 = chunk << Int32(3)
 
-        if h_local < heads_per_step and (h_begin + h_local) < h_end:
-            pos = self._load_pos(pos_ptr + Int64(tok) * pos_stride_bytes)
-            if pos >= Int64(0):
-                cache_elem_bytes: cutlass.Constexpr[int] = 2 if self.cache_is_bf16 else 4
-                cos_base = cache_ptr + pos * cache_row_stride_bytes
-                sin_base = cos_base + Int64(cache_half) * Int64(cache_elem_bytes)
-                q_base = q_ptr + Int64(tok) * q_tok_stride_bytes
-                k_base = k_ptr + Int64(tok) * k_tok_stride_bytes
-                chunk_boff = Int64(chunk) * Int64(16)
-
-                if cutlass.const_expr(self.neox):
-                    elem0 = chunk << Int32(3)
-                    c0, c1, c2, c3 = self._load_cache_f32x4(cos_base, elem0)
-                    c4, c5, c6, c7 = self._load_cache_f32x4(cos_base, elem0 + Int32(4))
-                    s0, s1, s2, s3 = self._load_cache_f32x4(sin_base, elem0)
-                    s4, s5, s6, s7 = self._load_cache_f32x4(sin_base, elem0 + Int32(4))
-                    y_byte_off = Int64(rope_half) * Int64(2)
-                    h = h_begin + h_local
-                    while h < h_end:
-                        head_addr = Int64(0)
-                        if h < h_q:
-                            head_addr = q_base + Int64(h) * q_head_stride_bytes
-                        else:
-                            head_addr = k_base + Int64(h - h_q) * k_head_stride_bytes
-                        self._rotate_head_neox_v4(
+        if bidx < q_ctas:
+            tok = bidx
+            head_tile = Int32(0)
+            if q_splits > Int32(1):
+                tok = _fast_div(bidx, q_div_mul, q_div_shift)
+                head_tile = bidx - tok * q_splits
+            h_begin = head_tile * q_heads_per_cta
+            h_end = h_begin + q_heads_per_cta
+            if h_end > h_q:
+                h_end = h_q
+            h = h_begin + h_local
+            if h < h_end:
+                pos = self._load_pos(pos_ptr + Int64(tok) * pos_stride_bytes)
+                if pos >= Int64(0):
+                    cos_base = cache_ptr + pos * cache_row_stride_bytes
+                    sin_base = cos_base + Int64(cache_half) * Int64(cache_elem_bytes)
+                    c0, c1, c2, c3, c4, c5, c6, c7 = self._load_cache_f32x8_aligned(
+                        cos_base, elem0
+                    )
+                    s0, s1, s2, s3, s4, s5, s6, s7 = self._load_cache_f32x8_aligned(
+                        sin_base, elem0
+                    )
+                    head_addr = (
+                        q_ptr
+                        + Int64(tok) * q_tok_stride_bytes
+                        + Int64(h) * q_head_stride_bytes
+                        + chunk_boff
+                    )
+                    step_stride = Int64(heads_per_step) * q_head_stride_bytes
+                    step2_stride = step_stride + step_stride
+                    step2 = heads_per_step << Int32(1)
+                    while h + heads_per_step < h_end:
+                        self._rotate_2heads_vec(
                             head_addr,
-                            chunk_boff,
+                            head_addr + step_stride,
                             y_byte_off,
                             c0, c1, c2, c3, c4, c5, c6, c7,
                             s0, s1, s2, s3, s4, s5, s6, s7,
                         )
-                        h = h + heads_per_step
-                else:
-                    elem0 = chunk << Int32(2)
-                    c0, c1, c2, c3 = self._load_cache_f32x4(cos_base, elem0)
-                    s0, s1, s2, s3 = self._load_cache_f32x4(sin_base, elem0)
-                    h = h_begin + h_local
-                    while h < h_end:
-                        head_addr = Int64(0)
-                        if h < h_q:
-                            head_addr = q_base + Int64(h) * q_head_stride_bytes
-                        else:
-                            head_addr = k_base + Int64(h - h_q) * k_head_stride_bytes
-                        self._rotate_head_gptj_v4(
+                        head_addr = head_addr + step2_stride
+                        h = h + step2
+                    if h < h_end:
+                        self._rotate_head_vec(
                             head_addr,
-                            chunk_boff,
-                            c0, c1, c2, c3,
-                            s0, s1, s2, s3,
+                            y_byte_off,
+                            c0, c1, c2, c3, c4, c5, c6, c7,
+                            s0, s1, s2, s3, s4, s5, s6, s7,
                         )
-                        h = h + heads_per_step
+        else:
+            k_bidx = bidx - q_ctas
+            if k_toks_per_cta > Int32(0):
+                slots_per_cta = k_toks_per_cta * h_k
+                if h_local < slots_per_cta:
+                    tok_local = h_local
+                    kh = Int32(0)
+                    if h_k > Int32(1):
+                        tok_local = _fast_div(h_local, k_div_mul, k_div_shift)
+                        kh = h_local - tok_local * h_k
+                    tok = k_bidx * k_toks_per_cta + tok_local
+                    if tok < num_tokens:
+                        pos = self._load_pos(pos_ptr + Int64(tok) * pos_stride_bytes)
+                        if pos >= Int64(0):
+                            cos_base = cache_ptr + pos * cache_row_stride_bytes
+                            sin_base = cos_base + Int64(cache_half) * Int64(cache_elem_bytes)
+                            c0, c1, c2, c3, c4, c5, c6, c7 = self._load_cache_f32x8_aligned(
+                                cos_base, elem0
+                            )
+                            s0, s1, s2, s3, s4, s5, s6, s7 = self._load_cache_f32x8_aligned(
+                                sin_base, elem0
+                            )
+                            head_addr = (
+                                k_ptr
+                                + Int64(tok) * k_tok_stride_bytes
+                                + Int64(kh) * k_head_stride_bytes
+                                + chunk_boff
+                            )
+                            self._rotate_head_vec(
+                                head_addr,
+                                y_byte_off,
+                                c0, c1, c2, c3, c4, c5, c6, c7,
+                                s0, s1, s2, s3, s4, s5, s6, s7,
+                            )
+            else:
+                tok = k_bidx
+                head_tile = Int32(0)
+                if k_splits > Int32(1):
+                    tok = _fast_div(k_bidx, k_div_mul, k_div_shift)
+                    head_tile = k_bidx - tok * k_splits
+                h_begin = head_tile * k_heads_per_cta
+                h_end = h_begin + k_heads_per_cta
+                if h_end > h_k:
+                    h_end = h_k
+                h = h_begin + h_local
+                if h < h_end:
+                    pos = self._load_pos(pos_ptr + Int64(tok) * pos_stride_bytes)
+                    if pos >= Int64(0):
+                        cos_base = cache_ptr + pos * cache_row_stride_bytes
+                        sin_base = cos_base + Int64(cache_half) * Int64(cache_elem_bytes)
+                        c0, c1, c2, c3, c4, c5, c6, c7 = self._load_cache_f32x8_aligned(
+                            cos_base, elem0
+                        )
+                        s0, s1, s2, s3, s4, s5, s6, s7 = self._load_cache_f32x8_aligned(
+                            sin_base, elem0
+                        )
+                        head_addr = (
+                            k_ptr
+                            + Int64(tok) * k_tok_stride_bytes
+                            + Int64(h) * k_head_stride_bytes
+                            + chunk_boff
+                        )
+                        step_stride = Int64(heads_per_step) * k_head_stride_bytes
+                        while h < h_end:
+                            self._rotate_head_vec(
+                                head_addr,
+                                y_byte_off,
+                                c0, c1, c2, c3, c4, c5, c6, c7,
+                                s0, s1, s2, s3, s4, s5, s6, s7,
+                            )
+                            head_addr = head_addr + step_stride
+                            h = h + heads_per_step
 
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
@@ -692,8 +1267,11 @@ class RotaryEmbeddingSm100:
         num_tokens: Int32,
         h_q: Int32,
         total_heads: Int32,
+        th_div_mul: Uint32,
+        th_div_shift: Int32,
         toks_per_cta: Int32,
-        n_chunks: Int32,
+        chunk_shift: Int32,
+        chunk_mask: Int32,
         rope_half: Int32,
         cache_half: Int32,
     ):
@@ -703,57 +1281,54 @@ class RotaryEmbeddingSm100:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
 
-        slot = tidx // n_chunks
-        chunk = tidx - slot * n_chunks
+        slot = tidx >> chunk_shift
+        chunk = tidx & chunk_mask
         slots_per_cta = toks_per_cta * total_heads
 
         if slot < slots_per_cta:
-            tok_local = slot // total_heads
-            h = slot - tok_local * total_heads
+            tok_local = slot
+            h = Int32(0)
+            if total_heads > Int32(1):
+                tok_local = _fast_div(slot, th_div_mul, th_div_shift)
+                h = slot - tok_local * total_heads
             tok = bidx * toks_per_cta + tok_local
             if tok < num_tokens:
                 pos = self._load_pos(pos_ptr + Int64(tok) * pos_stride_bytes)
                 if pos >= Int64(0):
                     cache_elem_bytes: cutlass.Constexpr[int] = 2 if self.cache_is_bf16 else 4
+                    chunk_bytes: cutlass.Constexpr[int] = 16 if self.neox else 32
                     cos_base = cache_ptr + pos * cache_row_stride_bytes
                     sin_base = cos_base + Int64(cache_half) * Int64(cache_elem_bytes)
-                    chunk_boff = Int64(chunk) * Int64(16)
+                    chunk_boff = Int64(chunk) * Int64(chunk_bytes)
+                    y_byte_off = Int64(rope_half) * Int64(2)
+                    elem0 = chunk << Int32(3)
                     head_addr = Int64(0)
                     if h < h_q:
                         head_addr = (
                             q_ptr
                             + Int64(tok) * q_tok_stride_bytes
                             + Int64(h) * q_head_stride_bytes
+                            + chunk_boff
                         )
                     else:
                         head_addr = (
                             k_ptr
                             + Int64(tok) * k_tok_stride_bytes
                             + Int64(h - h_q) * k_head_stride_bytes
+                            + chunk_boff
                         )
-                    if cutlass.const_expr(self.neox):
-                        elem0 = chunk << Int32(3)
-                        c0, c1, c2, c3 = self._load_cache_f32x4(cos_base, elem0)
-                        c4, c5, c6, c7 = self._load_cache_f32x4(cos_base, elem0 + Int32(4))
-                        s0, s1, s2, s3 = self._load_cache_f32x4(sin_base, elem0)
-                        s4, s5, s6, s7 = self._load_cache_f32x4(sin_base, elem0 + Int32(4))
-                        self._rotate_head_neox_v4(
-                            head_addr,
-                            chunk_boff,
-                            Int64(rope_half) * Int64(2),
-                            c0, c1, c2, c3, c4, c5, c6, c7,
-                            s0, s1, s2, s3, s4, s5, s6, s7,
-                        )
-                    else:
-                        elem0 = chunk << Int32(2)
-                        c0, c1, c2, c3 = self._load_cache_f32x4(cos_base, elem0)
-                        s0, s1, s2, s3 = self._load_cache_f32x4(sin_base, elem0)
-                        self._rotate_head_gptj_v4(
-                            head_addr,
-                            chunk_boff,
-                            c0, c1, c2, c3,
-                            s0, s1, s2, s3,
-                        )
+                    c0, c1, c2, c3, c4, c5, c6, c7 = self._load_cache_f32x8_aligned(
+                        cos_base, elem0
+                    )
+                    s0, s1, s2, s3, s4, s5, s6, s7 = self._load_cache_f32x8_aligned(
+                        sin_base, elem0
+                    )
+                    self._rotate_head_vec(
+                        head_addr,
+                        y_byte_off,
+                        c0, c1, c2, c3, c4, c5, c6, c7,
+                        s0, s1, s2, s3, s4, s5, s6, s7,
+                    )
 
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
