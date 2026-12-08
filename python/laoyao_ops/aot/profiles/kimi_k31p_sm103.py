@@ -48,6 +48,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     from laoyao_ops.kernels.sm100.mla_dsa.indexer.mqa_logits_prefill import (
         get_dsa_mqa_logits_prefill_aot_specs,
     )
+    from laoyao_ops.kernels.sm100.mla_dsa.prologue import get_dsa_prologue_aot_specs
     from laoyao_ops.kernels.sm100.mla_dsa.dense_mla import get_dense_mla_aot_specs
     from laoyao_ops.kernels.sm100.mla_dsa.merge_attn_states import (
         get_merge_attn_states_aot_specs,
@@ -103,6 +104,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_kda_state_copy_aot_specs())
     specs.extend(get_mla_kv_cache_aot_specs())
     specs.extend(get_mla_q_value_aot_specs())
+    specs.extend(get_dsa_prologue_aot_specs())
     specs.extend(get_dsa_mqa_logits_prefill_aot_specs())
     specs.extend(get_dsa_mqa_logits_paged_aot_specs())
     specs.extend(get_sparse_mla_fp8_ds_aot_specs())

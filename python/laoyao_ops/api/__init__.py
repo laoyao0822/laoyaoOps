@@ -18,8 +18,12 @@ from laoyao_ops.api.attention import (
     sparse_mla_fwd_fp8_ds,
 )
 from laoyao_ops.api.dsa import (
+    dsa_fused_prologue,
+    dsa_indexer_k_gather,
+    dsa_indexer_k_quant_insert,
     dsa_indexer_mqa_logits_paged,
     dsa_indexer_mqa_logits_prefill,
+    dsa_indexer_q_quant_fold,
 )
 from laoyao_ops.api.gemm import skinny_bf16_gemm
 from laoyao_ops.api.kda import (
@@ -79,8 +83,12 @@ __all__ = [
     "attn_residual",
     "deepgemm_packed_scale_shape",
     "dense_mla_fwd",
+    "dsa_fused_prologue",
+    "dsa_indexer_k_gather",
+    "dsa_indexer_k_quant_insert",
     "dsa_indexer_mqa_logits_paged",
     "dsa_indexer_mqa_logits_prefill",
+    "dsa_indexer_q_quant_fold",
     "dspark_rejection_sample",
     "fp8_quant",
     "fp8_static_quant",
