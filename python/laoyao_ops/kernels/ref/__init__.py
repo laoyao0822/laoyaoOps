@@ -24,6 +24,11 @@ from laoyao_ops.kernels.ref.kda import (
     kda_state_copy_ref,
 )
 from laoyao_ops.kernels.ref.kimi_k3 import attn_residual_ref
+from laoyao_ops.kernels.ref.norm_extra import (
+    fused_mtp_input_ref,
+    fused_q_kv_rmsnorm_ref,
+    rmsnorm_grouped_ref,
+)
 from laoyao_ops.kernels.ref.moe import (
     dequantize_mxfp4_ref,
     dequantize_mxfp8_ref,
@@ -45,6 +50,8 @@ __all__ = [
     "dequantize_mxfp8_ref",
     "fp8_quant_ref",
     "fused_add_rmsnorm_ref",
+    "fused_mtp_input_ref",
+    "fused_q_kv_rmsnorm_ref",
     "fused_rmsnorm_gated_ref",
     "kda_causal_conv1d_prefill_ref",
     "kda_chunk_prefill_ref",
@@ -65,6 +72,7 @@ __all__ = [
     "mxfp8_quant_ref",
     "pack_mxfp4_moe_weights_ref",
     "quantize_mxfp4_ref",
+    "rmsnorm_grouped_ref",
     "rmsnorm_ref",
     "silu_and_mul_mxfp8_quant_ref",
     "silu_and_mul_ref",

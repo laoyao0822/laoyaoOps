@@ -1,13 +1,14 @@
 """Blackwell SM100/SM103 CuTe DSL kernels for Kimi-K3 Attention Residual (attn_residual).
 
-Two explicitly separated AOT-compiled architectures for H=7168, NB_total>=nvb, nvb in [1, 8]:
+Two explicitly separated AOT-compiled architectures for H=7168, NB_total>=nvb, nvb in [0, 8]:
   1. Decode (`AttnResDecodeClusterSm100`):
      - 7-CTA cluster per token (7 x 1024 = 7168, 128 threads/CTA, 8 BF16/thread).
      - Single-pass vectorized global loads (ld.global.cg.v4.b32) kept in packed BF16x2
        registers (4 x Uint32/row) with zero spills and high occupancy (~6 CTAs/SM).
      - Scatter-reduced warp stats + DSMEM async cluster exchanges (st.async.shared::cluster)
        with zero extra __syncthreads after mbarrier waits.
-     - Fused optional prefix snapshot into bank[:, nvb, :] with zero extra reads.
+     - Fused optional in-place `prefix += delta`, optional `bank[:, block_write_idx, :]` /
+       `aux_out` snapshots, `nvb == 0` fast path, and optional output RMSNorm (`out_norm_eps`).
   2. Prefill (`AttnResPrefillTmaSm100`):
      - Persistent warp-specialized 1D TMA double-buffered streaming kernel (1 producer warp
        + 8 consumer warps = 288 threads, 2 CTAs/SM = 296 persistent CTAs on B300 148 SMs).
@@ -15,7 +16,8 @@ Two explicitly separated AOT-compiled architectures for H=7168, NB_total>=nvb, n
        conflicts and 100% coalesced global stores.
      - Online softmax over chunks of NC rows cached directly in packed BF16x2 registers
        (avoiding TMEM alloc/dealloc/roundtrip overhead and enabling 2 CTAs/SM).
-     - Cross-token TMA double-buffering + fused optional prefix write to bank[:, nvb, :].
+     - Cross-token TMA double-buffering (incl. async `delta` staging) + fused snapshots &
+       optional output RMSNorm.
 
 Zero vLLM dependencies, TVM-FFI AOT exportable (.so), CUDA Graph compatible, PDL-enabled.
 """
@@ -31,11 +33,12 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
-from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import dsl_user_op
 
 from laoyao_ops._core.registry import CuteAotSpec, canonicalize_key
 from laoyao_ops.kernels.sm100._utils.ptx import (
+    add_bf16x2,
     load_u32x4_addr,
     ptr_to_i64,
     store_u32x4_addr,
@@ -133,6 +136,12 @@ def _asm(result: Any = None, *, pure: bool = False):
 def unpack_bf16x2(word: Uint32):
     """Exact bit-shift unpack of packed BF16x2 (low, high) to (Float32, Float32)."""
     return "shl.b32 $0, $2, 16; and.b32 $1, $2, 0xffff0000;", "=f,=f,r", (Uint32(word),)
+
+
+@_asm(Uint32, pure=True)
+def pack_bf16x2(lo: Float32, hi: Float32):
+    """Pack (lo, hi) FP32 into round-to-nearest-even BF16x2."""
+    return "cvt.rn.bf16x2.f32 $0, $2, $1;", "=r,f,f", (Float32(lo), Float32(hi))
 
 
 @_asm(Uint32, pure=True)
@@ -345,13 +354,11 @@ def _warp_max_16_f32(val: Float32):
 
 
 class AttnResDecodeClusterSm100:
-    """7-CTA Cluster AttnRes for low-latency Decode (T in 1..64, dynamic nvb in 1..8).
+    """7-CTA Cluster AttnRes for low-latency Decode (T in 1..64, dynamic nvb in 0..8).
 
     Each token is processed cooperatively by a 7-CTA cluster (128 threads/CTA, 8 BF16/thread).
-    All nvb + 1 rows are loaded once into packed BF16x2 registers (4 x Uint32/row),
-    scored with Blackwell fma.rn.f32x2, reduced across the cluster via DSMEM st.async,
-    mixed in FP32, RMS-normalized via a 1-float cluster reduction, and written out with
-    fused bf16x2 output weight multiplication.
+    Supports optional fused in-place prefix+=delta, optional bank[:, block_write_idx, :] and
+    aux_out snapshots, nvb==0 identity bypass, and optional output RMSNorm with out_norm_eps.
     """
 
     def __init__(self, use_pdl: bool = True) -> None:
@@ -361,18 +368,39 @@ class AttnResDecodeClusterSm100:
     def __call__(
         self,
         prefix: cute.Tensor,
+        delta: cute.Tensor,
         bank: cute.Tensor,
         cw: cute.Tensor,
         out_norm_w: cute.Tensor,
         out: cute.Tensor,
+        aux_out: cute.Tensor,
         nvb: Int32,
         eps: Float32,
-        write_prefix: Int32,
+        out_norm_eps: Float32,
+        block_write_idx: Int32,
+        has_delta: Int32,
+        has_out_norm: Int32,
+        has_aux_out: Int32,
         stream: cuda.CUstream,
     ):
         num_tokens = prefix.shape[0]
         if num_tokens > 0:
-            self.kernel(prefix, bank, cw, out_norm_w, out, nvb, eps, write_prefix).launch(
+            self.kernel(
+                prefix,
+                delta,
+                bank,
+                cw,
+                out_norm_w,
+                out,
+                aux_out,
+                nvb,
+                eps,
+                out_norm_eps,
+                block_write_idx,
+                has_delta,
+                has_out_norm,
+                has_aux_out,
+            ).launch(
                 grid=(num_tokens * Int32(7), 1, 1),
                 block=(128, 1, 1),
                 cluster=(7, 1, 1),
@@ -384,13 +412,19 @@ class AttnResDecodeClusterSm100:
     def kernel(
         self,
         prefix: cute.Tensor,
+        delta: cute.Tensor,
         bank: cute.Tensor,
         cw: cute.Tensor,
         out_norm_w: cute.Tensor,
         out: cute.Tensor,
+        aux_out: cute.Tensor,
         nvb: Int32,
         eps: Float32,
-        write_prefix: Int32,
+        out_norm_eps: Float32,
+        block_write_idx: Int32,
+        has_delta: Int32,
+        has_out_norm: Int32,
+        has_aux_out: Int32,
     ):
         bidx, _, _ = cute.arch.block_idx()
         rank = bidx % Int32(7)
@@ -407,208 +441,252 @@ class AttnResDecodeClusterSm100:
         peer_buf1 = _alloc_smem(smem, Float32, (7, 4), align=16)
         bars = _alloc_smem(smem, Uint64, 2, align=8)
 
-        n_stats = 2 * nvb + 2  # nvb sq + nvb dot + sq_p + dot_p
-        if tid == 0:
-            cute.arch.mbarrier_init(bars.iterator, 1)
-            cute.arch.mbarrier_arrive_and_expect_tx(bars.iterator, Int32(28) * n_stats)
-            cute.arch.mbarrier_init(bars.iterator + 1, 1)
-            cute.arch.mbarrier_arrive_and_expect_tx(bars.iterator + 1, Int32(28))
-            cute.arch.mbarrier_init_fence()
-        cute.arch.cluster_arrive_relaxed()
+        need_cluster = (nvb > Int32(0)) or (has_out_norm != Int32(0))
+        if tid == Int32(0):
+            if nvb > Int32(0):
+                n_stats = Int32(2) * nvb + Int32(2)  # nvb sq + nvb dot + sq_p + dot_p
+                cute.arch.mbarrier_init(bars.iterator, 1)
+                cute.arch.mbarrier_arrive_and_expect_tx(bars.iterator, Int32(28) * n_stats)
+            if has_out_norm != Int32(0):
+                cute.arch.mbarrier_init(bars.iterator + 1, 1)
+                cute.arch.mbarrier_arrive_and_expect_tx(bars.iterator + 1, Int32(28))
+            if need_cluster:
+                cute.arch.mbarrier_init_fence()
+        if need_cluster:
+            cute.arch.cluster_arrive_relaxed()
 
         # Preload static read-only weights before PDL wait to hide weight latency.
-        cw_w0, cw_w1, cw_w2, cw_w3 = ld_global_nc_v4_u32(cw.iterator + col)
-        ow_w0, ow_w1, ow_w2, ow_w3 = ld_global_nc_v4_u32(out_norm_w.iterator + col)
-
         cw_f = cute.make_rmem_tensor(8, Float32)
-        cw_f[0], cw_f[1] = unpack_bf16x2(cw_w0)
-        cw_f[2], cw_f[3] = unpack_bf16x2(cw_w1)
-        cw_f[4], cw_f[5] = unpack_bf16x2(cw_w2)
-        cw_f[6], cw_f[7] = unpack_bf16x2(cw_w3)
+        if nvb > Int32(0):
+            cw_w0, cw_w1, cw_w2, cw_w3 = ld_global_nc_v4_u32(cw.iterator + col)
+            cw_f[0], cw_f[1] = unpack_bf16x2(cw_w0)
+            cw_f[2], cw_f[3] = unpack_bf16x2(cw_w1)
+            cw_f[4], cw_f[5] = unpack_bf16x2(cw_w2)
+            cw_f[6], cw_f[7] = unpack_bf16x2(cw_w3)
+
+        ow_w0 = Uint32(0)
+        ow_w1 = Uint32(0)
+        ow_w2 = Uint32(0)
+        ow_w3 = Uint32(0)
+        if has_out_norm != Int32(0):
+            ow_w0, ow_w1, ow_w2, ow_w3 = ld_global_nc_v4_u32(out_norm_w.iterator + col)
 
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
 
-        # Single-pass vectorized load of all bank[0..nvb-1] + prefix into packed BF16x2 registers.
-        # Slot 8 is reserved for prefix so all register accesses use compile-time constant indices.
+        # Single-pass vectorized load of bank[0..nvb-1] + prefix (+ optional delta) into registers.
+        # Slot 8 is reserved for updated_prefix so all register accesses use compile-time indices.
         rows = cute.make_rmem_tensor((9, 4), Uint32)
         tok64 = Int64(token)
         stride_bm64 = Int64(bank.stride[0])
+        stride_br64 = Int64(bank.stride[1])
         col64 = Int64(col)
         bank_tok_base = tok64 * stride_bm64 + col64
         prefix_off = tok64 * Int64(HIDDEN_SIZE) + col64
 
-        # Issue all global loads back-to-back to maximize HBM MLP.
         for r in cutlass.range_constexpr(MAX_NVB):
             if r < nvb:
                 w0, w1, w2, w3 = ld_global_v4_u32(
-                    bank.iterator + bank_tok_base + Int64(r * HIDDEN_SIZE)
+                    bank.iterator + bank_tok_base + Int64(r) * stride_br64
                 )
                 rows[r, 0] = w0
                 rows[r, 1] = w1
                 rows[r, 2] = w2
                 rows[r, 3] = w3
         pw0, pw1, pw2, pw3 = ld_global_v4_u32(prefix.iterator + prefix_off)
+        if has_delta != Int32(0):
+            dw0, dw1, dw2, dw3 = ld_global_v4_u32(delta.iterator + prefix_off)
+            pw0 = add_bf16x2(pw0, dw0)
+            pw1 = add_bf16x2(pw1, dw1)
+            pw2 = add_bf16x2(pw2, dw2)
+            pw3 = add_bf16x2(pw3, dw3)
+            st_global_v4_u32(prefix.iterator + prefix_off, pw0, pw1, pw2, pw3)
+
         rows[8, 0] = pw0
         rows[8, 1] = pw1
         rows[8, 2] = pw2
         rows[8, 3] = pw3
 
-        # Fused optional snapshot of prefix into bank[:, nvb, :] (zero extra reads, async fire).
-        if write_prefix != 0:
+        # Fused optional snapshots of updated_prefix into bank[:, block_write_idx, :] and aux_out.
+        if block_write_idx >= Int32(0):
             st_global_v4_u32(
-                bank.iterator + bank_tok_base + Int64(nvb) * Int64(HIDDEN_SIZE),
+                bank.iterator + bank_tok_base + Int64(block_write_idx) * stride_br64,
                 pw0,
                 pw1,
                 pw2,
                 pw3,
             )
+        if has_aux_out != Int32(0):
+            st_global_v4_u32(aux_out.iterator + prefix_off, pw0, pw1, pw2, pw3)
 
-        # Compute per-thread sum-of-squares and dot(row, cw) with packed fma.rn.f32x2.
-        vals = cute.make_rmem_tensor(16, Float32)
-        for i in cutlass.range_constexpr(16):
-            vals[i] = Float32(0.0)
-
-        for r in cutlass.range_constexpr(MAX_NVB):
-            if r < nvb:
-                s0 = Float32(0.0)
-                s1 = Float32(0.0)
-                d0 = Float32(0.0)
-                d1 = Float32(0.0)
-                for j in cutlass.range_constexpr(4):
-                    x0, x1 = unpack_bf16x2(rows[r, j])
-                    s0, s1 = fma_f32x2(x0, x1, x0, x1, s0, s1)
-                    d0, d1 = fma_f32x2(x0, x1, cw_f[2 * j], cw_f[2 * j + 1], d0, d1)
-                vals[r] = s0 + s1
-                vals[8 + r] = d0 + d1
-
-        ps0 = Float32(0.0)
-        ps1 = Float32(0.0)
-        pd0 = Float32(0.0)
-        pd1 = Float32(0.0)
-        for j in cutlass.range_constexpr(4):
-            x0, x1 = unpack_bf16x2(rows[8, j])
-            ps0, ps1 = fma_f32x2(x0, x1, x0, x1, ps0, ps1)
-            pd0, pd1 = fma_f32x2(x0, x1, cw_f[2 * j], cw_f[2 * j + 1], pd0, pd1)
-        sq_p = warp_reduce_sum(ps0 + ps1, 32)
-        dot_p = warp_reduce_sum(pd0 + pd1, 32)
-
-        # Scatter-reduce bank[0..7] sq & dot (16 values -> 16 shuffles).
-        reduced, idx = _scatter_reduce_16(vals, lane)
-        if (lane & 1) == 0:
-            warp_buf[warp, idx] = reduced
-        if lane == 0:
-            warp_buf[warp, 16] = sq_p
-            warp_buf[warp, 17] = dot_p
-
-        cute.arch.sync_threads()
-        # Wait for all peers' mbarrier_init before pushing DSMEM (latency hidden behind HBM loads).
-        cute.arch.cluster_wait()
-
-        # Exchange 1: push exactly (2 * nvb + 2) active floats to all 7 peers.
-        active = (
-            (tid < nvb)
-            or ((tid >= 8) and (tid < 8 + nvb))
-            or (tid == 16)
-            or (tid == 17)
-        )
-        if active:
-            cta_val = (warp_buf[0, tid] + warp_buf[1, tid]) + (
-                warp_buf[2, tid] + warp_buf[3, tid]
-            )
-            dst_ptr = peer_buf0.iterator + rank * 32 + tid
-            for peer in cutlass.range_constexpr(7):
-                dsmem_push_f32(dst_ptr, cta_val, bars.iterator, Int32(peer))
-
-        mbar_wait_cluster(bars.iterator, Int32(0))
-
-        # Every warp directly computes scores & softmax weights from peer_buf0 (NO extra sync_threads!).
-        my_logit = Float32(-math.inf)
-        if lane < nvb:
-            sq_sum = Float32(0.0)
-            dot_sum = Float32(0.0)
-            for peer in cutlass.range_constexpr(7):
-                sq_sum = sq_sum + peer_buf0[peer, lane]
-                dot_sum = dot_sum + peer_buf0[peer, 8 + lane]
-            my_logit = dot_sum * rsqrt_f32(sq_sum * Float32(INV_HIDDEN_SIZE) + eps)
-        elif lane == 8:
-            sq_sum = Float32(0.0)
-            dot_sum = Float32(0.0)
-            for peer in cutlass.range_constexpr(7):
-                sq_sum = sq_sum + peer_buf0[peer, 16]
-                dot_sum = dot_sum + peer_buf0[peer, 17]
-            my_logit = dot_sum * rsqrt_f32(sq_sum * Float32(INV_HIDDEN_SIZE) + eps)
-
-        max_logit = _warp_max_16_f32(my_logit)
-        is_valid_lane = (lane < nvb) or (lane == 8)
-        my_exp = exp2_f32((my_logit - max_logit) * Float32(LOG2_E)) if is_valid_lane else Float32(0.0)
-        # Broadcast lane 0's sum_exp to all 32 lanes (lanes 16..31 have zero my_exp in the 16-lane reduce).
-        sum_exp = cute.arch.shuffle_sync(warp_reduce_sum(my_exp, 16), Int32(0))
-
-        # Weighted FP32 mix using packed mul_f32x2 / fma_f32x2 (rows already in registers).
-        w_p = cute.arch.shuffle_sync(my_exp, Int32(8))
         acc = cute.make_rmem_tensor(8, Float32)
-        for j in cutlass.range_constexpr(4):
-            x0, x1 = unpack_bf16x2(rows[8, j])
-            acc[2 * j], acc[2 * j + 1] = mul_f32x2(x0, x1, w_p, w_p)
+        sum_exp = Float32(1.0)
 
-        for r in cutlass.range_constexpr(MAX_NVB):
-            if r < nvb:
-                w_r = cute.arch.shuffle_sync(my_exp, Int32(r))
-                for j in cutlass.range_constexpr(4):
-                    x0, x1 = unpack_bf16x2(rows[r, j])
-                    acc[2 * j], acc[2 * j + 1] = fma_f32x2(
-                        x0, x1, w_r, w_r, acc[2 * j], acc[2 * j + 1]
-                    )
+        if nvb > Int32(0):
+            # Compute per-thread sum-of-squares and dot(row, cw) with packed fma.rn.f32x2.
+            vals = cute.make_rmem_tensor(16, Float32)
+            for i in cutlass.range_constexpr(16):
+                vals[i] = Float32(0.0)
 
-        # Output RMSNorm sum-of-squares (canceling softmax denominator: rsqrt(acc^2/H + eps*sum_exp^2)).
-        as0 = Float32(0.0)
-        as1 = Float32(0.0)
-        for j in cutlass.range_constexpr(4):
-            as0, as1 = fma_f32x2(acc[2 * j], acc[2 * j + 1], acc[2 * j], acc[2 * j + 1], as0, as1)
-        warp_acc_sq = warp_reduce_sum(as0 + as1, 32)
-        if lane == 0:
-            warp_buf[warp, 0] = warp_acc_sq
-        cute.arch.sync_threads()
+            for r in cutlass.range_constexpr(MAX_NVB):
+                if r < nvb:
+                    s0 = Float32(0.0)
+                    s1 = Float32(0.0)
+                    d0 = Float32(0.0)
+                    d1 = Float32(0.0)
+                    for j in cutlass.range_constexpr(4):
+                        x0, x1 = unpack_bf16x2(rows[r, j])
+                        s0, s1 = fma_f32x2(x0, x1, x0, x1, s0, s1)
+                        d0, d1 = fma_f32x2(x0, x1, cw_f[2 * j], cw_f[2 * j + 1], d0, d1)
+                    vals[r] = s0 + s1
+                    vals[8 + r] = d0 + d1
 
-        # Exchange 2: 1-float cluster reduction for output RMSNorm.
-        if tid == 0:
-            cta_acc_sq = (warp_buf[0, 0] + warp_buf[1, 0]) + (
-                warp_buf[2, 0] + warp_buf[3, 0]
+            ps0 = Float32(0.0)
+            ps1 = Float32(0.0)
+            pd0 = Float32(0.0)
+            pd1 = Float32(0.0)
+            for j in cutlass.range_constexpr(4):
+                x0, x1 = unpack_bf16x2(rows[8, j])
+                ps0, ps1 = fma_f32x2(x0, x1, x0, x1, ps0, ps1)
+                pd0, pd1 = fma_f32x2(x0, x1, cw_f[2 * j], cw_f[2 * j + 1], pd0, pd1)
+            sq_p = warp_reduce_sum(ps0 + ps1, 32)
+            dot_p = warp_reduce_sum(pd0 + pd1, 32)
+
+            # Scatter-reduce bank[0..7] sq & dot (16 values -> 16 shuffles).
+            reduced, idx = _scatter_reduce_16(vals, lane)
+            if (lane & 1) == 0:
+                warp_buf[warp, idx] = reduced
+            if lane == 0:
+                warp_buf[warp, 16] = sq_p
+                warp_buf[warp, 17] = dot_p
+
+            cute.arch.sync_threads()
+            cute.arch.cluster_wait()
+
+            # Exchange 1: push exactly (2 * nvb + 2) active floats to all 7 peers.
+            active = (
+                (tid < nvb)
+                or ((tid >= 8) and (tid < 8 + nvb))
+                or (tid == 16)
+                or (tid == 17)
             )
-            dst_ptr1 = peer_buf1.iterator + rank * 4
-            for peer in cutlass.range_constexpr(7):
-                dsmem_push_f32(dst_ptr1, cta_acc_sq, bars.iterator + 1, Int32(peer))
+            if active:
+                cta_val = (warp_buf[0, tid] + warp_buf[1, tid]) + (
+                    warp_buf[2, tid] + warp_buf[3, tid]
+                )
+                dst_ptr = peer_buf0.iterator + rank * 32 + tid
+                for peer in cutlass.range_constexpr(7):
+                    dsmem_push_f32(dst_ptr, cta_val, bars.iterator, Int32(peer))
 
-        mbar_wait_cluster(bars.iterator + 1, Int32(0))
+            mbar_wait_cluster(bars.iterator, Int32(0))
 
-        total_acc_sq = Float32(0.0)
-        if lane == 0:
-            s_a = Float32(0.0)
-            s_b = Float32(0.0)
-            for peer in cutlass.range_constexpr(7):
-                if cutlass.const_expr((peer % 2) == 0):
-                    s_a = s_a + peer_buf1[peer, 0]
-                else:
-                    s_b = s_b + peer_buf1[peer, 0]
-            total_acc_sq = s_a + s_b
-        total_acc_sq = cute.arch.shuffle_sync(total_acc_sq, Int32(0))
-        out_scale = rsqrt_f32(
-            total_acc_sq * Float32(INV_HIDDEN_SIZE) + eps * sum_exp * sum_exp
-        )
+            # Every warp directly computes scores & softmax weights from peer_buf0 (NO extra sync_threads!).
+            my_logit = Float32(-math.inf)
+            if lane < nvb:
+                sq_sum = Float32(0.0)
+                dot_sum = Float32(0.0)
+                for peer in cutlass.range_constexpr(7):
+                    sq_sum = sq_sum + peer_buf0[peer, lane]
+                    dot_sum = dot_sum + peer_buf0[peer, 8 + lane]
+                my_logit = dot_sum * rsqrt_f32(sq_sum * Float32(INV_HIDDEN_SIZE) + eps)
+            elif lane == 8:
+                sq_sum = Float32(0.0)
+                dot_sum = Float32(0.0)
+                for peer in cutlass.range_constexpr(7):
+                    sq_sum = sq_sum + peer_buf0[peer, 16]
+                    dot_sum = dot_sum + peer_buf0[peer, 17]
+                my_logit = dot_sum * rsqrt_f32(sq_sum * Float32(INV_HIDDEN_SIZE) + eps)
 
-        # Fuse bf16(mixed * inv_rms) * out_norm_w via cvt.rn.bf16x2 + mul.rn.bf16x2.
-        n0, n1 = mul_f32x2(acc[0], acc[1], out_scale, out_scale)
-        n2, n3 = mul_f32x2(acc[2], acc[3], out_scale, out_scale)
-        n4, n5 = mul_f32x2(acc[4], acc[5], out_scale, out_scale)
-        n6, n7 = mul_f32x2(acc[6], acc[7], out_scale, out_scale)
+            max_logit = _warp_max_16_f32(my_logit)
+            is_valid_lane = (lane < nvb) or (lane == 8)
+            my_exp = exp2_f32((my_logit - max_logit) * Float32(LOG2_E)) if is_valid_lane else Float32(0.0)
+            sum_exp = cute.arch.shuffle_sync(warp_reduce_sum(my_exp, 16), Int32(0))
 
-        o0 = pack_bf16x2_mul(n0, n1, ow_w0)
-        o1 = pack_bf16x2_mul(n2, n3, ow_w1)
-        o2 = pack_bf16x2_mul(n4, n5, ow_w2)
-        o3 = pack_bf16x2_mul(n6, n7, ow_w3)
+            # Weighted FP32 mix using packed mul_f32x2 / fma_f32x2 (rows already in registers).
+            w_p = cute.arch.shuffle_sync(my_exp, Int32(8))
+            for j in cutlass.range_constexpr(4):
+                x0, x1 = unpack_bf16x2(rows[8, j])
+                acc[2 * j], acc[2 * j + 1] = mul_f32x2(x0, x1, w_p, w_p)
 
-        st_global_v4_u32(out.iterator + prefix_off, o0, o1, o2, o3)
+            for r in cutlass.range_constexpr(MAX_NVB):
+                if r < nvb:
+                    w_r = cute.arch.shuffle_sync(my_exp, Int32(r))
+                    for j in cutlass.range_constexpr(4):
+                        x0, x1 = unpack_bf16x2(rows[r, j])
+                        acc[2 * j], acc[2 * j + 1] = fma_f32x2(
+                            x0, x1, w_r, w_r, acc[2 * j], acc[2 * j + 1]
+                        )
+        else:
+            if has_out_norm != Int32(0):
+                for j in cutlass.range_constexpr(4):
+                    acc[2 * j], acc[2 * j + 1] = unpack_bf16x2(rows[8, j])
+                cute.arch.cluster_wait()
+
+        if has_out_norm != Int32(0):
+            # Output RMSNorm sum-of-squares (canceling softmax denominator: rsqrt(acc^2/H + out_eps*sum_exp^2)).
+            as0 = Float32(0.0)
+            as1 = Float32(0.0)
+            for j in cutlass.range_constexpr(4):
+                as0, as1 = fma_f32x2(acc[2 * j], acc[2 * j + 1], acc[2 * j], acc[2 * j + 1], as0, as1)
+            warp_acc_sq = warp_reduce_sum(as0 + as1, 32)
+            if lane == 0:
+                warp_buf[warp, 0] = warp_acc_sq
+            cute.arch.sync_threads()
+
+            # Exchange 2: 1-float cluster reduction for output RMSNorm.
+            if tid == 0:
+                cta_acc_sq = (warp_buf[0, 0] + warp_buf[1, 0]) + (
+                    warp_buf[2, 0] + warp_buf[3, 0]
+                )
+                dst_ptr1 = peer_buf1.iterator + rank * 4
+                for peer in cutlass.range_constexpr(7):
+                    dsmem_push_f32(dst_ptr1, cta_acc_sq, bars.iterator + 1, Int32(peer))
+
+            mbar_wait_cluster(bars.iterator + 1, Int32(0))
+
+            total_acc_sq = Float32(0.0)
+            if lane == 0:
+                s_a = Float32(0.0)
+                s_b = Float32(0.0)
+                for peer in cutlass.range_constexpr(7):
+                    if cutlass.const_expr((peer % 2) == 0):
+                        s_a = s_a + peer_buf1[peer, 0]
+                    else:
+                        s_b = s_b + peer_buf1[peer, 0]
+                total_acc_sq = s_a + s_b
+            total_acc_sq = cute.arch.shuffle_sync(total_acc_sq, Int32(0))
+            out_scale = rsqrt_f32(
+                total_acc_sq * Float32(INV_HIDDEN_SIZE) + out_norm_eps * sum_exp * sum_exp
+            )
+
+            # Fuse bf16(mixed * inv_rms) * out_norm_w via cvt.rn.bf16x2 + mul.rn.bf16x2.
+            n0, n1 = mul_f32x2(acc[0], acc[1], out_scale, out_scale)
+            n2, n3 = mul_f32x2(acc[2], acc[3], out_scale, out_scale)
+            n4, n5 = mul_f32x2(acc[4], acc[5], out_scale, out_scale)
+            n6, n7 = mul_f32x2(acc[6], acc[7], out_scale, out_scale)
+
+            o0 = pack_bf16x2_mul(n0, n1, ow_w0)
+            o1 = pack_bf16x2_mul(n2, n3, ow_w1)
+            o2 = pack_bf16x2_mul(n4, n5, ow_w2)
+            o3 = pack_bf16x2_mul(n6, n7, ow_w3)
+
+            st_global_v4_u32(out.iterator + prefix_off, o0, o1, o2, o3)
+        else:
+            if nvb == Int32(0):
+                st_global_v4_u32(out.iterator + prefix_off, pw0, pw1, pw2, pw3)
+            else:
+                inv_sum = Float32(1.0) / sum_exp
+                n0, n1 = mul_f32x2(acc[0], acc[1], inv_sum, inv_sum)
+                n2, n3 = mul_f32x2(acc[2], acc[3], inv_sum, inv_sum)
+                n4, n5 = mul_f32x2(acc[4], acc[5], inv_sum, inv_sum)
+                n6, n7 = mul_f32x2(acc[6], acc[7], inv_sum, inv_sum)
+                st_global_v4_u32(
+                    out.iterator + prefix_off,
+                    pack_bf16x2(n0, n1),
+                    pack_bf16x2(n2, n3),
+                    pack_bf16x2(n4, n5),
+                    pack_bf16x2(n6, n7),
+                )
 
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
@@ -654,19 +732,40 @@ class AttnResPrefillTmaSm100:
     def __call__(
         self,
         prefix: cute.Tensor,
+        delta: cute.Tensor,
         bank: cute.Tensor,
         cw: cute.Tensor,
         out_norm_w: cute.Tensor,
         out: cute.Tensor,
+        aux_out: cute.Tensor,
         nvb: Int32,
         eps: Float32,
-        write_prefix: Int32,
+        out_norm_eps: Float32,
+        block_write_idx: Int32,
+        has_delta: Int32,
+        has_out_norm: Int32,
+        has_aux_out: Int32,
         stream: cuda.CUstream,
     ):
         num_tokens = prefix.shape[0]
         if num_tokens > 0:
             grid_x = num_tokens if num_tokens < self.max_ctas else Int32(self.max_ctas)
-            self.kernel(prefix, bank, cw, out_norm_w, out, nvb, eps, write_prefix).launch(
+            self.kernel(
+                prefix,
+                delta,
+                bank,
+                cw,
+                out_norm_w,
+                out,
+                aux_out,
+                nvb,
+                eps,
+                out_norm_eps,
+                block_write_idx,
+                has_delta,
+                has_out_norm,
+                has_aux_out,
+            ).launch(
                 grid=(grid_x, 1, 1),
                 block=(288, 1, 1),
                 stream=stream,
@@ -677,13 +776,19 @@ class AttnResPrefillTmaSm100:
     def kernel(
         self,
         prefix: cute.Tensor,
+        delta: cute.Tensor,
         bank: cute.Tensor,
         cw: cute.Tensor,
         out_norm_w: cute.Tensor,
         out: cute.Tensor,
+        aux_out: cute.Tensor,
         nvb: Int32,
         eps: Float32,
-        write_prefix: Int32,
+        out_norm_eps: Float32,
+        block_write_idx: Int32,
+        has_delta: Int32,
+        has_out_norm: Int32,
+        has_aux_out: Int32,
     ):
         NC: cutlass.Constexpr[int] = self.chunk_rows
         STAGES: cutlass.Constexpr[int] = self.stages
@@ -696,10 +801,12 @@ class AttnResPrefillTmaSm100:
         lane = tid % 32
         num_tokens = prefix.shape[0]
         stride_bm64 = Int64(bank.stride[0])
+        stride_br64 = Int64(bank.stride[1])
 
-        # SMEM plan: v_bufs [STAGES, NC, 7168] + ow_buf [7168] + double-buffered stats + bars.
+        # SMEM plan (~98.4 KiB -> 2 CTAs/SM on B300): v_bufs + delta_bufs + ow_buf + stats + bars.
         smem = _make_smem_allocator()
         v_bufs = _alloc_smem(smem, cutlass.BFloat16, (STAGES, NC, HIDDEN_SIZE), align=128)
+        delta_bufs = _alloc_smem(smem, cutlass.BFloat16, (STAGES, HIDDEN_SIZE), align=128)
         ow_buf = _alloc_smem(smem, cutlass.BFloat16, HIDDEN_SIZE, align=128)
         ws_rms = _alloc_smem(smem, Float32, (STAGES, 8, NC), align=16)
         ws_dot = _alloc_smem(smem, Float32, (STAGES, 8, NC), align=16)
@@ -722,15 +829,16 @@ class AttnResPrefillTmaSm100:
         if wid == 8:
             # --- Producer warp: single elected lane drives 1D TMA ---
             if elect_one_sync() != 0:
-                # Prefetch static output_norm weight once before PDL wait.
-                cute.arch.mbarrier_arrive_and_expect_tx(bar_ow.iterator, Int32(ROW_BYTES))
-                cp_async_bulk_cta(
-                    ow_buf.iterator,
-                    out_norm_w.iterator,
-                    Int32(ROW_BYTES),
-                    bar_ow.iterator,
-                    evict_first=False,
-                )
+                if has_out_norm != Int32(0):
+                    # Prefetch static output_norm weight once before PDL wait.
+                    cute.arch.mbarrier_arrive_and_expect_tx(bar_ow.iterator, Int32(ROW_BYTES))
+                    cp_async_bulk_cta(
+                        ow_buf.iterator,
+                        out_norm_w.iterator,
+                        Int32(ROW_BYTES),
+                        bar_ow.iterator,
+                        evict_first=False,
+                    )
 
                 if cutlass.const_expr(self.use_pdl):
                     cute.arch.griddepcontrol_wait()
@@ -754,8 +862,10 @@ class AttnResPrefillTmaSm100:
                         if gci >= STAGES:
                             mbar_wait_cta(bar_consumed.iterator + slot, phase ^ 1)
 
+                        load_delta = (has_delta != Int32(0)) and ((base_row + an) == total_rows)
+                        extra_rows = Int32(1) if load_delta else Int32(0)
                         cute.arch.mbarrier_arrive_and_expect_tx(
-                            bar_ready.iterator + slot, an * Int32(ROW_BYTES)
+                            bar_ready.iterator + slot, (an + extra_rows) * Int32(ROW_BYTES)
                         )
                         for r in cutlass.range_constexpr(NC):
                             if r < an:
@@ -772,11 +882,19 @@ class AttnResPrefillTmaSm100:
                                 else:
                                     cp_async_bulk_cta(
                                         dst_ptr,
-                                        bank.iterator + bank_tok_base + Int64(row_idx * HIDDEN_SIZE),
+                                        bank.iterator + bank_tok_base + Int64(row_idx) * stride_br64,
                                         Int32(ROW_BYTES),
                                         bar_ready.iterator + slot,
                                         evict_first=self.evict_first,
                                     )
+                        if load_delta:
+                            cp_async_bulk_cta(
+                                delta_bufs.iterator + slot * HIDDEN_SIZE,
+                                delta.iterator + prefix_tok_base,
+                                Int32(ROW_BYTES),
+                                bar_ready.iterator + slot,
+                                evict_first=self.evict_first,
+                            )
                         ci = ci + 1
                         gci = gci + 1
                     tok64 = tok64 + grid_x64
@@ -792,12 +910,13 @@ class AttnResPrefillTmaSm100:
             h2 = (4 + group) * 1024 + ct * 8
             h3 = 6144 + group * 512 + ct * 4
 
-            # Load cw once into packed BF16x2 registers (14 x Uint32).
+            # Load cw once into packed BF16x2 registers (14 x Uint32) when nvb > 0.
             cw_r = cute.make_rmem_tensor(14, Uint32)
-            cw_r[0], cw_r[1], cw_r[2], cw_r[3] = ld_global_nc_v4_u32(cw.iterator + h0)
-            cw_r[4], cw_r[5], cw_r[6], cw_r[7] = ld_global_nc_v4_u32(cw.iterator + h1)
-            cw_r[8], cw_r[9], cw_r[10], cw_r[11] = ld_global_nc_v4_u32(cw.iterator + h2)
-            cw_r[12], cw_r[13] = ld_global_nc_v2_u32(cw.iterator + h3)
+            if nvb > Int32(0):
+                cw_r[0], cw_r[1], cw_r[2], cw_r[3] = ld_global_nc_v4_u32(cw.iterator + h0)
+                cw_r[4], cw_r[5], cw_r[6], cw_r[7] = ld_global_nc_v4_u32(cw.iterator + h1)
+                cw_r[8], cw_r[9], cw_r[10], cw_r[11] = ld_global_nc_v4_u32(cw.iterator + h2)
+                cw_r[12], cw_r[13] = ld_global_nc_v2_u32(cw.iterator + h3)
 
             # Per-thread FP32 accumulator (28 floats) and chunk row buffer (NC x 14 Uint32).
             acc = cute.make_rmem_tensor(28, Float32)
@@ -814,6 +933,7 @@ class AttnResPrefillTmaSm100:
                 run_sum = Float32(0.0)
                 for k in cutlass.range_constexpr(28):
                     acc[k] = Float32(0.0)
+                tok_row_base = Int64(tok) * Int64(HIDDEN_SIZE)
 
                 ci = Int32(0)
                 while ci < num_chunks:
@@ -825,18 +945,7 @@ class AttnResPrefillTmaSm100:
 
                     mbar_wait_cta(bar_ready.iterator + slot, phase)
 
-                    # Pass A: load chunk rows from SMEM into packed BF16x2 registers + score stats.
-                    sq0 = cute.make_rmem_tensor(NC, Float32)
-                    sq1 = cute.make_rmem_tensor(NC, Float32)
-                    dt0 = cute.make_rmem_tensor(NC, Float32)
-                    dt1 = cute.make_rmem_tensor(NC, Float32)
-                    for r in cutlass.range_constexpr(NC):
-                        sq0[r] = Float32(0.0)
-                        sq1[r] = Float32(0.0)
-                        dt0[r] = Float32(0.0)
-                        dt1[r] = Float32(0.0)
-
-                    # Load all active rows in chunk from SMEM first, then unpack cw once per pair.
+                    # Load all active rows in chunk from SMEM into packed BF16x2 registers.
                     for r in cutlass.range_constexpr(NC):
                         if r < an:
                             row_base = (slot * NC + r) * HIDDEN_SIZE
@@ -859,26 +968,73 @@ class AttnResPrefillTmaSm100:
                             rows[r, 12] = w12
                             rows[r, 13] = w13
 
+                    has_prefix_in_chunk = (base_row + an) == total_rows
+                    pr = nvb - base_row
+
+                    # Fused in-place prefix += delta from SMEM delta_bufs (4 temp regs at a time).
+                    if has_prefix_in_chunk and (has_delta != Int32(0)):
+                        d_base = slot * HIDDEN_SIZE
+                        d0, d1, d2, d3 = ld_shared_v4_u32(delta_bufs.iterator + d_base + h0)
+                        for r in cutlass.range_constexpr(NC):
+                            if r == pr:
+                                rows[r, 0] = add_bf16x2(rows[r, 0], d0)
+                                rows[r, 1] = add_bf16x2(rows[r, 1], d1)
+                                rows[r, 2] = add_bf16x2(rows[r, 2], d2)
+                                rows[r, 3] = add_bf16x2(rows[r, 3], d3)
+                                st_global_v4_u32(
+                                    prefix.iterator + tok_row_base + Int64(h0),
+                                    rows[r, 0],
+                                    rows[r, 1],
+                                    rows[r, 2],
+                                    rows[r, 3],
+                                )
+                        d0, d1, d2, d3 = ld_shared_v4_u32(delta_bufs.iterator + d_base + h1)
+                        for r in cutlass.range_constexpr(NC):
+                            if r == pr:
+                                rows[r, 4] = add_bf16x2(rows[r, 4], d0)
+                                rows[r, 5] = add_bf16x2(rows[r, 5], d1)
+                                rows[r, 6] = add_bf16x2(rows[r, 6], d2)
+                                rows[r, 7] = add_bf16x2(rows[r, 7], d3)
+                                st_global_v4_u32(
+                                    prefix.iterator + tok_row_base + Int64(h1),
+                                    rows[r, 4],
+                                    rows[r, 5],
+                                    rows[r, 6],
+                                    rows[r, 7],
+                                )
+                        d0, d1, d2, d3 = ld_shared_v4_u32(delta_bufs.iterator + d_base + h2)
+                        for r in cutlass.range_constexpr(NC):
+                            if r == pr:
+                                rows[r, 8] = add_bf16x2(rows[r, 8], d0)
+                                rows[r, 9] = add_bf16x2(rows[r, 9], d1)
+                                rows[r, 10] = add_bf16x2(rows[r, 10], d2)
+                                rows[r, 11] = add_bf16x2(rows[r, 11], d3)
+                                st_global_v4_u32(
+                                    prefix.iterator + tok_row_base + Int64(h2),
+                                    rows[r, 8],
+                                    rows[r, 9],
+                                    rows[r, 10],
+                                    rows[r, 11],
+                                )
+                        d0, d1 = ld_shared_v2_u32(delta_bufs.iterator + d_base + h3)
+                        for r in cutlass.range_constexpr(NC):
+                            if r == pr:
+                                rows[r, 12] = add_bf16x2(rows[r, 12], d0)
+                                rows[r, 13] = add_bf16x2(rows[r, 13], d1)
+                                st_global_v2_u32(
+                                    prefix.iterator + tok_row_base + Int64(h3),
+                                    rows[r, 12],
+                                    rows[r, 13],
+                                )
+
                     # Immediately release SMEM stage to producer once all warp lanes finished ld.shared.
                     cute.arch.sync_warp()
                     if lane == 0:
                         mbar_arrive_cta(bar_consumed.iterator + slot)
 
-                    # Accumulate sq & dot reusing each unpacked cw pair across all rows in chunk.
-                    for k in cutlass.range_constexpr(14):
-                        q0, q1 = unpack_bf16x2(cw_r[k])
-                        for r in cutlass.range_constexpr(NC):
-                            if r < an:
-                                x0, x1 = unpack_bf16x2(rows[r, k])
-                                sq0[r], sq1[r] = fma_f32x2(x0, x1, x0, x1, sq0[r], sq1[r])
-                                dt0[r], dt1[r] = fma_f32x2(x0, x1, q0, q1, dt0[r], dt1[r])
-
-                    # Fused optional snapshot of prefix (last row of last chunk) to bank[:, nvb, :].
-                    if write_prefix != 0 and (base_row + an) == total_rows:
-                        pr = nvb - base_row
-                        dst_base = (
-                            Int64(tok) * stride_bm64 + Int64(nvb) * Int64(HIDDEN_SIZE)
-                        )
+                    # Fused optional snapshots of updated_prefix to bank[:, block_write_idx, :] & aux_out.
+                    if has_prefix_in_chunk and (block_write_idx >= Int32(0)):
+                        dst_base = Int64(tok) * stride_bm64 + Int64(block_write_idx) * stride_br64
                         for r in cutlass.range_constexpr(NC):
                             if r == pr:
                                 st_global_v4_u32(
@@ -908,162 +1064,287 @@ class AttnResPrefillTmaSm100:
                                     rows[r, 13],
                                 )
 
-                    # Warp + CTA reduction of sq and dot across 8 consumer warps.
-                    for r in cutlass.range_constexpr(NC):
-                        if r < an:
-                            ws = warp_reduce_sum(sq0[r] + sq1[r], 32)
-                            wd = warp_reduce_sum(dt0[r] + dt1[r], 32)
-                            if lane == 0:
-                                ws_rms[slot, wid, r] = ws
-                                ws_dot[slot, wid, r] = wd
+                    if has_prefix_in_chunk and (has_aux_out != Int32(0)):
+                        for r in cutlass.range_constexpr(NC):
+                            if r == pr:
+                                st_global_v4_u32(
+                                    aux_out.iterator + tok_row_base + Int64(h0),
+                                    rows[r, 0],
+                                    rows[r, 1],
+                                    rows[r, 2],
+                                    rows[r, 3],
+                                )
+                                st_global_v4_u32(
+                                    aux_out.iterator + tok_row_base + Int64(h1),
+                                    rows[r, 4],
+                                    rows[r, 5],
+                                    rows[r, 6],
+                                    rows[r, 7],
+                                )
+                                st_global_v4_u32(
+                                    aux_out.iterator + tok_row_base + Int64(h2),
+                                    rows[r, 8],
+                                    rows[r, 9],
+                                    rows[r, 10],
+                                    rows[r, 11],
+                                )
+                                st_global_v2_u32(
+                                    aux_out.iterator + tok_row_base + Int64(h3),
+                                    rows[r, 12],
+                                    rows[r, 13],
+                                )
 
-                    cute.arch.barrier(barrier_id=1, number_of_threads=256)
+                    if nvb > Int32(0):
+                        # Pass A: score stats reusing unpacked cw pairs across all rows in chunk.
+                        sq0 = cute.make_rmem_tensor(NC, Float32)
+                        sq1 = cute.make_rmem_tensor(NC, Float32)
+                        dt0 = cute.make_rmem_tensor(NC, Float32)
+                        dt1 = cute.make_rmem_tensor(NC, Float32)
+                        for r in cutlass.range_constexpr(NC):
+                            sq0[r] = Float32(0.0)
+                            sq1[r] = Float32(0.0)
+                            dt0[r] = Float32(0.0)
+                            dt1[r] = Float32(0.0)
 
-                    # Lanes 0..an-1 tree-reduce across 8 warps and compute logits, then warp broadcast.
-                    lane_logit = Float32(-math.inf)
-                    if lane < an:
-                        trms = (
-                            (ws_rms[slot, 0, lane] + ws_rms[slot, 1, lane])
-                            + (ws_rms[slot, 2, lane] + ws_rms[slot, 3, lane])
-                        ) + (
-                            (ws_rms[slot, 4, lane] + ws_rms[slot, 5, lane])
-                            + (ws_rms[slot, 6, lane] + ws_rms[slot, 7, lane])
-                        )
-                        tdot = (
-                            (ws_dot[slot, 0, lane] + ws_dot[slot, 1, lane])
-                            + (ws_dot[slot, 2, lane] + ws_dot[slot, 3, lane])
-                        ) + (
-                            (ws_dot[slot, 4, lane] + ws_dot[slot, 5, lane])
-                            + (ws_dot[slot, 6, lane] + ws_dot[slot, 7, lane])
-                        )
-                        lane_logit = tdot * rsqrt_f32(trms * Float32(INV_HIDDEN_SIZE) + eps)
+                        for k in cutlass.range_constexpr(14):
+                            q0, q1 = unpack_bf16x2(cw_r[k])
+                            for r in cutlass.range_constexpr(NC):
+                                if r < an:
+                                    x0, x1 = unpack_bf16x2(rows[r, k])
+                                    sq0[r], sq1[r] = fma_f32x2(x0, x1, x0, x1, sq0[r], sq1[r])
+                                    dt0[r], dt1[r] = fma_f32x2(x0, x1, q0, q1, dt0[r], dt1[r])
 
-                    logits = cute.make_rmem_tensor(NC, Float32)
-                    chunk_max = Float32(-math.inf)
-                    for r in cutlass.range_constexpr(NC):
-                        lv = cute.arch.shuffle_sync(lane_logit, Int32(r))
-                        logits[r] = lv
-                        if r < an:
-                            chunk_max = cute.arch.fmax(chunk_max, lv)
-
-                    new_max = chunk_max if ci == 0 else cute.arch.fmax(run_max, chunk_max)
-                    corr = (
-                        Float32(0.0)
-                        if ci == 0
-                        else exp2_f32((run_max - new_max) * Float32(LOG2_E))
-                    )
-
-                    w_chunk = cute.make_rmem_tensor(NC, Float32)
-                    w_sum = Float32(0.0)
-                    for r in cutlass.range_constexpr(NC):
-                        if r < an:
-                            wr = exp2_f32((logits[r] - new_max) * Float32(LOG2_E))
-                            w_chunk[r] = wr
-                            w_sum = w_sum + wr
-                        else:
-                            w_chunk[r] = Float32(0.0)
-
-                    # Pass B: fold chunk rows from registers into acc using packed f32x2 FMAs.
-                    for k in cutlass.range_constexpr(14):
-                        a0, a1 = mul_f32x2(acc[2 * k], acc[2 * k + 1], corr, corr)
+                        # Warp + CTA reduction of sq and dot across 8 consumer warps.
                         for r in cutlass.range_constexpr(NC):
                             if r < an:
-                                x0, x1 = unpack_bf16x2(rows[r, k])
-                                wr = w_chunk[r]
-                                a0, a1 = fma_f32x2(x0, x1, wr, wr, a0, a1)
-                        acc[2 * k] = a0
-                        acc[2 * k + 1] = a1
+                                ws = warp_reduce_sum(sq0[r] + sq1[r], 32)
+                                wd = warp_reduce_sum(dt0[r] + dt1[r], 32)
+                                if lane == 0:
+                                    ws_rms[slot, wid, r] = ws
+                                    ws_dot[slot, wid, r] = wd
 
-                    run_sum = run_sum * corr + w_sum
-                    run_max = new_max
+                        cute.arch.barrier(barrier_id=1, number_of_threads=256)
+
+                        # Lanes 0..an-1 tree-reduce across 8 warps and compute logits, then warp broadcast.
+                        lane_logit = Float32(-math.inf)
+                        if lane < an:
+                            trms = (
+                                (ws_rms[slot, 0, lane] + ws_rms[slot, 1, lane])
+                                + (ws_rms[slot, 2, lane] + ws_rms[slot, 3, lane])
+                            ) + (
+                                (ws_rms[slot, 4, lane] + ws_rms[slot, 5, lane])
+                                + (ws_rms[slot, 6, lane] + ws_rms[slot, 7, lane])
+                            )
+                            tdot = (
+                                (ws_dot[slot, 0, lane] + ws_dot[slot, 1, lane])
+                                + (ws_dot[slot, 2, lane] + ws_dot[slot, 3, lane])
+                            ) + (
+                                (ws_dot[slot, 4, lane] + ws_dot[slot, 5, lane])
+                                + (ws_dot[slot, 6, lane] + ws_dot[slot, 7, lane])
+                            )
+                            lane_logit = tdot * rsqrt_f32(trms * Float32(INV_HIDDEN_SIZE) + eps)
+
+                        logits = cute.make_rmem_tensor(NC, Float32)
+                        chunk_max = Float32(-math.inf)
+                        for r in cutlass.range_constexpr(NC):
+                            lv = cute.arch.shuffle_sync(lane_logit, Int32(r))
+                            logits[r] = lv
+                            if r < an:
+                                chunk_max = cute.arch.fmax(chunk_max, lv)
+
+                        new_max = chunk_max if ci == 0 else cute.arch.fmax(run_max, chunk_max)
+                        corr = (
+                            Float32(0.0)
+                            if ci == 0
+                            else exp2_f32((run_max - new_max) * Float32(LOG2_E))
+                        )
+
+                        w_chunk = cute.make_rmem_tensor(NC, Float32)
+                        w_sum = Float32(0.0)
+                        for r in cutlass.range_constexpr(NC):
+                            if r < an:
+                                wr = exp2_f32((logits[r] - new_max) * Float32(LOG2_E))
+                                w_chunk[r] = wr
+                                w_sum = w_sum + wr
+                            else:
+                                w_chunk[r] = Float32(0.0)
+
+                        # Pass B: fold chunk rows from registers into acc using packed f32x2 FMAs.
+                        for k in cutlass.range_constexpr(14):
+                            a0, a1 = mul_f32x2(acc[2 * k], acc[2 * k + 1], corr, corr)
+                            for r in cutlass.range_constexpr(NC):
+                                if r < an:
+                                    x0, x1 = unpack_bf16x2(rows[r, k])
+                                    wr = w_chunk[r]
+                                    a0, a1 = fma_f32x2(x0, x1, wr, wr, a0, a1)
+                            acc[2 * k] = a0
+                            acc[2 * k + 1] = a1
+
+                        run_sum = run_sum * corr + w_sum
+                        run_max = new_max
+                    else:
+                        # nvb == 0: softmax weight on updated_prefix (rows[0]) is identically 1.0.
+                        if has_out_norm != Int32(0):
+                            for k in cutlass.range_constexpr(14):
+                                acc[2 * k], acc[2 * k + 1] = unpack_bf16x2(rows[0, k])
+                            run_sum = Float32(1.0)
+                        else:
+                            st_global_v4_u32(
+                                out.iterator + tok_row_base + Int64(h0),
+                                rows[0, 0],
+                                rows[0, 1],
+                                rows[0, 2],
+                                rows[0, 3],
+                            )
+                            st_global_v4_u32(
+                                out.iterator + tok_row_base + Int64(h1),
+                                rows[0, 4],
+                                rows[0, 5],
+                                rows[0, 6],
+                                rows[0, 7],
+                            )
+                            st_global_v4_u32(
+                                out.iterator + tok_row_base + Int64(h2),
+                                rows[0, 8],
+                                rows[0, 9],
+                                rows[0, 10],
+                                rows[0, 11],
+                            )
+                            st_global_v2_u32(
+                                out.iterator + tok_row_base + Int64(h3),
+                                rows[0, 12],
+                                rows[0, 13],
+                            )
+
                     ci = ci + 1
                     gci = gci + 1
 
-                # --- Epilogue: fused output RMSNorm + bf16x2 weight mul + coalesced store ---
-                if tok_iter == 0:
-                    mbar_wait_cta(bar_ow.iterator, Int32(0))
+                # --- Epilogue: optional output RMSNorm or direct bf16(mixed) store ---
+                if has_out_norm != Int32(0):
+                    if tok_iter == Int32(0):
+                        mbar_wait_cta(bar_ow.iterator, Int32(0))
 
-                as0 = Float32(0.0)
-                as1 = Float32(0.0)
-                for k in cutlass.range_constexpr(14):
-                    as0, as1 = fma_f32x2(
-                        acc[2 * k], acc[2 * k + 1], acc[2 * k], acc[2 * k + 1], as0, as1
+                    as0 = Float32(0.0)
+                    as1 = Float32(0.0)
+                    for k in cutlass.range_constexpr(14):
+                        as0, as1 = fma_f32x2(
+                            acc[2 * k], acc[2 * k + 1], acc[2 * k], acc[2 * k + 1], as0, as1
+                        )
+                    warp_sq = warp_reduce_sum(as0 + as1, 32)
+                    tok_par = tok_iter & 1
+                    if lane == 0:
+                        ws_ssq[tok_par, wid] = warp_sq
+
+                    cute.arch.barrier(barrier_id=1, number_of_threads=256)
+
+                    total_sq = Float32(0.0)
+                    if lane == 0:
+                        total_sq = (
+                            (ws_ssq[tok_par, 0] + ws_ssq[tok_par, 1])
+                            + (ws_ssq[tok_par, 2] + ws_ssq[tok_par, 3])
+                        ) + (
+                            (ws_ssq[tok_par, 4] + ws_ssq[tok_par, 5])
+                            + (ws_ssq[tok_par, 6] + ws_ssq[tok_par, 7])
+                        )
+                    total_sq = cute.arch.shuffle_sync(total_sq, Int32(0))
+                    out_scale = rsqrt_f32(
+                        total_sq * Float32(INV_HIDDEN_SIZE) + out_norm_eps * run_sum * run_sum
                     )
-                warp_sq = warp_reduce_sum(as0 + as1, 32)
-                tok_par = tok_iter & 1
-                if lane == 0:
-                    ws_ssq[tok_par, wid] = warp_sq
 
-                cute.arch.barrier(barrier_id=1, number_of_threads=256)
+                    ow0, ow1, ow2, ow3 = ld_shared_v4_u32(ow_buf.iterator + h0)
+                    ow4, ow5, ow6, ow7 = ld_shared_v4_u32(ow_buf.iterator + h1)
+                    ow8, ow9, ow10, ow11 = ld_shared_v4_u32(ow_buf.iterator + h2)
+                    ow12, ow13 = ld_shared_v2_u32(ow_buf.iterator + h3)
 
-                total_sq = Float32(0.0)
-                if lane == 0:
-                    total_sq = (
-                        (ws_ssq[tok_par, 0] + ws_ssq[tok_par, 1])
-                        + (ws_ssq[tok_par, 2] + ws_ssq[tok_par, 3])
-                    ) + (
-                        (ws_ssq[tok_par, 4] + ws_ssq[tok_par, 5])
-                        + (ws_ssq[tok_par, 6] + ws_ssq[tok_par, 7])
+                    n0, n1 = mul_f32x2(acc[0], acc[1], out_scale, out_scale)
+                    n2, n3 = mul_f32x2(acc[2], acc[3], out_scale, out_scale)
+                    n4, n5 = mul_f32x2(acc[4], acc[5], out_scale, out_scale)
+                    n6, n7 = mul_f32x2(acc[6], acc[7], out_scale, out_scale)
+                    st_global_v4_u32(
+                        out.iterator + tok_row_base + Int64(h0),
+                        pack_bf16x2_mul(n0, n1, ow0),
+                        pack_bf16x2_mul(n2, n3, ow1),
+                        pack_bf16x2_mul(n4, n5, ow2),
+                        pack_bf16x2_mul(n6, n7, ow3),
                     )
-                total_sq = cute.arch.shuffle_sync(total_sq, Int32(0))
-                out_scale = rsqrt_f32(
-                    total_sq * Float32(INV_HIDDEN_SIZE) + eps * run_sum * run_sum
-                )
 
-                ow0, ow1, ow2, ow3 = ld_shared_v4_u32(ow_buf.iterator + h0)
-                ow4, ow5, ow6, ow7 = ld_shared_v4_u32(ow_buf.iterator + h1)
-                ow8, ow9, ow10, ow11 = ld_shared_v4_u32(ow_buf.iterator + h2)
-                ow12, ow13 = ld_shared_v2_u32(ow_buf.iterator + h3)
+                    n0, n1 = mul_f32x2(acc[8], acc[9], out_scale, out_scale)
+                    n2, n3 = mul_f32x2(acc[10], acc[11], out_scale, out_scale)
+                    n4, n5 = mul_f32x2(acc[12], acc[13], out_scale, out_scale)
+                    n6, n7 = mul_f32x2(acc[14], acc[15], out_scale, out_scale)
+                    st_global_v4_u32(
+                        out.iterator + tok_row_base + Int64(h1),
+                        pack_bf16x2_mul(n0, n1, ow4),
+                        pack_bf16x2_mul(n2, n3, ow5),
+                        pack_bf16x2_mul(n4, n5, ow6),
+                        pack_bf16x2_mul(n6, n7, ow7),
+                    )
 
-                out_tok_base = Int64(tok) * Int64(HIDDEN_SIZE)
+                    n0, n1 = mul_f32x2(acc[16], acc[17], out_scale, out_scale)
+                    n2, n3 = mul_f32x2(acc[18], acc[19], out_scale, out_scale)
+                    n4, n5 = mul_f32x2(acc[20], acc[21], out_scale, out_scale)
+                    n6, n7 = mul_f32x2(acc[22], acc[23], out_scale, out_scale)
+                    st_global_v4_u32(
+                        out.iterator + tok_row_base + Int64(h2),
+                        pack_bf16x2_mul(n0, n1, ow8),
+                        pack_bf16x2_mul(n2, n3, ow9),
+                        pack_bf16x2_mul(n4, n5, ow10),
+                        pack_bf16x2_mul(n6, n7, ow11),
+                    )
 
-                # Slice 0
-                n0, n1 = mul_f32x2(acc[0], acc[1], out_scale, out_scale)
-                n2, n3 = mul_f32x2(acc[2], acc[3], out_scale, out_scale)
-                n4, n5 = mul_f32x2(acc[4], acc[5], out_scale, out_scale)
-                n6, n7 = mul_f32x2(acc[6], acc[7], out_scale, out_scale)
-                st_global_v4_u32(
-                    out.iterator + out_tok_base + Int64(h0),
-                    pack_bf16x2_mul(n0, n1, ow0),
-                    pack_bf16x2_mul(n2, n3, ow1),
-                    pack_bf16x2_mul(n4, n5, ow2),
-                    pack_bf16x2_mul(n6, n7, ow3),
-                )
+                    n0, n1 = mul_f32x2(acc[24], acc[25], out_scale, out_scale)
+                    n2, n3 = mul_f32x2(acc[26], acc[27], out_scale, out_scale)
+                    st_global_v2_u32(
+                        out.iterator + tok_row_base + Int64(h3),
+                        pack_bf16x2_mul(n0, n1, ow12),
+                        pack_bf16x2_mul(n2, n3, ow13),
+                    )
+                else:
+                    if nvb > Int32(0):
+                        inv_sum = Float32(1.0) / run_sum
+                        n0, n1 = mul_f32x2(acc[0], acc[1], inv_sum, inv_sum)
+                        n2, n3 = mul_f32x2(acc[2], acc[3], inv_sum, inv_sum)
+                        n4, n5 = mul_f32x2(acc[4], acc[5], inv_sum, inv_sum)
+                        n6, n7 = mul_f32x2(acc[6], acc[7], inv_sum, inv_sum)
+                        st_global_v4_u32(
+                            out.iterator + tok_row_base + Int64(h0),
+                            pack_bf16x2(n0, n1),
+                            pack_bf16x2(n2, n3),
+                            pack_bf16x2(n4, n5),
+                            pack_bf16x2(n6, n7),
+                        )
 
-                # Slice 1
-                n0, n1 = mul_f32x2(acc[8], acc[9], out_scale, out_scale)
-                n2, n3 = mul_f32x2(acc[10], acc[11], out_scale, out_scale)
-                n4, n5 = mul_f32x2(acc[12], acc[13], out_scale, out_scale)
-                n6, n7 = mul_f32x2(acc[14], acc[15], out_scale, out_scale)
-                st_global_v4_u32(
-                    out.iterator + out_tok_base + Int64(h1),
-                    pack_bf16x2_mul(n0, n1, ow4),
-                    pack_bf16x2_mul(n2, n3, ow5),
-                    pack_bf16x2_mul(n4, n5, ow6),
-                    pack_bf16x2_mul(n6, n7, ow7),
-                )
+                        n0, n1 = mul_f32x2(acc[8], acc[9], inv_sum, inv_sum)
+                        n2, n3 = mul_f32x2(acc[10], acc[11], inv_sum, inv_sum)
+                        n4, n5 = mul_f32x2(acc[12], acc[13], inv_sum, inv_sum)
+                        n6, n7 = mul_f32x2(acc[14], acc[15], inv_sum, inv_sum)
+                        st_global_v4_u32(
+                            out.iterator + tok_row_base + Int64(h1),
+                            pack_bf16x2(n0, n1),
+                            pack_bf16x2(n2, n3),
+                            pack_bf16x2(n4, n5),
+                            pack_bf16x2(n6, n7),
+                        )
 
-                # Slice 2
-                n0, n1 = mul_f32x2(acc[16], acc[17], out_scale, out_scale)
-                n2, n3 = mul_f32x2(acc[18], acc[19], out_scale, out_scale)
-                n4, n5 = mul_f32x2(acc[20], acc[21], out_scale, out_scale)
-                n6, n7 = mul_f32x2(acc[22], acc[23], out_scale, out_scale)
-                st_global_v4_u32(
-                    out.iterator + out_tok_base + Int64(h2),
-                    pack_bf16x2_mul(n0, n1, ow8),
-                    pack_bf16x2_mul(n2, n3, ow9),
-                    pack_bf16x2_mul(n4, n5, ow10),
-                    pack_bf16x2_mul(n6, n7, ow11),
-                )
+                        n0, n1 = mul_f32x2(acc[16], acc[17], inv_sum, inv_sum)
+                        n2, n3 = mul_f32x2(acc[18], acc[19], inv_sum, inv_sum)
+                        n4, n5 = mul_f32x2(acc[20], acc[21], inv_sum, inv_sum)
+                        n6, n7 = mul_f32x2(acc[22], acc[23], inv_sum, inv_sum)
+                        st_global_v4_u32(
+                            out.iterator + tok_row_base + Int64(h2),
+                            pack_bf16x2(n0, n1),
+                            pack_bf16x2(n2, n3),
+                            pack_bf16x2(n4, n5),
+                            pack_bf16x2(n6, n7),
+                        )
 
-                # Slice 3 (half-tile: 4 BF16 elems = 2 Uint32)
-                n0, n1 = mul_f32x2(acc[24], acc[25], out_scale, out_scale)
-                n2, n3 = mul_f32x2(acc[26], acc[27], out_scale, out_scale)
-                st_global_v2_u32(
-                    out.iterator + out_tok_base + Int64(h3),
-                    pack_bf16x2_mul(n0, n1, ow12),
-                    pack_bf16x2_mul(n2, n3, ow13),
-                )
+                        n0, n1 = mul_f32x2(acc[24], acc[25], inv_sum, inv_sum)
+                        n2, n3 = mul_f32x2(acc[26], acc[27], inv_sum, inv_sum)
+                        st_global_v2_u32(
+                            out.iterator + tok_row_base + Int64(h3),
+                            pack_bf16x2(n0, n1),
+                            pack_bf16x2(n2, n3),
+                        )
 
                 tok = tok + grid_x64
                 tok_iter = tok_iter + 1
@@ -1087,20 +1368,40 @@ class AttnResDynamicSm100:
     def __call__(
         self,
         prefix: cute.Tensor,
+        delta: cute.Tensor,
         bank: cute.Tensor,
         cw: cute.Tensor,
         out_norm_w: cute.Tensor,
         out: cute.Tensor,
+        aux_out: cute.Tensor,
         nvb: Int32,
         eps: Float32,
-        write_prefix: Int32,
+        out_norm_eps: Float32,
+        block_write_idx: Int32,
+        has_delta: Int32,
+        has_out_norm: Int32,
+        has_aux_out: Int32,
         stream: cuda.CUstream,
     ):
         num_tokens = Int32(prefix.shape[0])
         hidden_size = Int32(prefix.shape[1])
         if num_tokens > Int32(0) and hidden_size > Int32(0):
             self.kernel(
-                prefix, bank, cw, out_norm_w, out, nvb, eps, write_prefix, hidden_size
+                prefix,
+                delta,
+                bank,
+                cw,
+                out_norm_w,
+                out,
+                aux_out,
+                nvb,
+                eps,
+                out_norm_eps,
+                block_write_idx,
+                has_delta,
+                has_out_norm,
+                has_aux_out,
+                hidden_size,
             ).launch(
                 grid=(num_tokens, 1, 1),
                 block=(self.threads, 1, 1),
@@ -1112,13 +1413,19 @@ class AttnResDynamicSm100:
     def kernel(
         self,
         prefix: cute.Tensor,
+        delta: cute.Tensor,
         bank: cute.Tensor,
         cw: cute.Tensor,
         out_norm_w: cute.Tensor,
         out: cute.Tensor,
+        aux_out: cute.Tensor,
         nvb: Int32,
         eps: Float32,
-        write_prefix: Int32,
+        out_norm_eps: Float32,
+        block_write_idx: Int32,
+        has_delta: Int32,
+        has_out_norm: Int32,
+        has_aux_out: Int32,
         hidden_size: Int32,
     ):
         if cutlass.const_expr(self.use_pdl):
@@ -1137,217 +1444,341 @@ class AttnResDynamicSm100:
 
         h_bytes = Int64(hidden_size) * Int64(2)
         bank_tok_bytes = Int64(tok) * Int64(bank.stride[0]) * Int64(2)
+        bank_row_bytes = Int64(bank.stride[1]) * Int64(2)
         tok_row_bytes = Int64(tok) * h_bytes
 
         prefix_tok_addr = ptr_to_i64(prefix.iterator) + tok_row_bytes
+        delta_tok_addr = ptr_to_i64(delta.iterator) + tok_row_bytes
         bank_tok_addr = ptr_to_i64(bank.iterator) + bank_tok_bytes
         cw_base_addr = ptr_to_i64(cw.iterator)
         ow_base_addr = ptr_to_i64(out_norm_w.iterator)
         out_tok_addr = ptr_to_i64(out.iterator) + tok_row_bytes
+        aux_tok_addr = ptr_to_i64(aux_out.iterator) + tok_row_bytes
 
         inv_h = Float32(1.0) / Float32(hidden_size)
         h_i64 = Int64(hidden_size)
         stride_elems = Int64(self.threads * 8)
 
-        # Pass 1: score every source row r in 0..nvb (and optional prefix snapshot when r == nvb).
-        r = Int32(0)
-        while r <= nvb:
-            row_addr = (
-                prefix_tok_addr
-                if r == nvb
-                else (bank_tok_addr + Int64(r) * h_bytes)
-            )
-            sq0 = Float32(0.0)
-            sq1 = Float32(0.0)
-            dt0 = Float32(0.0)
-            dt1 = Float32(0.0)
-
+        # Pass 0: in-place prefix += delta and optional bank/aux_out snapshots before AttnRes.
+        if (has_delta != Int32(0)) or (block_write_idx >= Int32(0)) or (has_aux_out != Int32(0)):
             col = Int64(tid) * Int64(8)
             while col < h_i64:
                 col_bytes = col * Int64(2)
-                w0, w1, w2, w3 = load_u32x4_addr(row_addr + col_bytes, policy="cg")
-                if (r == nvb) and (write_prefix != Int32(0)):
+                p0, p1, p2, p3 = load_u32x4_addr(prefix_tok_addr + col_bytes, policy="cg")
+                if has_delta != Int32(0):
+                    d0, d1, d2, d3 = load_u32x4_addr(delta_tok_addr + col_bytes, policy="cg")
+                    p0 = add_bf16x2(p0, d0)
+                    p1 = add_bf16x2(p1, d1)
+                    p2 = add_bf16x2(p2, d2)
+                    p3 = add_bf16x2(p3, d3)
+                    store_u32x4_addr(prefix_tok_addr + col_bytes, (p0, p1, p2, p3))
+                if block_write_idx >= Int32(0):
                     store_u32x4_addr(
-                        bank_tok_addr + Int64(nvb) * h_bytes + col_bytes,
-                        (w0, w1, w2, w3),
+                        bank_tok_addr + Int64(block_write_idx) * bank_row_bytes + col_bytes,
+                        (p0, p1, p2, p3),
                     )
-                c0, c1, c2, c3 = load_u32x4_addr(cw_base_addr + col_bytes, policy="nc")
-                x0, x1 = unpack_bf16x2(w0)
-                q0, q1 = unpack_bf16x2(c0)
-                sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
-                dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
-
-                x0, x1 = unpack_bf16x2(w1)
-                q0, q1 = unpack_bf16x2(c1)
-                sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
-                dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
-
-                x0, x1 = unpack_bf16x2(w2)
-                q0, q1 = unpack_bf16x2(c2)
-                sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
-                dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
-
-                x0, x1 = unpack_bf16x2(w3)
-                q0, q1 = unpack_bf16x2(c3)
-                sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
-                dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
-
+                if has_aux_out != Int32(0):
+                    store_u32x4_addr(aux_tok_addr + col_bytes, (p0, p1, p2, p3))
                 col = col + stride_elems
-
-            ws = warp_reduce_sum(sq0 + sq1, 32)
-            wd = warp_reduce_sum(dt0 + dt1, 32)
-            if lane == Int32(0):
-                s_wsq[wid] = ws
-                s_wdot[wid] = wd
             cute.arch.sync_threads()
 
-            if tid == Int32(0):
-                tsq = (
-                    (s_wsq[0] + s_wsq[1]) + (s_wsq[2] + s_wsq[3])
-                ) + (
-                    (s_wsq[4] + s_wsq[5]) + (s_wsq[6] + s_wsq[7])
-                )
-                tdot = (
-                    (s_wdot[0] + s_wdot[1]) + (s_wdot[2] + s_wdot[3])
-                ) + (
-                    (s_wdot[4] + s_wdot[5]) + (s_wdot[6] + s_wdot[7])
-                )
-                s_weights[r] = tdot * rsqrt_f32(tsq * inv_h + eps)
-            cute.arch.sync_threads()
-            r = r + Int32(1)
+        if nvb == Int32(0):
+            # Softmax over single source (updated_prefix) has weight 1.0.
+            if has_out_norm == Int32(0):
+                col = Int64(tid) * Int64(8)
+                while col < h_i64:
+                    col_bytes = col * Int64(2)
+                    p0, p1, p2, p3 = load_u32x4_addr(prefix_tok_addr + col_bytes, policy="cg")
+                    store_u32x4_addr(out_tok_addr + col_bytes, (p0, p1, p2, p3))
+                    col = col + stride_elems
+            else:
+                as0 = Float32(0.0)
+                as1 = Float32(0.0)
+                col = Int64(tid) * Int64(8)
+                while col < h_i64:
+                    col_bytes = col * Int64(2)
+                    w0, w1, w2, w3 = load_u32x4_addr(prefix_tok_addr + col_bytes, policy="cg")
+                    x0, x1 = unpack_bf16x2(w0)
+                    as0, as1 = fma_f32x2(x0, x1, x0, x1, as0, as1)
+                    x0, x1 = unpack_bf16x2(w1)
+                    as0, as1 = fma_f32x2(x0, x1, x0, x1, as0, as1)
+                    x0, x1 = unpack_bf16x2(w2)
+                    as0, as1 = fma_f32x2(x0, x1, x0, x1, as0, as1)
+                    x0, x1 = unpack_bf16x2(w3)
+                    as0, as1 = fma_f32x2(x0, x1, x0, x1, as0, as1)
+                    col = col + stride_elems
 
-        # Softmax over 0..nvb into normalized probabilities s_weights[0..nvb].
-        if tid == Int32(0):
-            max_s = s_weights[0]
-            k = Int32(1)
-            while k <= nvb:
-                max_s = cute.arch.fmax(max_s, s_weights[k])
-                k = k + Int32(1)
-            sum_e = Float32(0.0)
-            k = Int32(0)
-            while k <= nvb:
-                ev = exp2_f32((s_weights[k] - max_s) * Float32(LOG2_E))
-                s_weights[k] = ev
-                sum_e = sum_e + ev
-                k = k + Int32(1)
-            inv_sum = Float32(1.0) / sum_e
-            k = Int32(0)
-            while k <= nvb:
-                s_weights[k] = s_weights[k] * inv_sum
-                k = k + Int32(1)
-        cute.arch.sync_threads()
+                w_as = warp_reduce_sum(as0 + as1, 32)
+                if lane == Int32(0):
+                    s_wsq[wid] = w_as
+                cute.arch.sync_threads()
 
-        # Pass 2: compute mixed vector and sum-of-squares across H.
-        acc = cute.make_rmem_tensor(8, Float32)
-        for i in cutlass.range_constexpr(8):
-            acc[i] = Float32(0.0)
-        as0 = Float32(0.0)
-        as1 = Float32(0.0)
+                if tid == Int32(0):
+                    tot_as = (
+                        (s_wsq[0] + s_wsq[1]) + (s_wsq[2] + s_wsq[3])
+                    ) + (
+                        (s_wsq[4] + s_wsq[5]) + (s_wsq[6] + s_wsq[7])
+                    )
+                    s_scalar[0] = rsqrt_f32(tot_as * inv_h + out_norm_eps)
+                cute.arch.sync_threads()
+                out_scale = s_scalar[0]
 
-        col = Int64(tid) * Int64(8)
-        while col < h_i64:
-            col_bytes = col * Int64(2)
-            for i in cutlass.range_constexpr(8):
-                acc[i] = Float32(0.0)
-            rr = Int32(0)
-            while rr <= nvb:
-                wr = s_weights[rr]
+                col = Int64(tid) * Int64(8)
+                while col < h_i64:
+                    col_bytes = col * Int64(2)
+                    w0, w1, w2, w3 = load_u32x4_addr(prefix_tok_addr + col_bytes, policy="cg")
+                    ow0, ow1, ow2, ow3 = load_u32x4_addr(ow_base_addr + col_bytes, policy="nc")
+                    x0, x1 = unpack_bf16x2(w0)
+                    n0, n1 = mul_f32x2(x0, x1, out_scale, out_scale)
+                    x0, x1 = unpack_bf16x2(w1)
+                    n2, n3 = mul_f32x2(x0, x1, out_scale, out_scale)
+                    x0, x1 = unpack_bf16x2(w2)
+                    n4, n5 = mul_f32x2(x0, x1, out_scale, out_scale)
+                    x0, x1 = unpack_bf16x2(w3)
+                    n6, n7 = mul_f32x2(x0, x1, out_scale, out_scale)
+                    store_u32x4_addr(
+                        out_tok_addr + col_bytes,
+                        (
+                            pack_bf16x2_mul(n0, n1, ow0),
+                            pack_bf16x2_mul(n2, n3, ow1),
+                            pack_bf16x2_mul(n4, n5, ow2),
+                            pack_bf16x2_mul(n6, n7, ow3),
+                        ),
+                    )
+                    col = col + stride_elems
+        else:
+            # Pass 1: score every source row r in 0..nvb.
+            r = Int32(0)
+            while r <= nvb:
                 row_addr = (
                     prefix_tok_addr
-                    if rr == nvb
-                    else (bank_tok_addr + Int64(rr) * h_bytes)
+                    if r == nvb
+                    else (bank_tok_addr + Int64(r) * bank_row_bytes)
                 )
-                w0, w1, w2, w3 = load_u32x4_addr(row_addr + col_bytes, policy="cg")
-                x0, x1 = unpack_bf16x2(w0)
-                acc[0], acc[1] = fma_f32x2(x0, x1, wr, wr, acc[0], acc[1])
-                x0, x1 = unpack_bf16x2(w1)
-                acc[2], acc[3] = fma_f32x2(x0, x1, wr, wr, acc[2], acc[3])
-                x0, x1 = unpack_bf16x2(w2)
-                acc[4], acc[5] = fma_f32x2(x0, x1, wr, wr, acc[4], acc[5])
-                x0, x1 = unpack_bf16x2(w3)
-                acc[6], acc[7] = fma_f32x2(x0, x1, wr, wr, acc[6], acc[7])
-                rr = rr + Int32(1)
+                sq0 = Float32(0.0)
+                sq1 = Float32(0.0)
+                dt0 = Float32(0.0)
+                dt1 = Float32(0.0)
 
-            for j in cutlass.range_constexpr(4):
-                as0, as1 = fma_f32x2(
-                    acc[2 * j], acc[2 * j + 1], acc[2 * j], acc[2 * j + 1], as0, as1
-                )
-            col = col + stride_elems
-
-        w_as = warp_reduce_sum(as0 + as1, 32)
-        if lane == Int32(0):
-            s_wsq[wid] = w_as
-        cute.arch.sync_threads()
-
-        if tid == Int32(0):
-            tot_as = (
-                (s_wsq[0] + s_wsq[1]) + (s_wsq[2] + s_wsq[3])
-            ) + (
-                (s_wsq[4] + s_wsq[5]) + (s_wsq[6] + s_wsq[7])
-            )
-            s_scalar[0] = rsqrt_f32(tot_as * inv_h + eps)
-        cute.arch.sync_threads()
-        out_scale = s_scalar[0]
-
-        # Pass 3: output RMSNorm * out_norm_w & store (skip re-mix when H <= stride_elems).
-        if h_i64 <= stride_elems:
-            col = Int64(tid) * Int64(8)
-            if col < h_i64:
-                col_bytes = col * Int64(2)
-                ow0, ow1, ow2, ow3 = load_u32x4_addr(ow_base_addr + col_bytes, policy="nc")
-                n0, n1 = mul_f32x2(acc[0], acc[1], out_scale, out_scale)
-                n2, n3 = mul_f32x2(acc[2], acc[3], out_scale, out_scale)
-                n4, n5 = mul_f32x2(acc[4], acc[5], out_scale, out_scale)
-                n6, n7 = mul_f32x2(acc[6], acc[7], out_scale, out_scale)
-                store_u32x4_addr(
-                    out_tok_addr + col_bytes,
-                    (
-                        pack_bf16x2_mul(n0, n1, ow0),
-                        pack_bf16x2_mul(n2, n3, ow1),
-                        pack_bf16x2_mul(n4, n5, ow2),
-                        pack_bf16x2_mul(n6, n7, ow3),
-                    ),
-                )
-        else:
-            col = Int64(tid) * Int64(8)
-            while col < h_i64:
-                col_bytes = col * Int64(2)
-                for i in cutlass.range_constexpr(8):
-                    acc[i] = Float32(0.0)
-                rr = Int32(0)
-                while rr <= nvb:
-                    wr = s_weights[rr]
-                    row_addr = (
-                        prefix_tok_addr
-                        if rr == nvb
-                        else (bank_tok_addr + Int64(rr) * h_bytes)
-                    )
+                col = Int64(tid) * Int64(8)
+                while col < h_i64:
+                    col_bytes = col * Int64(2)
                     w0, w1, w2, w3 = load_u32x4_addr(row_addr + col_bytes, policy="cg")
+                    c0, c1, c2, c3 = load_u32x4_addr(cw_base_addr + col_bytes, policy="nc")
                     x0, x1 = unpack_bf16x2(w0)
-                    acc[0], acc[1] = fma_f32x2(x0, x1, wr, wr, acc[0], acc[1])
-                    x0, x1 = unpack_bf16x2(w1)
-                    acc[2], acc[3] = fma_f32x2(x0, x1, wr, wr, acc[2], acc[3])
-                    x0, x1 = unpack_bf16x2(w2)
-                    acc[4], acc[5] = fma_f32x2(x0, x1, wr, wr, acc[4], acc[5])
-                    x0, x1 = unpack_bf16x2(w3)
-                    acc[6], acc[7] = fma_f32x2(x0, x1, wr, wr, acc[6], acc[7])
-                    rr = rr + Int32(1)
+                    q0, q1 = unpack_bf16x2(c0)
+                    sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
+                    dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
 
-                ow0, ow1, ow2, ow3 = load_u32x4_addr(ow_base_addr + col_bytes, policy="nc")
-                n0, n1 = mul_f32x2(acc[0], acc[1], out_scale, out_scale)
-                n2, n3 = mul_f32x2(acc[2], acc[3], out_scale, out_scale)
-                n4, n5 = mul_f32x2(acc[4], acc[5], out_scale, out_scale)
-                n6, n7 = mul_f32x2(acc[6], acc[7], out_scale, out_scale)
-                store_u32x4_addr(
-                    out_tok_addr + col_bytes,
-                    (
-                        pack_bf16x2_mul(n0, n1, ow0),
-                        pack_bf16x2_mul(n2, n3, ow1),
-                        pack_bf16x2_mul(n4, n5, ow2),
-                        pack_bf16x2_mul(n6, n7, ow3),
-                    ),
-                )
-                col = col + stride_elems
+                    x0, x1 = unpack_bf16x2(w1)
+                    q0, q1 = unpack_bf16x2(c1)
+                    sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
+                    dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
+
+                    x0, x1 = unpack_bf16x2(w2)
+                    q0, q1 = unpack_bf16x2(c2)
+                    sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
+                    dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
+
+                    x0, x1 = unpack_bf16x2(w3)
+                    q0, q1 = unpack_bf16x2(c3)
+                    sq0, sq1 = fma_f32x2(x0, x1, x0, x1, sq0, sq1)
+                    dt0, dt1 = fma_f32x2(x0, x1, q0, q1, dt0, dt1)
+
+                    col = col + stride_elems
+
+                ws = warp_reduce_sum(sq0 + sq1, 32)
+                wd = warp_reduce_sum(dt0 + dt1, 32)
+                if lane == Int32(0):
+                    s_wsq[wid] = ws
+                    s_wdot[wid] = wd
+                cute.arch.sync_threads()
+
+                if tid == Int32(0):
+                    tsq = (
+                        (s_wsq[0] + s_wsq[1]) + (s_wsq[2] + s_wsq[3])
+                    ) + (
+                        (s_wsq[4] + s_wsq[5]) + (s_wsq[6] + s_wsq[7])
+                    )
+                    tdot = (
+                        (s_wdot[0] + s_wdot[1]) + (s_wdot[2] + s_wdot[3])
+                    ) + (
+                        (s_wdot[4] + s_wdot[5]) + (s_wdot[6] + s_wdot[7])
+                    )
+                    s_weights[r] = tdot * rsqrt_f32(tsq * inv_h + eps)
+                cute.arch.sync_threads()
+                r = r + Int32(1)
+
+            # Softmax over 0..nvb into normalized probabilities s_weights[0..nvb].
+            if tid == Int32(0):
+                max_s = s_weights[0]
+                k = Int32(1)
+                while k <= nvb:
+                    max_s = cute.arch.fmax(max_s, s_weights[k])
+                    k = k + Int32(1)
+                sum_e = Float32(0.0)
+                k = Int32(0)
+                while k <= nvb:
+                    ev = exp2_f32((s_weights[k] - max_s) * Float32(LOG2_E))
+                    s_weights[k] = ev
+                    sum_e = sum_e + ev
+                    k = k + Int32(1)
+                inv_sum = Float32(1.0) / sum_e
+                k = Int32(0)
+                while k <= nvb:
+                    s_weights[k] = s_weights[k] * inv_sum
+                    k = k + Int32(1)
+            cute.arch.sync_threads()
+
+            acc = cute.make_rmem_tensor(8, Float32)
+            for i in cutlass.range_constexpr(8):
+                acc[i] = Float32(0.0)
+
+            if has_out_norm == Int32(0):
+                # Direct single-pass weighted mix -> bf16 store (skip output RMSNorm).
+                col = Int64(tid) * Int64(8)
+                while col < h_i64:
+                    col_bytes = col * Int64(2)
+                    for i in cutlass.range_constexpr(8):
+                        acc[i] = Float32(0.0)
+                    rr = Int32(0)
+                    while rr <= nvb:
+                        wr = s_weights[rr]
+                        row_addr = (
+                            prefix_tok_addr
+                            if rr == nvb
+                            else (bank_tok_addr + Int64(rr) * bank_row_bytes)
+                        )
+                        w0, w1, w2, w3 = load_u32x4_addr(row_addr + col_bytes, policy="cg")
+                        x0, x1 = unpack_bf16x2(w0)
+                        acc[0], acc[1] = fma_f32x2(x0, x1, wr, wr, acc[0], acc[1])
+                        x0, x1 = unpack_bf16x2(w1)
+                        acc[2], acc[3] = fma_f32x2(x0, x1, wr, wr, acc[2], acc[3])
+                        x0, x1 = unpack_bf16x2(w2)
+                        acc[4], acc[5] = fma_f32x2(x0, x1, wr, wr, acc[4], acc[5])
+                        x0, x1 = unpack_bf16x2(w3)
+                        acc[6], acc[7] = fma_f32x2(x0, x1, wr, wr, acc[6], acc[7])
+                        rr = rr + Int32(1)
+
+                    store_u32x4_addr(
+                        out_tok_addr + col_bytes,
+                        (
+                            pack_bf16x2(acc[0], acc[1]),
+                            pack_bf16x2(acc[2], acc[3]),
+                            pack_bf16x2(acc[4], acc[5]),
+                            pack_bf16x2(acc[6], acc[7]),
+                        ),
+                    )
+                    col = col + stride_elems
+            else:
+                # Pass 2: compute mixed vector and sum-of-squares across H.
+                as0 = Float32(0.0)
+                as1 = Float32(0.0)
+
+                col = Int64(tid) * Int64(8)
+                while col < h_i64:
+                    col_bytes = col * Int64(2)
+                    for i in cutlass.range_constexpr(8):
+                        acc[i] = Float32(0.0)
+                    rr = Int32(0)
+                    while rr <= nvb:
+                        wr = s_weights[rr]
+                        row_addr = (
+                            prefix_tok_addr
+                            if rr == nvb
+                            else (bank_tok_addr + Int64(rr) * bank_row_bytes)
+                        )
+                        w0, w1, w2, w3 = load_u32x4_addr(row_addr + col_bytes, policy="cg")
+                        x0, x1 = unpack_bf16x2(w0)
+                        acc[0], acc[1] = fma_f32x2(x0, x1, wr, wr, acc[0], acc[1])
+                        x0, x1 = unpack_bf16x2(w1)
+                        acc[2], acc[3] = fma_f32x2(x0, x1, wr, wr, acc[2], acc[3])
+                        x0, x1 = unpack_bf16x2(w2)
+                        acc[4], acc[5] = fma_f32x2(x0, x1, wr, wr, acc[4], acc[5])
+                        x0, x1 = unpack_bf16x2(w3)
+                        acc[6], acc[7] = fma_f32x2(x0, x1, wr, wr, acc[6], acc[7])
+                        rr = rr + Int32(1)
+
+                    for j in cutlass.range_constexpr(4):
+                        as0, as1 = fma_f32x2(
+                            acc[2 * j], acc[2 * j + 1], acc[2 * j], acc[2 * j + 1], as0, as1
+                        )
+                    col = col + stride_elems
+
+                w_as = warp_reduce_sum(as0 + as1, 32)
+                if lane == Int32(0):
+                    s_wsq[wid] = w_as
+                cute.arch.sync_threads()
+
+                if tid == Int32(0):
+                    tot_as = (
+                        (s_wsq[0] + s_wsq[1]) + (s_wsq[2] + s_wsq[3])
+                    ) + (
+                        (s_wsq[4] + s_wsq[5]) + (s_wsq[6] + s_wsq[7])
+                    )
+                    s_scalar[0] = rsqrt_f32(tot_as * inv_h + out_norm_eps)
+                cute.arch.sync_threads()
+                out_scale = s_scalar[0]
+
+                # Pass 3: output RMSNorm * out_norm_w & store (skip re-mix when H <= stride_elems).
+                if h_i64 <= stride_elems:
+                    col = Int64(tid) * Int64(8)
+                    if col < h_i64:
+                        col_bytes = col * Int64(2)
+                        ow0, ow1, ow2, ow3 = load_u32x4_addr(ow_base_addr + col_bytes, policy="nc")
+                        n0, n1 = mul_f32x2(acc[0], acc[1], out_scale, out_scale)
+                        n2, n3 = mul_f32x2(acc[2], acc[3], out_scale, out_scale)
+                        n4, n5 = mul_f32x2(acc[4], acc[5], out_scale, out_scale)
+                        n6, n7 = mul_f32x2(acc[6], acc[7], out_scale, out_scale)
+                        store_u32x4_addr(
+                            out_tok_addr + col_bytes,
+                            (
+                                pack_bf16x2_mul(n0, n1, ow0),
+                                pack_bf16x2_mul(n2, n3, ow1),
+                                pack_bf16x2_mul(n4, n5, ow2),
+                                pack_bf16x2_mul(n6, n7, ow3),
+                            ),
+                        )
+                else:
+                    col = Int64(tid) * Int64(8)
+                    while col < h_i64:
+                        col_bytes = col * Int64(2)
+                        for i in cutlass.range_constexpr(8):
+                            acc[i] = Float32(0.0)
+                        rr = Int32(0)
+                        while rr <= nvb:
+                            wr = s_weights[rr]
+                            row_addr = (
+                                prefix_tok_addr
+                                if rr == nvb
+                                else (bank_tok_addr + Int64(rr) * bank_row_bytes)
+                            )
+                            w0, w1, w2, w3 = load_u32x4_addr(row_addr + col_bytes, policy="cg")
+                            x0, x1 = unpack_bf16x2(w0)
+                            acc[0], acc[1] = fma_f32x2(x0, x1, wr, wr, acc[0], acc[1])
+                            x0, x1 = unpack_bf16x2(w1)
+                            acc[2], acc[3] = fma_f32x2(x0, x1, wr, wr, acc[2], acc[3])
+                            x0, x1 = unpack_bf16x2(w2)
+                            acc[4], acc[5] = fma_f32x2(x0, x1, wr, wr, acc[4], acc[5])
+                            x0, x1 = unpack_bf16x2(w3)
+                            acc[6], acc[7] = fma_f32x2(x0, x1, wr, wr, acc[6], acc[7])
+                            rr = rr + Int32(1)
+
+                        ow0, ow1, ow2, ow3 = load_u32x4_addr(ow_base_addr + col_bytes, policy="nc")
+                        n0, n1 = mul_f32x2(acc[0], acc[1], out_scale, out_scale)
+                        n2, n3 = mul_f32x2(acc[2], acc[3], out_scale, out_scale)
+                        n4, n5 = mul_f32x2(acc[4], acc[5], out_scale, out_scale)
+                        n6, n7 = mul_f32x2(acc[6], acc[7], out_scale, out_scale)
+                        store_u32x4_addr(
+                            out_tok_addr + col_bytes,
+                            (
+                                pack_bf16x2_mul(n0, n1, ow0),
+                                pack_bf16x2_mul(n2, n3, ow1),
+                                pack_bf16x2_mul(n4, n5, ow2),
+                                pack_bf16x2_mul(n6, n7, ow3),
+                            ),
+                        )
+                        col = col + stride_elems
 
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
@@ -1358,29 +1789,46 @@ class AttnResDynamicSm100:
 # ---------------------------------------------------------------------------
 
 
-def _make_fake_attn_res_args():
+def _make_fake_attn_res_args(hidden_size: Any = HIDDEN_SIZE):
     sym_t = cute.sym_int32()
     sym_nb = cute.sym_int32()
+    sym_bank_s0 = cute.sym_int64()
+    sym_bank_s1 = cute.sym_int64()
     fake_prefix = make_fake_compact_tensor(
-        cutlass.BFloat16, (sym_t, HIDDEN_SIZE), stride_order=(1, 0), assumed_align=16
+        cutlass.BFloat16, (sym_t, hidden_size), stride_order=(1, 0), assumed_align=16
     )
-    fake_bank = make_fake_compact_tensor(
-        cutlass.BFloat16, (sym_t, sym_nb, HIDDEN_SIZE), stride_order=(2, 1, 0), assumed_align=16
+    fake_delta = make_fake_compact_tensor(
+        cutlass.BFloat16, (sym_t, hidden_size), stride_order=(1, 0), assumed_align=16
     )
-    fake_cw = make_fake_compact_tensor(cutlass.BFloat16, (HIDDEN_SIZE,), assumed_align=16)
-    fake_ow = make_fake_compact_tensor(cutlass.BFloat16, (HIDDEN_SIZE,), assumed_align=16)
+    fake_bank = make_fake_tensor(
+        cutlass.BFloat16,
+        (sym_t, sym_nb, hidden_size),
+        stride=(sym_bank_s0, sym_bank_s1, 1),
+        assumed_align=16,
+    )
+    fake_cw = make_fake_compact_tensor(cutlass.BFloat16, (hidden_size,), assumed_align=16)
+    fake_ow = make_fake_compact_tensor(cutlass.BFloat16, (hidden_size,), assumed_align=16)
     fake_out = make_fake_compact_tensor(
-        cutlass.BFloat16, (sym_t, HIDDEN_SIZE), stride_order=(1, 0), assumed_align=16
+        cutlass.BFloat16, (sym_t, hidden_size), stride_order=(1, 0), assumed_align=16
+    )
+    fake_aux = make_fake_compact_tensor(
+        cutlass.BFloat16, (sym_t, hidden_size), stride_order=(1, 0), assumed_align=16
     )
     fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
     return (
         fake_prefix,
+        fake_delta,
         fake_bank,
         fake_cw,
         fake_ow,
         fake_out,
+        fake_aux,
         Int32(1),
         Float32(1e-5),
+        Float32(1e-5),
+        Int32(-1),
+        Int32(0),
+        Int32(1),
         Int32(0),
         fake_stream,
     )
@@ -1391,8 +1839,8 @@ def compile_attn_res_decode_sm100(
     *,
     use_pdl: bool = True,
 ) -> Any:
-    """Compile Decode 7-CTA Cluster AttnRes with TVM-FFI ABI and dynamic T, NB, nvb, write_prefix."""
-    fake_args = _make_fake_attn_res_args()
+    """Compile Decode 7-CTA Cluster AttnRes with TVM-FFI ABI and full fused feature flags."""
+    fake_args = _make_fake_attn_res_args(HIDDEN_SIZE)
     return cute.compile(
         AttnResDecodeClusterSm100(use_pdl=use_pdl),
         *fake_args,
@@ -1409,8 +1857,8 @@ def compile_attn_res_prefill_sm100(
     evict_first: bool = True,
     use_pdl: bool = True,
 ) -> Any:
-    """Compile Prefill Persistent TMA AttnRes with TVM-FFI ABI and dynamic T, NB, nvb, write_prefix."""
-    fake_args = _make_fake_attn_res_args()
+    """Compile Prefill Persistent TMA AttnRes with TVM-FFI ABI and full fused feature flags."""
+    fake_args = _make_fake_attn_res_args(HIDDEN_SIZE)
     return cute.compile(
         AttnResPrefillTmaSm100(
             chunk_rows=chunk_rows,
@@ -1430,32 +1878,11 @@ def compile_attn_res_dynamic_sm100(
     use_pdl: bool = True,
 ) -> Any:
     """Compile Universal Dynamic-H AttnRes with TVM-FFI ABI and dynamic (T, NB, H % 8 == 0)."""
-    sym_t = cute.sym_int32()
-    sym_nb = cute.sym_int32()
     sym_h = cute.sym_int32(divisibility=8)
-    fake_prefix = make_fake_compact_tensor(
-        cutlass.BFloat16, (sym_t, sym_h), stride_order=(1, 0), assumed_align=16
-    )
-    fake_bank = make_fake_compact_tensor(
-        cutlass.BFloat16, (sym_t, sym_nb, sym_h), stride_order=(2, 1, 0), assumed_align=16
-    )
-    fake_cw = make_fake_compact_tensor(cutlass.BFloat16, (sym_h,), assumed_align=16)
-    fake_ow = make_fake_compact_tensor(cutlass.BFloat16, (sym_h,), assumed_align=16)
-    fake_out = make_fake_compact_tensor(
-        cutlass.BFloat16, (sym_t, sym_h), stride_order=(1, 0), assumed_align=16
-    )
-    fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+    fake_args = _make_fake_attn_res_args(sym_h)
     return cute.compile(
         AttnResDynamicSm100(use_pdl=use_pdl),
-        fake_prefix,
-        fake_bank,
-        fake_cw,
-        fake_ow,
-        fake_out,
-        Int32(1),
-        Float32(1e-5),
-        Int32(0),
-        fake_stream,
+        *fake_args,
         options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
     )
 
@@ -1468,7 +1895,8 @@ def get_attn_res_aot_specs() -> list[CuteAotSpec]:
             static_key=canonicalize_key(dtype="bf16", hidden_size="dynamic"),
             compile_fn=lambda arch: compile_attn_res_dynamic_sm100(arch, use_pdl=True),
             description=(
-                "Kimi-K3 AttnRes Universal Dynamic-H (any H % 8 == 0, dynamic T/NB/nvb<=255/write_prefix, PDL)"
+                "Kimi-K3 AttnRes Universal Dynamic-H (any H % 8 == 0, dynamic T/NB/nvb in 0..255, "
+                "fused delta/block_write_idx/aux_out/optional out_norm_w, PDL)"
             ),
         ),
         CuteAotSpec(
@@ -1476,7 +1904,8 @@ def get_attn_res_aot_specs() -> list[CuteAotSpec]:
             static_key=canonicalize_key(dtype="bf16", hidden_size=HIDDEN_SIZE, phase="decode"),
             compile_fn=lambda arch: compile_attn_res_decode_sm100(arch, use_pdl=True),
             description=(
-                "Kimi-K3.1 AttnRes Decode (7-CTA cluster, H=7168, dynamic T/NB/nvb/write_prefix, PDL)"
+                "Kimi-K3.1 AttnRes Decode (7-CTA cluster, H=7168, dynamic T/NB/nvb in 0..8, "
+                "fused delta/block_write_idx/aux_out/optional out_norm_w, PDL)"
             ),
         ),
         CuteAotSpec(
@@ -1486,8 +1915,8 @@ def get_attn_res_aot_specs() -> list[CuteAotSpec]:
                 arch, chunk_rows=2, stages=2, max_ctas=296, evict_first=True, use_pdl=True
             ),
             description=(
-                "Kimi-K3.1 AttnRes Prefill (persistent 1D TMA 2-stage NC=2 2-CTA/SM 96-reg, H=7168, "
-                "dynamic T/NB/nvb/write_prefix, PDL)"
+                "Kimi-K3.1 AttnRes Prefill (persistent 1D TMA 2-stage NC=2 2-CTA/SM, H=7168, "
+                "dynamic T/NB/nvb in 0..8, fused delta/block_write_idx/aux_out/optional out_norm_w, PDL)"
             ),
         ),
     ]

@@ -16,6 +16,8 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     """Static CuTe DSL + CUDA AOT kernel specialization matrix for Kimi K3.1 Pro @ SM103."""
     from laoyao_ops.kernels.sm100.basic.activation import get_activation_aot_specs
     from laoyao_ops.kernels.sm100.basic.activation_quant import get_activation_quant_aot_specs
+    from laoyao_ops.kernels.sm100.basic.fused_mtp_input import get_fused_mtp_input_aot_specs
+    from laoyao_ops.kernels.sm100.basic.fused_q_kv_rmsnorm import get_fused_q_kv_rmsnorm_aot_specs
     from laoyao_ops.kernels.sm100.basic.layernorm import get_layernorm_aot_specs
     from laoyao_ops.kernels.sm100.basic.quant import get_quant_aot_specs
     from laoyao_ops.kernels.sm100.basic.rmsnorm import get_rmsnorm_aot_specs
@@ -56,6 +58,8 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
         ),
     ]
     specs.extend(get_rmsnorm_aot_specs())
+    specs.extend(get_fused_q_kv_rmsnorm_aot_specs())
+    specs.extend(get_fused_mtp_input_aot_specs())
     specs.extend(get_layernorm_aot_specs())
     specs.extend(get_rmsnorm_gated_aot_specs())
     specs.extend(get_activation_aot_specs())

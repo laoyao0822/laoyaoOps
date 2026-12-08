@@ -35,6 +35,8 @@ from laoyao_ops.api.moe import (
 )
 from laoyao_ops.api.norm import (
     fused_add_rmsnorm,
+    fused_mtp_input,
+    fused_q_kv_rmsnorm,
     fused_rmsnorm_gated,
     layernorm_fp32,
     rmsnorm,
@@ -50,6 +52,8 @@ __all__ = [
     "attn_residual",
     "fp8_quant",
     "fused_add_rmsnorm",
+    "fused_mtp_input",
+    "fused_q_kv_rmsnorm",
     "fused_rmsnorm_gated",
     "kda_causal_conv1d_prefill",
     "kda_chunk_prefill",

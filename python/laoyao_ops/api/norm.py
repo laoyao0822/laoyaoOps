@@ -1,4 +1,5 @@
-"""Public normalization operator APIs (`rmsnorm`, `fused_add_rmsnorm`, `layernorm_fp32`, `fused_rmsnorm_gated`).
+"""Public normalization operator APIs (`rmsnorm`, `fused_add_rmsnorm`, `layernorm_fp32`,
+`fused_rmsnorm_gated`, `fused_q_kv_rmsnorm`, `fused_mtp_input`).
 
 All APIs dispatch deterministically to precompiled CuTe DSL AOT `.so` kernels
 with strict Fail-Fast validation and zero silent fallback.
@@ -24,6 +25,12 @@ _STATIC_BF16_KEYS: dict[int, StaticKey] = {
     h: canonicalize_key(dtype="bf16", hidden_size=h) for h in _STATIC_FAST_HIDDEN_SIZES
 }
 _DYNAMIC_BF16_KEY: StaticKey = canonicalize_key(dtype="bf16", hidden_size="dynamic")
+_GROUPED_BF16_KEY: StaticKey = canonicalize_key(dtype="bf16", hidden_size="dynamic")
+_FUSED_Q_KV_BF16_KEY: StaticKey = canonicalize_key(dtype="bf16")
+_FUSED_MTP_INPUT_KEYS: dict[torch.dtype, StaticKey] = {
+    torch.int32: canonicalize_key(dtype="bf16", pos_dtype="int32"),
+    torch.int64: canonicalize_key(dtype="bf16", pos_dtype="int64"),
+}
 
 _DTYPE_NAMES: dict[torch.dtype, str] = {
     torch.bfloat16: "bf16",
@@ -81,65 +88,214 @@ def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a_start < b_end and b_start < a_end
 
 
+def _strided_2d_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Exact overlap check for row-strided 2D slices (handles disjoint split views like qkv_lora)."""
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    if not _buffers_overlap(a, b):
+        return False
+    if (
+        a.ndim == 2
+        and b.ndim == 2
+        and a.stride(1) == 1
+        and b.stride(1) == 1
+        and a.stride(0) == b.stride(0)
+        and a.stride(0) > 0
+        and a.element_size() == b.element_size()
+    ):
+        es = a.element_size()
+        s_bytes = a.stride(0) * es
+        wa_bytes = a.shape[1] * es
+        wb_bytes = b.shape[1] * es
+        if wa_bytes + wb_bytes <= s_bytes:
+            rem = (b.data_ptr() - a.data_ptr()) % s_bytes
+            if wa_bytes <= rem <= s_bytes - wb_bytes:
+                return False
+    return True
+
+
+def _same_2d_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return a.data_ptr() == b.data_ptr() and a.stride() == b.stride()
+
+
 def rmsnorm(
     x: torch.Tensor,
     weight: torch.Tensor,
     eps: float = 1e-5,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """RMSNorm over the last dimension of a contiguous BF16 CUDA tensor [..., H] (any H % 8 == 0).
+    """RMSNorm over the last dimension of a BF16 CUDA tensor (`H > 0, H % 8 == 0`).
+
+    Supports:
+      - Standard 1D weight `[H]` with contiguous `[..., H]` or row-strided 2D `[T, H]`
+        (`stride(1) == 1, stride(0) >= 0, stride(0) % 8 == 0`, 16B aligned) input/output.
+      - Grouped 2D weight `[L, H]` (contiguous) with 3D `[L, T, H]` input/output
+        (contiguous or `stride(2) == 1`, non-negative `stride(0)/stride(1)` divisible by 8),
+        normalizing each layer slice `l` with `weight[l, :]` in a single AOT launch.
 
     Always executes precompiled CuTe DSL AOT `.so` kernels (fail-fast, zero silent fallback).
     """
     eps = _validate_eps("rmsnorm", eps)
     if not x.is_cuda or not weight.is_cuda:
         raise ValueError("rmsnorm requires CUDA tensors")
-    if x.device != weight.device:
-        raise ValueError(f"x and weight must be on the same device, got {x.device} vs {weight.device}")
+    dev = x.device
+    if weight.device != dev:
+        raise ValueError(f"x and weight must be on the same device, got {dev} vs {weight.device}")
     if x.ndim < 2:
         raise ValueError(f"rmsnorm requires at least 2D input [..., H], got shape {tuple(x.shape)}")
     h = x.shape[-1]
     if h == 0 or (h % 8) != 0 or h > _INT32_MAX:
         raise ValueError(f"rmsnorm requires 0 < H <= {_INT32_MAX} and H divisible by 8, got H={h}")
-    if weight.shape != (h,):
-        raise ValueError(f"weight must have shape ({h},), got {tuple(weight.shape)}")
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         raise ValueError(f"rmsnorm only supports torch.bfloat16, got x={x.dtype}, weight={weight.dtype}")
-    if not (x.is_contiguous() and weight.is_contiguous()):
-        raise ValueError("rmsnorm requires contiguous x and weight tensors")
+    if not weight.is_contiguous():
+        raise ValueError("rmsnorm requires a contiguous weight tensor")
+
+    if weight.ndim == 2:
+        if x.ndim != 3:
+            raise ValueError(
+                f"grouped rmsnorm with 2D weight requires 3D input [L, T, H], got shape {tuple(x.shape)}"
+            )
+        num_layers, num_tokens, _ = x.shape
+        if weight.shape != (num_layers, h):
+            raise ValueError(
+                f"2D weight must have shape ({num_layers}, {h}), got {tuple(weight.shape)}"
+            )
+        if num_layers * num_tokens > _INT32_MAX:
+            raise ValueError(
+                f"rmsnorm grouped supports at most {_INT32_MAX} rows, got {num_layers * num_tokens}"
+            )
+        if x.stride(2) != 1 or x.stride(0) < 0 or x.stride(1) < 0:
+            raise ValueError(
+                f"rmsnorm grouped requires unit inner stride and non-negative strides for 3D x, got {x.stride()}"
+            )
+        if out is None:
+            out_buf = torch.empty(x.shape, dtype=x.dtype, device=dev)
+        else:
+            if out.shape != x.shape or out.dtype != x.dtype or out.device != dev:
+                raise ValueError("out must match x in shape, dtype, and device")
+            if out.stride(2) != 1 or out.stride(0) < 0 or out.stride(1) < 0:
+                raise ValueError(
+                    f"rmsnorm grouped requires unit inner stride and non-negative strides for 3D out, got {out.stride()}"
+                )
+            s0, s1 = out.stride(0), out.stride(1)
+            if num_layers > 1 and num_tokens > 1:
+                layer_major_ok = s1 >= h and s0 >= num_tokens * s1
+                token_major_ok = s0 >= h and s1 >= num_layers * s0
+                if not (layer_major_ok or token_major_ok):
+                    raise ValueError(
+                        f"rmsnorm grouped out rows must not overlap, got stride={out.stride()}"
+                    )
+            elif num_layers > 1 and s0 < h:
+                raise ValueError(
+                    f"rmsnorm grouped out rows must not overlap, got stride={out.stride()}"
+                )
+            elif num_tokens > 1 and s1 < h:
+                raise ValueError(
+                    f"rmsnorm grouped out rows must not overlap, got stride={out.stride()}"
+                )
+            out_buf = out
+
+        if _buffers_overlap(out_buf, weight):
+            raise ValueError("rmsnorm out must not alias weight")
+        if _buffers_overlap(out_buf, x) and not (
+            out_buf.data_ptr() == x.data_ptr() and out_buf.stride() == x.stride()
+        ):
+            raise ValueError("rmsnorm out may only alias x with identical layout (in-place)")
+
+        if num_layers > 0 and num_tokens > 0:
+            if (
+                (x.data_ptr() & 15) != 0
+                or (weight.data_ptr() & 15) != 0
+                or (out_buf.data_ptr() & 15) != 0
+            ):
+                raise ValueError("rmsnorm requires at least 16-byte aligned x, weight, and out tensors")
+            if num_layers > 1 and ((x.stride(0) % 8) != 0 or (out_buf.stride(0) % 8) != 0):
+                raise ValueError(
+                    f"rmsnorm grouped requires stride(0) divisible by 8, "
+                    f"got x.stride(0)={x.stride(0)}, out.stride(0)={out_buf.stride(0)}"
+                )
+            if num_tokens > 1 and ((x.stride(1) % 8) != 0 or (out_buf.stride(1) % 8) != 0):
+                raise ValueError(
+                    f"rmsnorm grouped requires stride(1) divisible by 8, "
+                    f"got x.stride(1)={x.stride(1)}, out.stride(1)={out_buf.stride(1)}"
+                )
+
+        aot_fn = require_aot_kernel("rmsnorm_grouped", _GROUPED_BF16_KEY, device_index=dev.index)
+        if num_layers == 0 or num_tokens == 0:
+            return out_buf
+        aot_fn(x, weight, out_buf, float(eps))
+        return out_buf
+
+    if weight.ndim != 1 or weight.shape != (h,):
+        raise ValueError(f"weight must have shape ({h},) or (L, {h}), got {tuple(weight.shape)}")
 
     if out is None:
-        out = torch.empty_like(x)
+        out_buf = torch.empty(x.shape, dtype=x.dtype, device=dev)
     else:
-        if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+        if out.shape != x.shape or out.dtype != x.dtype or out.device != dev:
             raise ValueError("out must match x in shape, dtype, and device")
-        if not out.is_contiguous():
-            raise ValueError("rmsnorm requires a contiguous out tensor")
+        out_buf = out
 
-    x_2d = x.view(-1, h)
-    out_2d = out.view(-1, h)
-    num_rows = x_2d.shape[0]
+    if x.ndim == 2:
+        if x.stride(1) != 1 or x.stride(0) < 0:
+            raise ValueError(f"rmsnorm requires row-major 2D x, got stride={x.stride()}")
+        if out_buf.stride(1) != 1 or out_buf.stride(0) < 0:
+            raise ValueError(f"rmsnorm requires row-major 2D out, got stride={out_buf.stride()}")
+        x_2d = x
+        out_2d = out_buf
+        num_rows = x_2d.shape[0]
+        if num_rows > 1 and out_2d.stride(0) < h:
+            raise ValueError(
+                f"rmsnorm out rows must not overlap (out.stride(0)={out_2d.stride(0)} < H={h})"
+            )
+        if _buffers_overlap(out_2d, weight):
+            raise ValueError("rmsnorm out must not alias weight")
+        if _strided_2d_overlap(out_2d, x_2d) and not _same_2d_layout(out_2d, x_2d):
+            raise ValueError("rmsnorm out may only alias x with identical layout (in-place)")
+    else:
+        if not x.is_contiguous():
+            raise ValueError("rmsnorm requires contiguous x for ndim > 2 with 1D weight")
+        if not out_buf.is_contiguous():
+            raise ValueError("rmsnorm requires contiguous out for ndim > 2 with 1D weight")
+        x_2d = x.view(-1, h)
+        out_2d = out_buf.view(-1, h)
+        num_rows = x_2d.shape[0]
+        if _buffers_overlap(out_2d, weight):
+            raise ValueError("rmsnorm out must not alias weight")
+        if _buffers_overlap(out_2d, x_2d) and out_2d.data_ptr() != x_2d.data_ptr():
+            raise ValueError("rmsnorm out may only alias x for exact in-place execution")
+
     if num_rows > _INT32_MAX:
         raise ValueError(f"rmsnorm supports at most {_INT32_MAX} rows, got {num_rows}")
 
     if num_rows > 0:
         if (x_2d.data_ptr() & 15) != 0 or (weight.data_ptr() & 15) != 0 or (out_2d.data_ptr() & 15) != 0:
             raise ValueError("rmsnorm requires at least 16-byte aligned x, weight, and out tensors")
+        if num_rows > 1 and ((x_2d.stride(0) % 8) != 0 or (out_2d.stride(0) % 8) != 0):
+            raise ValueError(
+                f"rmsnorm requires row strides divisible by 8, "
+                f"got x.stride(0)={x_2d.stride(0)}, out.stride(0)={out_2d.stride(0)}"
+            )
         aligned_32b = (
             (x_2d.data_ptr() & 31) == 0
             and (weight.data_ptr() & 31) == 0
             and (out_2d.data_ptr() & 31) == 0
+            and (
+                num_rows <= 1
+                or ((x_2d.stride(0) % 16) == 0 and (out_2d.stride(0) % 16) == 0)
+            )
         )
     else:
         aligned_32b = True
 
     key = _select_norm_key(h, aligned_32b)
-    aot_fn = require_aot_kernel("rmsnorm", key, device_index=x.device.index)
+    aot_fn = require_aot_kernel("rmsnorm", key, device_index=dev.index)
     if num_rows == 0:
-        return out
+        return out_buf
 
     aot_fn(x_2d, weight, out_2d, float(eps))
-    return out
+    return out_buf
 
 
 def fused_add_rmsnorm(
@@ -515,4 +671,281 @@ def fused_rmsnorm_gated(
         return out_buf
 
     aot_fn(x_2d, gate_3d, weight, out_2d, float(eps))
+    return out_buf
+
+
+def fused_q_kv_rmsnorm(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    q_weight: torch.Tensor,
+    kv_weight: torch.Tensor,
+    eps: float = 1e-5,
+    out_q: Optional[torch.Tensor] = None,
+    out_kv: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Q+KV RMSNorm over row-strided 2D BF16 `q [T, Hq]` and `kv [T, Hkv]` in one launch.
+
+    Matches Kimi K3.1 Pro MLA `FusedQKVRMSNormKernel` FP32 numerics (`bf16(x * rrms * w)`)
+    with `grid=(T, 2)`, PDL weight preloading, vectorized 256b/128b loads, and support for
+    in-place or out-of-place strided views (e.g. `qkv_lora.split(...)`).
+    """
+    eps = _validate_eps("fused_q_kv_rmsnorm", eps)
+    if not (q.is_cuda and kv.is_cuda and q_weight.is_cuda and kv_weight.is_cuda):
+        raise ValueError("fused_q_kv_rmsnorm requires CUDA tensors")
+    dev = q.device
+    if kv.device != dev or q_weight.device != dev or kv_weight.device != dev:
+        raise ValueError("q, kv, q_weight, and kv_weight must be on the same CUDA device")
+    if (
+        q.dtype != torch.bfloat16
+        or kv.dtype != torch.bfloat16
+        or q_weight.dtype != torch.bfloat16
+        or kv_weight.dtype != torch.bfloat16
+    ):
+        raise ValueError(
+            f"fused_q_kv_rmsnorm only supports torch.bfloat16, got q={q.dtype}, "
+            f"kv={kv.dtype}, q_weight={q_weight.dtype}, kv_weight={kv_weight.dtype}"
+        )
+    if q.ndim != 2 or kv.ndim != 2:
+        raise ValueError(
+            f"fused_q_kv_rmsnorm requires 2D q and kv, got q={tuple(q.shape)}, kv={tuple(kv.shape)}"
+        )
+    t, hq = q.shape
+    t_kv, hkv = kv.shape
+    if t != t_kv:
+        raise ValueError(f"q and kv token dim mismatch: q={tuple(q.shape)}, kv={tuple(kv.shape)}")
+    if t > _INT32_MAX:
+        raise ValueError(f"fused_q_kv_rmsnorm supports at most {_INT32_MAX} tokens, got {t}")
+    if hq == 0 or (hq % 8) != 0 or hq > _INT32_MAX:
+        raise ValueError(
+            f"fused_q_kv_rmsnorm requires 0 < Hq <= {_INT32_MAX} and Hq divisible by 8, got {hq}"
+        )
+    if hkv == 0 or (hkv % 8) != 0 or hkv > _INT32_MAX:
+        raise ValueError(
+            f"fused_q_kv_rmsnorm requires 0 < Hkv <= {_INT32_MAX} and Hkv divisible by 8, got {hkv}"
+        )
+    if q.stride(1) != 1 or q.stride(0) < 0:
+        raise ValueError(f"fused_q_kv_rmsnorm requires row-major 2D q, got stride={q.stride()}")
+    if kv.stride(1) != 1 or kv.stride(0) < 0:
+        raise ValueError(f"fused_q_kv_rmsnorm requires row-major 2D kv, got stride={kv.stride()}")
+    if q_weight.shape != (hq,) or not q_weight.is_contiguous():
+        raise ValueError(f"q_weight must be contiguous 1D ({hq},), got {tuple(q_weight.shape)}")
+    if kv_weight.shape != (hkv,) or not kv_weight.is_contiguous():
+        raise ValueError(f"kv_weight must be contiguous 1D ({hkv},), got {tuple(kv_weight.shape)}")
+
+    if out_q is None:
+        out_q_buf = torch.empty(q.shape, dtype=torch.bfloat16, device=dev)
+    else:
+        if out_q.shape != q.shape or out_q.dtype != torch.bfloat16 or out_q.device != dev:
+            raise ValueError("out_q must match q in shape, dtype, and device")
+        if out_q.stride(1) != 1 or out_q.stride(0) < 0:
+            raise ValueError(f"fused_q_kv_rmsnorm requires row-major 2D out_q, got stride={out_q.stride()}")
+        if t > 1 and out_q.stride(0) < hq:
+            raise ValueError(f"out_q rows must not overlap (stride(0)={out_q.stride(0)} < Hq={hq})")
+        out_q_buf = out_q
+
+    if out_kv is None:
+        out_kv_buf = torch.empty(kv.shape, dtype=torch.bfloat16, device=dev)
+    else:
+        if out_kv.shape != kv.shape or out_kv.dtype != torch.bfloat16 or out_kv.device != dev:
+            raise ValueError("out_kv must match kv in shape, dtype, and device")
+        if out_kv.stride(1) != 1 or out_kv.stride(0) < 0:
+            raise ValueError(f"fused_q_kv_rmsnorm requires row-major 2D out_kv, got stride={out_kv.stride()}")
+        if t > 1 and out_kv.stride(0) < hkv:
+            raise ValueError(f"out_kv rows must not overlap (stride(0)={out_kv.stride(0)} < Hkv={hkv})")
+        out_kv_buf = out_kv
+
+    if _buffers_overlap(out_q_buf, q_weight) or _buffers_overlap(out_q_buf, kv_weight):
+        raise ValueError("out_q must not alias weights")
+    if _buffers_overlap(out_kv_buf, q_weight) or _buffers_overlap(out_kv_buf, kv_weight):
+        raise ValueError("out_kv must not alias weights")
+    if _strided_2d_overlap(out_q_buf, out_kv_buf):
+        raise ValueError("out_q and out_kv must not overlap")
+    if _strided_2d_overlap(out_q_buf, kv) or _strided_2d_overlap(out_kv_buf, q):
+        raise ValueError("out_q must not overlap kv and out_kv must not overlap q")
+    if _strided_2d_overlap(out_q_buf, q) and not _same_2d_layout(out_q_buf, q):
+        raise ValueError("out_q may only alias q with identical layout (in-place)")
+    if _strided_2d_overlap(out_kv_buf, kv) and not _same_2d_layout(out_kv_buf, kv):
+        raise ValueError("out_kv may only alias kv with identical layout (in-place)")
+
+    if t > 0:
+        if (
+            (q.data_ptr() & 15) != 0
+            or (kv.data_ptr() & 15) != 0
+            or (q_weight.data_ptr() & 15) != 0
+            or (kv_weight.data_ptr() & 15) != 0
+            or (out_q_buf.data_ptr() & 15) != 0
+            or (out_kv_buf.data_ptr() & 15) != 0
+        ):
+            raise ValueError("fused_q_kv_rmsnorm requires 16-byte aligned tensors")
+        if t > 1 and (
+            (q.stride(0) % 8) != 0
+            or (kv.stride(0) % 8) != 0
+            or (out_q_buf.stride(0) % 8) != 0
+            or (out_kv_buf.stride(0) % 8) != 0
+        ):
+            raise ValueError(
+                f"fused_q_kv_rmsnorm requires row strides divisible by 8, got "
+                f"q={q.stride(0)}, kv={kv.stride(0)}, out_q={out_q_buf.stride(0)}, out_kv={out_kv_buf.stride(0)}"
+            )
+
+    aot_fn = require_aot_kernel("fused_q_kv_rmsnorm", _FUSED_Q_KV_BF16_KEY, device_index=dev.index)
+    if t == 0:
+        return out_q_buf, out_kv_buf
+
+    aot_fn(q, kv, q_weight, kv_weight, out_q_buf, out_kv_buf, float(eps))
+    return out_q_buf, out_kv_buf
+
+
+def fused_mtp_input(
+    positions: torch.Tensor,
+    inputs_embeds: torch.Tensor,
+    previous_hidden_states: torch.Tensor,
+    enorm_weight: torch.Tensor,
+    hnorm_weight: torch.Tensor,
+    eps: float = 1e-5,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused Kimi-K3 MTP input preparation: mask pos==0 embeds + dual RMSNorm + concat `[T, 2*H]`.
+
+    Executes in a single AOT kernel launch (`grid=(T, 2)`):
+      - `out[t, :H]`   = 0 if `positions[t] == 0` else RMSNorm(`inputs_embeds[t]`, `enorm_weight`, `eps`)
+      - `out[t, H:2H]` = RMSNorm(`previous_hidden_states[t]`, `hnorm_weight`, `eps`)
+    Supports `positions` in `int32` or `int64`, row-strided 2D inputs/output, and any `H > 0, H % 8 == 0`.
+    """
+    eps = _validate_eps("fused_mtp_input", eps)
+    if not (
+        positions.is_cuda
+        and inputs_embeds.is_cuda
+        and previous_hidden_states.is_cuda
+        and enorm_weight.is_cuda
+        and hnorm_weight.is_cuda
+    ):
+        raise ValueError("fused_mtp_input requires CUDA tensors")
+    dev = inputs_embeds.device
+    if (
+        positions.device != dev
+        or previous_hidden_states.device != dev
+        or enorm_weight.device != dev
+        or hnorm_weight.device != dev
+    ):
+        raise ValueError("all fused_mtp_input tensors must be on the same CUDA device")
+    if positions.dtype not in _FUSED_MTP_INPUT_KEYS:
+        raise ValueError(
+            f"fused_mtp_input positions must be int32 or int64, got {positions.dtype}"
+        )
+    if (
+        inputs_embeds.dtype != torch.bfloat16
+        or previous_hidden_states.dtype != torch.bfloat16
+        or enorm_weight.dtype != torch.bfloat16
+        or hnorm_weight.dtype != torch.bfloat16
+    ):
+        raise ValueError(
+            f"fused_mtp_input requires BF16 activations and weights, got "
+            f"inputs_embeds={inputs_embeds.dtype}, previous_hidden_states={previous_hidden_states.dtype}, "
+            f"enorm_weight={enorm_weight.dtype}, hnorm_weight={hnorm_weight.dtype}"
+        )
+    if positions.ndim != 1 or positions.stride(0) < 0:
+        raise ValueError(
+            f"positions must be 1D with non-negative stride, got shape={tuple(positions.shape)}, stride={positions.stride()}"
+        )
+    if inputs_embeds.ndim != 2 or previous_hidden_states.ndim != 2:
+        raise ValueError(
+            f"inputs_embeds and previous_hidden_states must be 2D [T, H], got "
+            f"{tuple(inputs_embeds.shape)} and {tuple(previous_hidden_states.shape)}"
+        )
+    t, h = inputs_embeds.shape
+    if previous_hidden_states.shape != (t, h):
+        raise ValueError(
+            f"previous_hidden_states shape {tuple(previous_hidden_states.shape)} must match inputs_embeds {(t, h)}"
+        )
+    if positions.shape != (t,):
+        raise ValueError(f"positions shape {tuple(positions.shape)} must be ({t},)")
+    if t > _INT32_MAX:
+        raise ValueError(f"fused_mtp_input supports at most {_INT32_MAX} tokens, got {t}")
+    if h == 0 or (h % 8) != 0 or 2 * h > _INT32_MAX:
+        raise ValueError(
+            f"fused_mtp_input requires 0 < 2*H <= {_INT32_MAX} and H divisible by 8, got H={h}"
+        )
+    if inputs_embeds.stride(1) != 1 or inputs_embeds.stride(0) < 0:
+        raise ValueError(
+            f"fused_mtp_input requires row-major 2D inputs_embeds, got stride={inputs_embeds.stride()}"
+        )
+    if previous_hidden_states.stride(1) != 1 or previous_hidden_states.stride(0) < 0:
+        raise ValueError(
+            f"fused_mtp_input requires row-major 2D previous_hidden_states, got stride={previous_hidden_states.stride()}"
+        )
+    if enorm_weight.shape != (h,) or not enorm_weight.is_contiguous():
+        raise ValueError(f"enorm_weight must be contiguous 1D ({h},), got {tuple(enorm_weight.shape)}")
+    if hnorm_weight.shape != (h,) or not hnorm_weight.is_contiguous():
+        raise ValueError(f"hnorm_weight must be contiguous 1D ({h},), got {tuple(hnorm_weight.shape)}")
+
+    if out is None:
+        out_buf = torch.empty((t, 2 * h), dtype=torch.bfloat16, device=dev)
+    else:
+        if out.shape != (t, 2 * h) or out.dtype != torch.bfloat16 or out.device != dev:
+            raise ValueError(f"out must be BF16 CUDA tensor of shape ({t}, {2 * h}) on {dev}")
+        if out.stride(1) != 1 or out.stride(0) < 0:
+            raise ValueError(f"fused_mtp_input requires row-major 2D out, got stride={out.stride()}")
+        if t > 1 and out.stride(0) < 2 * h:
+            raise ValueError(f"out rows must not overlap (stride(0)={out.stride(0)} < 2*H={2 * h})")
+        out_buf = out
+
+    if (
+        _buffers_overlap(out_buf, positions)
+        or _buffers_overlap(out_buf, enorm_weight)
+        or _buffers_overlap(out_buf, hnorm_weight)
+    ):
+        raise ValueError("fused_mtp_input out must not alias positions or weights")
+
+    out_left = out_buf[:, :h]
+    out_right = out_buf[:, h:]
+    if _strided_2d_overlap(out_left, previous_hidden_states) or _strided_2d_overlap(
+        out_right, inputs_embeds
+    ):
+        raise ValueError("fused_mtp_input out halves must not cross-alias inputs")
+    if _strided_2d_overlap(out_left, inputs_embeds) and not _same_2d_layout(out_left, inputs_embeds):
+        raise ValueError("fused_mtp_input out[:, :H] may only alias inputs_embeds with identical layout")
+    if _strided_2d_overlap(out_right, previous_hidden_states) and not _same_2d_layout(
+        out_right, previous_hidden_states
+    ):
+        raise ValueError(
+            "fused_mtp_input out[:, H:] may only alias previous_hidden_states with identical layout"
+        )
+
+    if t > 0:
+        if (positions.data_ptr() % positions.element_size()) != 0:
+            raise ValueError("fused_mtp_input positions tensor must be naturally aligned")
+        if (
+            (inputs_embeds.data_ptr() & 15) != 0
+            or (previous_hidden_states.data_ptr() & 15) != 0
+            or (enorm_weight.data_ptr() & 15) != 0
+            or (hnorm_weight.data_ptr() & 15) != 0
+            or (out_buf.data_ptr() & 15) != 0
+        ):
+            raise ValueError("fused_mtp_input requires 16-byte aligned BF16 tensors")
+        if t > 1 and (
+            (inputs_embeds.stride(0) % 8) != 0
+            or (previous_hidden_states.stride(0) % 8) != 0
+            or (out_buf.stride(0) % 8) != 0
+        ):
+            raise ValueError(
+                f"fused_mtp_input requires row strides divisible by 8, got "
+                f"inputs_embeds={inputs_embeds.stride(0)}, previous_hidden_states={previous_hidden_states.stride(0)}, "
+                f"out={out_buf.stride(0)}"
+            )
+
+    key = _FUSED_MTP_INPUT_KEYS[positions.dtype]
+    aot_fn = require_aot_kernel("fused_mtp_input", key, device_index=dev.index)
+    if t == 0:
+        return out_buf
+
+    aot_fn(
+        positions,
+        inputs_embeds,
+        previous_hidden_states,
+        enorm_weight,
+        hnorm_weight,
+        out_buf,
+        float(eps),
+    )
     return out_buf

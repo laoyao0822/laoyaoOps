@@ -42,7 +42,7 @@ import cutlass.utils as cute_utils
 from cutlass import Float32, Int32, Int64, Uint32
 
 _SmemAllocator = getattr(getattr(cutlass, "memory", None), "SmemAllocator", None) or cute_utils.SmemAllocator
-from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
 
 from laoyao_ops._core.registry import CuteAotSpec, canonicalize_key
 from laoyao_ops.kernels.sm100._utils.ptx import (
@@ -225,12 +225,16 @@ class RmsNormSm100:
         eps: Float32,
         stream: cuda.CUstream,
     ):
-        num_rows = cute.size(x, mode=[0])
-        if num_rows > 0:
+        num_rows = Int32(cute.size(x, mode=[0]))
+        if num_rows > Int32(0):
+            stride_x_bytes = Int64(x.stride[0]) * Int64(2)
+            stride_o_bytes = Int64(out.stride[0]) * Int64(2)
             if cutlass.const_expr(self.schedule.is_unified):
                 cfg = self.schedule.prefill
                 grid_x = (num_rows - Int32(1)) // Int32(cfg.rows_per_cta) + Int32(1)
-                self.prefill_kernel(x, weight, out, eps, num_rows).launch(
+                self.prefill_kernel(
+                    x, weight, out, eps, num_rows, stride_x_bytes, stride_o_bytes
+                ).launch(
                     grid=(grid_x, 1, 1),
                     block=(cfg.threads, 1, 1),
                     stream=stream,
@@ -240,7 +244,9 @@ class RmsNormSm100:
                 if num_rows <= self.schedule.decode_max_rows:
                     dcfg = self.schedule.decode
                     grid_x = (num_rows - Int32(1)) // Int32(dcfg.rows_per_cta) + Int32(1)
-                    self.decode_kernel(x, weight, out, eps, num_rows).launch(
+                    self.decode_kernel(
+                        x, weight, out, eps, num_rows, stride_x_bytes, stride_o_bytes
+                    ).launch(
                         grid=(grid_x, 1, 1),
                         block=(dcfg.threads, 1, 1),
                         stream=stream,
@@ -249,7 +255,9 @@ class RmsNormSm100:
                 else:
                     pcfg = self.schedule.prefill
                     grid_x = (num_rows - Int32(1)) // Int32(pcfg.rows_per_cta) + Int32(1)
-                    self.prefill_kernel(x, weight, out, eps, num_rows).launch(
+                    self.prefill_kernel(
+                        x, weight, out, eps, num_rows, stride_x_bytes, stride_o_bytes
+                    ).launch(
                         grid=(grid_x, 1, 1),
                         block=(pcfg.threads, 1, 1),
                         stream=stream,
@@ -264,6 +272,8 @@ class RmsNormSm100:
         out: cute.Tensor,
         eps: Float32,
         num_rows: Int32,
+        stride_x_bytes: Int64,
+        stride_o_bytes: Int64,
         cfg: cutlass.Constexpr[_KernelConfig],
     ):
         if cutlass.const_expr(self.use_pdl):
@@ -294,17 +304,16 @@ class RmsNormSm100:
                 Float32, cute.make_layout((warps_per_row,)), 16
             )
 
-        row_stride_bytes: cutlass.Constexpr[int] = self.hidden_size * 2
         vec_bytes: cutlass.Constexpr[int] = cfg.vec_elems * 2
 
         if cutlass.const_expr(is_subwarp):
             # Only in-bounds lanes touch global memory (no row-0 read/write race),
             # while all 32 lanes converge for warp_reduce_sum.
             in_bounds = row < num_rows
-            row_off = Int64(row) * Int64(row_stride_bytes)
-            x_row_addr = ptr_to_i64(x.iterator) + row_off
+            row64 = Int64(row)
+            x_row_addr = ptr_to_i64(x.iterator) + row64 * stride_x_bytes
             w_base_addr = ptr_to_i64(weight.iterator)
-            o_row_addr = ptr_to_i64(out.iterator) + row_off
+            o_row_addr = ptr_to_i64(out.iterator) + row64 * stride_o_bytes
 
             rX = cute.make_rmem_tensor((vecs_per_thread, words_per_vec), Uint32)
             rW = cute.make_rmem_tensor((vecs_per_thread, words_per_vec), Uint32)
@@ -334,10 +343,10 @@ class RmsNormSm100:
         else:
             # Either 1 row/CTA or warp-uniform multi-row/CTA (threads_per_row == 32).
             if cutlass.const_expr(cfg.rows_per_cta == 1) or row < num_rows:
-                row_off = Int64(row) * Int64(row_stride_bytes)
-                x_row_addr = ptr_to_i64(x.iterator) + row_off
+                row64 = Int64(row)
+                x_row_addr = ptr_to_i64(x.iterator) + row64 * stride_x_bytes
                 w_base_addr = ptr_to_i64(weight.iterator)
-                o_row_addr = ptr_to_i64(out.iterator) + row_off
+                o_row_addr = ptr_to_i64(out.iterator) + row64 * stride_o_bytes
 
                 x_regs = []
                 w_regs = []
@@ -381,8 +390,12 @@ class RmsNormSm100:
         out: cute.Tensor,
         eps: Float32,
         num_rows: Int32,
+        stride_x_bytes: Int64,
+        stride_o_bytes: Int64,
     ):
-        self._run_body(x, weight, out, eps, num_rows, self.schedule.decode)
+        self._run_body(
+            x, weight, out, eps, num_rows, stride_x_bytes, stride_o_bytes, self.schedule.decode
+        )
 
     @cute.kernel
     def prefill_kernel(
@@ -392,8 +405,12 @@ class RmsNormSm100:
         out: cute.Tensor,
         eps: Float32,
         num_rows: Int32,
+        stride_x_bytes: Int64,
+        stride_o_bytes: Int64,
     ):
-        self._run_body(x, weight, out, eps, num_rows, self.schedule.prefill)
+        self._run_body(
+            x, weight, out, eps, num_rows, stride_x_bytes, stride_o_bytes, self.schedule.prefill
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -624,7 +641,7 @@ class FusedAddRmsNormSm100:
 
 
 class RmsNormDynamicSm100:
-    """Universal SM100/SM103 CuTe DSL BF16 RMSNorm supporting any dynamic H (div by 8) & T."""
+    """Universal SM100/SM103 CuTe DSL BF16 RMSNorm supporting any dynamic H (div by 8) & strided 2D T."""
 
     def __init__(self, *, threads: int = 256, use_pdl: bool = True) -> None:
         assert threads % 32 == 0
@@ -644,7 +661,11 @@ class RmsNormDynamicSm100:
         num_rows = Int32(cute.size(x, mode=[0]))
         hidden_size = Int32(cute.size(x, mode=[1]))
         if num_rows > Int32(0) and hidden_size > Int32(0):
-            self.kernel(x, weight, out, eps, hidden_size).launch(
+            stride_x_bytes = Int64(x.stride[0]) * Int64(2)
+            stride_o_bytes = Int64(out.stride[0]) * Int64(2)
+            self.kernel(
+                x, weight, out, eps, hidden_size, stride_x_bytes, stride_o_bytes
+            ).launch(
                 grid=(num_rows, 1, 1),
                 block=(self.threads, 1, 1),
                 stream=stream,
@@ -659,6 +680,8 @@ class RmsNormDynamicSm100:
         out: cute.Tensor,
         eps: Float32,
         hidden_size: Int32,
+        stride_x_bytes: Int64,
+        stride_o_bytes: Int64,
     ):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
@@ -672,10 +695,10 @@ class RmsNormDynamicSm100:
         )
 
         h_i64 = Int64(hidden_size)
-        row_off = Int64(row) * h_i64 * Int64(2)
-        x_row_addr = ptr_to_i64(x.iterator) + row_off
+        row64 = Int64(row)
+        x_row_addr = ptr_to_i64(x.iterator) + row64 * stride_x_bytes
         w_base_addr = ptr_to_i64(weight.iterator)
-        o_row_addr = ptr_to_i64(out.iterator) + row_off
+        o_row_addr = ptr_to_i64(out.iterator) + row64 * stride_o_bytes
 
         stride_elems = Int64(self.threads * 8)
         acc0 = Float32(0.0)
@@ -695,6 +718,302 @@ class RmsNormDynamicSm100:
             col_bytes = col * Int64(2)
             xv = load_u32x4_addr(x_row_addr + col_bytes, policy="L2::256B")
             wv = load_u32x4_addr(w_base_addr + col_bytes, policy="nc.L2::256B")
+            ov = tuple(norm_mul_bf16x2(xv[i], wv[i], inv_rms) for i in range(4))
+            store_u32x4_addr(o_row_addr + col_bytes, ov)
+            col = col + stride_elems
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
+
+class RmsNormGroupedSm100:
+    """Blackwell SM100/SM103 CuTe DSL Grouped 2D-Weight RMSNorm (`rmsnorm_grouped`).
+
+    Normalizes 3D strided BF16 `x [L, T, H]` with 2D contiguous `weight [L, H]` into
+    3D strided BF16 `out [L, T, H]` in a single AOT kernel launch:
+      out[l, t, :] = bf16(bf16(x[l, t, :] * inv_rms) * weight[l, :])
+    Fast single-pass warp-per-row path for H <= 1024 (covering Kimi K3 DSpark H=512
+    with zero SMEM and zero CTA barriers) plus universal 256-thread 2-pass for H > 1024.
+    """
+
+    def __init__(self, *, block_threads: int = 256, use_pdl: bool = True) -> None:
+        assert block_threads % 32 == 0 and block_threads >= 64
+        self.block_threads = int(block_threads)
+        self.block_warps = self.block_threads // 32
+        self.use_pdl = bool(use_pdl)
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        stream: cuda.CUstream,
+    ):
+        num_layers = Int32(x.shape[0])
+        num_tokens = Int32(x.shape[1])
+        hidden_size = Int32(x.shape[2])
+        if num_layers > Int32(0) and num_tokens > Int32(0) and hidden_size > Int32(0):
+            total_rows = num_layers * num_tokens
+            fdd_t = cute.fast_divmod_create_divisor_v2(num_tokens)
+            sx0_bytes = Int64(x.stride[0]) * Int64(2)
+            sx1_bytes = Int64(x.stride[1]) * Int64(2)
+            so0_bytes = Int64(out.stride[0]) * Int64(2)
+            so1_bytes = Int64(out.stride[1]) * Int64(2)
+            sw0_bytes = Int64(hidden_size) * Int64(2)
+
+            if hidden_size <= Int32(1024):
+                if total_rows <= Int32(128):
+                    self.warp_decode_kernel(
+                        x,
+                        weight,
+                        out,
+                        eps,
+                        total_rows,
+                        hidden_size,
+                        sx0_bytes,
+                        sx1_bytes,
+                        so0_bytes,
+                        so1_bytes,
+                        sw0_bytes,
+                        fdd_t,
+                    ).launch(
+                        grid=(total_rows, 1, 1),
+                        block=(32, 1, 1),
+                        stream=stream,
+                        use_pdl=self.use_pdl,
+                    )
+                else:
+                    grid_x = (total_rows - Int32(1)) // Int32(4) + Int32(1)
+                    self.warp_prefill_kernel(
+                        x,
+                        weight,
+                        out,
+                        eps,
+                        total_rows,
+                        hidden_size,
+                        sx0_bytes,
+                        sx1_bytes,
+                        so0_bytes,
+                        so1_bytes,
+                        sw0_bytes,
+                        fdd_t,
+                    ).launch(
+                        grid=(grid_x, 1, 1),
+                        block=(128, 1, 1),
+                        stream=stream,
+                        use_pdl=self.use_pdl,
+                    )
+            else:
+                self.block_kernel(
+                    x,
+                    weight,
+                    out,
+                    eps,
+                    hidden_size,
+                    sx0_bytes,
+                    sx1_bytes,
+                    so0_bytes,
+                    so1_bytes,
+                    sw0_bytes,
+                    fdd_t,
+                ).launch(
+                    grid=(total_rows, 1, 1),
+                    block=(self.block_threads, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+
+    @cute.jit
+    def _run_warp_body(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        total_rows: Int32,
+        hidden_size: Int32,
+        sx0_bytes: Int64,
+        sx1_bytes: Int64,
+        so0_bytes: Int64,
+        so1_bytes: Int64,
+        sw0_bytes: Int64,
+        fdd_t: cute.FastDivmodDivisorV2,
+        rows_per_cta: cutlass.Constexpr[int],
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+
+        if cutlass.const_expr(rows_per_cta == 1):
+            row_idx = bidx
+            lane = tid
+        else:
+            row_idx = bidx * rows_per_cta + (tid >> 5)
+            lane = tid & 31
+
+        in_bounds = row_idx < total_rows
+        safe_row = row_idx if in_bounds else Int32(0)
+        layer, tok = divmod(safe_row, fdd_t)
+        h_i64 = Int64(hidden_size)
+        w_row_addr = ptr_to_i64(weight.iterator) + Int64(layer) * sw0_bytes
+
+        # Preload layer weight before PDL wait to hide weight latency.
+        rW = cute.make_rmem_tensor((4, 4), Uint32)
+        rX = cute.make_rmem_tensor((4, 4), Uint32)
+        if cutlass.const_expr(rows_per_cta == 1) or in_bounds:
+            for g in cutlass.range_constexpr(4):
+                col = Int64(lane + g * 32) * Int64(8)
+                if col < h_i64:
+                    wv = load_u32x4_addr(w_row_addr + col * Int64(2), policy="nc.L2::256B")
+                    for i in cutlass.range_constexpr(4):
+                        rW[g, i] = wv[i]
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+
+        if cutlass.const_expr(rows_per_cta == 1) or in_bounds:
+            layer64 = Int64(layer)
+            tok64 = Int64(tok)
+            x_row_addr = ptr_to_i64(x.iterator) + layer64 * sx0_bytes + tok64 * sx1_bytes
+            o_row_addr = ptr_to_i64(out.iterator) + layer64 * so0_bytes + tok64 * so1_bytes
+
+            acc0 = Float32(0.0)
+            acc1 = Float32(0.0)
+            for g in cutlass.range_constexpr(4):
+                col = Int64(lane + g * 32) * Int64(8)
+                if col < h_i64:
+                    xv = load_u32x4_addr(x_row_addr + col * Int64(2), policy="L2::256B")
+                    for i in cutlass.range_constexpr(4):
+                        rX[g, i] = xv[i]
+                    acc0, acc1 = _accum_vec_squares(xv, 4, acc0, acc1)
+
+            total = warp_reduce_sum(acc0 + acc1, 32)
+            inv_rms = compute_inv_rms(total, eps, Float32(hidden_size))
+
+            for g in cutlass.range_constexpr(4):
+                col = Int64(lane + g * 32) * Int64(8)
+                if col < h_i64:
+                    ov = tuple(norm_mul_bf16x2(rX[g, i], rW[g, i], inv_rms) for i in range(4))
+                    store_u32x4_addr(o_row_addr + col * Int64(2), ov)
+
+    @cute.kernel
+    def warp_decode_kernel(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        total_rows: Int32,
+        hidden_size: Int32,
+        sx0_bytes: Int64,
+        sx1_bytes: Int64,
+        so0_bytes: Int64,
+        so1_bytes: Int64,
+        sw0_bytes: Int64,
+        fdd_t: cute.FastDivmodDivisorV2,
+    ):
+        self._run_warp_body(
+            x,
+            weight,
+            out,
+            eps,
+            total_rows,
+            hidden_size,
+            sx0_bytes,
+            sx1_bytes,
+            so0_bytes,
+            so1_bytes,
+            sw0_bytes,
+            fdd_t,
+            1,
+        )
+
+    @cute.kernel
+    def warp_prefill_kernel(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        total_rows: Int32,
+        hidden_size: Int32,
+        sx0_bytes: Int64,
+        sx1_bytes: Int64,
+        so0_bytes: Int64,
+        so1_bytes: Int64,
+        sw0_bytes: Int64,
+        fdd_t: cute.FastDivmodDivisorV2,
+    ):
+        self._run_warp_body(
+            x,
+            weight,
+            out,
+            eps,
+            total_rows,
+            hidden_size,
+            sx0_bytes,
+            sx1_bytes,
+            so0_bytes,
+            so1_bytes,
+            sw0_bytes,
+            fdd_t,
+            4,
+        )
+
+    @cute.kernel
+    def block_kernel(
+        self,
+        x: cute.Tensor,
+        weight: cute.Tensor,
+        out: cute.Tensor,
+        eps: Float32,
+        hidden_size: Int32,
+        sx0_bytes: Int64,
+        sx1_bytes: Int64,
+        so0_bytes: Int64,
+        so1_bytes: Int64,
+        sw0_bytes: Int64,
+        fdd_t: cute.FastDivmodDivisorV2,
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        tid, _, _ = cute.arch.thread_idx()
+        row_idx, _, _ = cute.arch.block_idx()
+
+        smem_alloc = _SmemAllocator()
+        s_warp = smem_alloc.allocate_tensor(
+            Float32, cute.make_layout((self.block_warps,)), 16
+        )
+
+        layer, tok = divmod(row_idx, fdd_t)
+        layer64 = Int64(layer)
+        tok64 = Int64(tok)
+        h_i64 = Int64(hidden_size)
+        x_row_addr = ptr_to_i64(x.iterator) + layer64 * sx0_bytes + tok64 * sx1_bytes
+        o_row_addr = ptr_to_i64(out.iterator) + layer64 * so0_bytes + tok64 * so1_bytes
+        w_row_addr = ptr_to_i64(weight.iterator) + layer64 * sw0_bytes
+
+        stride_elems = Int64(self.block_threads * 8)
+        acc0 = Float32(0.0)
+        acc1 = Float32(0.0)
+        col = Int64(tid) * Int64(8)
+        while col < h_i64:
+            col_bytes = col * Int64(2)
+            xv = load_u32x4_addr(x_row_addr + col_bytes, policy="L2::256B")
+            acc0, acc1 = _accum_vec_squares(xv, 4, acc0, acc1)
+            col = col + stride_elems
+
+        total = _block_reduce_row(acc0 + acc1, tid, 32, self.block_warps, s_warp)
+        inv_rms = compute_inv_rms(total, eps, Float32(hidden_size))
+
+        col = Int64(tid) * Int64(8)
+        while col < h_i64:
+            col_bytes = col * Int64(2)
+            xv = load_u32x4_addr(x_row_addr + col_bytes, policy="L2::256B")
+            wv = load_u32x4_addr(w_row_addr + col_bytes, policy="nc.L2::256B")
             ov = tuple(norm_mul_bf16x2(xv[i], wv[i], inv_rms) for i in range(4))
             store_u32x4_addr(o_row_addr + col_bytes, ov)
             col = col + stride_elems
@@ -800,15 +1119,17 @@ def compile_rmsnorm_sm100(
     *,
     use_pdl: bool = True,
 ) -> Any:
-    """Compile RmsNormSm100 with TVM-FFI ABI and dynamic SymInt `num_rows`."""
+    """Compile RmsNormSm100 with TVM-FFI ABI and dynamic SymInt `num_rows` & row strides."""
     h = int(hidden_size)
     num_rows = cute.sym_int32()
-    fake_x = make_fake_compact_tensor(
-        cutlass.BFloat16, (num_rows, h), stride_order=(1, 0), assumed_align=32
+    stride_x = cute.sym_int64()
+    stride_o = cute.sym_int64()
+    fake_x = make_fake_tensor(
+        cutlass.BFloat16, (num_rows, h), stride=(stride_x, 1), assumed_align=32
     )
     fake_w = make_fake_compact_tensor(cutlass.BFloat16, (h,), assumed_align=32)
-    fake_o = make_fake_compact_tensor(
-        cutlass.BFloat16, (num_rows, h), stride_order=(1, 0), assumed_align=32
+    fake_o = make_fake_tensor(
+        cutlass.BFloat16, (num_rows, h), stride=(stride_o, 1), assumed_align=32
     )
     fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
 
@@ -862,19 +1183,62 @@ def compile_rmsnorm_dynamic_sm100(
     threads: int = 256,
     use_pdl: bool = True,
 ) -> Any:
-    """Compile RmsNormDynamicSm100 with TVM-FFI ABI and dynamic SymInt (T, H % 8 == 0)."""
+    """Compile RmsNormDynamicSm100 with TVM-FFI ABI and dynamic SymInt (T, H % 8 == 0, strides)."""
     num_rows = cute.sym_int32()
     hidden_size = cute.sym_int32(divisibility=8)
-    fake_x = make_fake_compact_tensor(
-        cutlass.BFloat16, (num_rows, hidden_size), stride_order=(1, 0), assumed_align=16
+    stride_x = cute.sym_int64()
+    stride_o = cute.sym_int64()
+    fake_x = make_fake_tensor(
+        cutlass.BFloat16, (num_rows, hidden_size), stride=(stride_x, 1), assumed_align=16
     )
     fake_w = make_fake_compact_tensor(cutlass.BFloat16, (hidden_size,), assumed_align=16)
-    fake_o = make_fake_compact_tensor(
-        cutlass.BFloat16, (num_rows, hidden_size), stride_order=(1, 0), assumed_align=16
+    fake_o = make_fake_tensor(
+        cutlass.BFloat16, (num_rows, hidden_size), stride=(stride_o, 1), assumed_align=16
     )
     fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
     return cute.compile(
         RmsNormDynamicSm100(threads=threads, use_pdl=use_pdl),
+        fake_x,
+        fake_w,
+        fake_o,
+        Float32(1e-5),
+        fake_stream,
+        options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
+    )
+
+
+def compile_rmsnorm_grouped_sm100(
+    arch_tag: str,
+    *,
+    block_threads: int = 256,
+    use_pdl: bool = True,
+) -> Any:
+    """Compile RmsNormGroupedSm100 with TVM-FFI ABI for 3D strided [L, T, H] & 2D weight [L, H]."""
+    num_layers = cute.sym_int32()
+    num_tokens = cute.sym_int32()
+    hidden_size = cute.sym_int32(divisibility=8)
+    sx0 = cute.sym_int64()
+    sx1 = cute.sym_int64()
+    so0 = cute.sym_int64()
+    so1 = cute.sym_int64()
+    fake_x = make_fake_tensor(
+        cutlass.BFloat16,
+        (num_layers, num_tokens, hidden_size),
+        stride=(sx0, sx1, 1),
+        assumed_align=16,
+    )
+    fake_w = make_fake_compact_tensor(
+        cutlass.BFloat16, (num_layers, hidden_size), stride_order=(1, 0), assumed_align=16
+    )
+    fake_o = make_fake_tensor(
+        cutlass.BFloat16,
+        (num_layers, num_tokens, hidden_size),
+        stride=(so0, so1, 1),
+        assumed_align=16,
+    )
+    fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+    return cute.compile(
+        RmsNormGroupedSm100(block_threads=block_threads, use_pdl=use_pdl),
         fake_x,
         fake_w,
         fake_o,
@@ -935,7 +1299,19 @@ def get_aot_specs(
             op_name="rmsnorm",
             static_key=canonicalize_key(dtype="bf16", hidden_size="dynamic"),
             compile_fn=lambda arch: compile_rmsnorm_dynamic_sm100(arch, use_pdl=use_pdl),
-            description="Blackwell SM100/SM103 CuTe DSL BF16 RMSNorm (universal dynamic H % 8 == 0 & T, PDL)",
+            description=(
+                "Blackwell SM100/SM103 CuTe DSL BF16 RMSNorm "
+                "(universal dynamic H % 8 == 0 & strided 2D T, PDL)"
+            ),
+        ),
+        CuteAotSpec(
+            op_name="rmsnorm_grouped",
+            static_key=canonicalize_key(dtype="bf16", hidden_size="dynamic"),
+            compile_fn=lambda arch: compile_rmsnorm_grouped_sm100(arch, use_pdl=use_pdl),
+            description=(
+                "Blackwell SM100/SM103 CuTe DSL BF16 Grouped 2D-Weight RMSNorm "
+                "(3D strided [L, T, H], 2D weight [L, H], universal dynamic H % 8 == 0, PDL)"
+            ),
         ),
         CuteAotSpec(
             op_name="fused_add_rmsnorm",
