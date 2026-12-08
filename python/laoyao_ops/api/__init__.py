@@ -8,11 +8,14 @@ from laoyao_ops.api.activation import (
     situ_and_mul_mxfp8_quant,
 )
 from laoyao_ops.api.attention import (
+    dense_mla_fwd,
+    merge_attn_states,
     mla_kv_cache_insert,
     mla_kv_gather_upconvert,
     mla_output_gate,
     mla_q_concat_quant,
     mla_value_gate,
+    sparse_mla_fwd_fp8_ds,
 )
 from laoyao_ops.api.dsa import (
     dsa_indexer_mqa_logits_paged,
@@ -75,6 +78,7 @@ __all__ = [
     "argmax_sample",
     "attn_residual",
     "deepgemm_packed_scale_shape",
+    "dense_mla_fwd",
     "dsa_indexer_mqa_logits_paged",
     "dsa_indexer_mqa_logits_prefill",
     "dspark_rejection_sample",
@@ -94,6 +98,7 @@ __all__ = [
     "kda_recoverssm_verify",
     "kda_state_copy",
     "layernorm_fp32",
+    "merge_attn_states",
     "mla_kv_cache_insert",
     "mla_kv_gather_upconvert",
     "mla_output_gate",
@@ -121,6 +126,7 @@ __all__ = [
     "situ_and_mul",
     "situ_and_mul_mxfp8_quant",
     "skinny_bf16_gemm",
+    "sparse_mla_fwd_fp8_ds",
     "top_k_top_p_sample",
     "top_p_sample",
 ]

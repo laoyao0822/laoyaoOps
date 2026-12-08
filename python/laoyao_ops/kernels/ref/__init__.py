@@ -30,6 +30,12 @@ from laoyao_ops.kernels.ref.kda import (
     kda_state_copy_ref,
 )
 from laoyao_ops.kernels.ref.kimi_k3 import attn_residual_ref
+from laoyao_ops.kernels.ref.mla_dense_merge import (
+    dense_mla_fwd_ref,
+    merge_attn_states_ref,
+    pack_fp8_ds_mla_kv_ref,
+    sparse_mla_fwd_fp8_ds_ref,
+)
 from laoyao_ops.kernels.ref.mla_helpers import (
     mla_kv_cache_insert_ref,
     mla_kv_gather_upconvert_ref,
@@ -67,6 +73,7 @@ __all__ = [
     "attn_residual_ref",
     "dequantize_mxfp4_ref",
     "dequantize_mxfp8_ref",
+    "dense_mla_fwd_ref",
     "dsa_indexer_mqa_logits_paged_ref",
     "dsa_indexer_mqa_logits_prefill_ref",
     "dspark_rejection_sample_ref",
@@ -87,6 +94,7 @@ __all__ = [
     "kda_state_copy_ref",
     "latent_moe_routed_ref",
     "layernorm_fp32_ref",
+    "merge_attn_states_ref",
     "mla_kv_cache_insert_ref",
     "mla_kv_gather_upconvert_ref",
     "mla_output_gate_ref",
@@ -100,6 +108,7 @@ __all__ = [
     "mxfp4_grouped_gemm_ref",
     "mxfp4_quant_ref",
     "mxfp8_quant_ref",
+    "pack_fp8_ds_mla_kv_ref",
     "pack_mxfp4_moe_weights_ref",
     "quantize_mxfp4_ref",
     "rmsnorm_grouped_ref",
@@ -112,5 +121,6 @@ __all__ = [
     "situ_and_mul_mxfp8_quant_ref",
     "situ_and_mul_ref",
     "skinny_bf16_gemm_ref",
+    "sparse_mla_fwd_fp8_ds_ref",
     "unswizzle_ue8m0_32_4_4_ref",
 ]
