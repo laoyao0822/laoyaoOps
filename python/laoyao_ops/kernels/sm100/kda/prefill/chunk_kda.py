@@ -18,6 +18,8 @@ from laoyao_ops._core.registry import CudaAotSpec, canonicalize_key
 _CU_PATH = Path(__file__).resolve().with_name("chunk_kda.cu")
 _BT = 64
 _HEAD_DIM = 128
+_SEG_MIN_CHUNKS = 18
+_MAX_SEG_HEAD_SLOTS = 256
 
 
 def _align_up_256(x: int) -> int:
@@ -41,10 +43,11 @@ def kda_chunk_prefill_workspace_bytes(
 
     max_chunks = (num_tokens + (_BT - 1) * num_seqs) // _BT
     ch = max_chunks * num_heads
+    seg_slots = min(ch, _MAX_SEG_HEAD_SLOTS) if max_chunks >= _SEG_MIN_CHUNKS else 0
 
     off = 0
     off = _align_up_256(off + 16)                                     # meta_hdr (4 x u32)
-    off = _align_up_256(off + num_seqs * 16)                          # seq_meta (N x 16B)
+    off = _align_up_256(off + num_seqs * 32)                          # seq_meta (N x 32B)
     off = _align_up_256(off + max_chunks * 16)                        # chunk_meta (mc x 16B)
     off = _align_up_256(off + ch * _BT * _HEAD_DIM * 2)               # k_scaled [mc, H, 64, 128] bf16
     off = _align_up_256(off + ch * _BT * _HEAD_DIM * 2)               # q_scaled [mc, H, 64, 128] bf16
@@ -52,6 +55,9 @@ def kda_chunk_prefill_workspace_bytes(
     off = _align_up_256(off + ch * _BT * _BT * 2)                     # a_qk     [mc, H, 64, 64]  bf16
     off = _align_up_256(off + ch * _BT * _BT * 2)                     # a_beta   [mc, H, 64, 64]  bf16
     off = _align_up_256(off + ch * _HEAD_DIM * 4)                     # gk_last_exp [mc, H, 128]  fp32
+    if seg_slots > 0:
+        off = _align_up_256(off + seg_slots * _HEAD_DIM * _HEAD_DIM * 2)  # seg_A [slots, 128, 128] bf16
+        off = _align_up_256(off + seg_slots * _HEAD_DIM * _HEAD_DIM * 4)  # seg_B [slots, 128, 128] fp32
     # Add 256B slack so any caller-provided base pointer can be aligned up to 256B in-place.
     return off + 256
 
