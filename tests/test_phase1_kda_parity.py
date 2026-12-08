@@ -428,6 +428,10 @@ def test_recoverssm_verify_token_indx_scattered_subset() -> None:
         (4, 2, torch.bfloat16, torch.bfloat16, "SD", torch.int32, False, False, False),
         (4, 4, torch.bfloat16, torch.bfloat16, "DS", torch.int64, False, False, False),
         (32, 5, torch.bfloat16, torch.bfloat16, "DS", torch.int64, False, False, False),  # BF16 5-warp DS WS
+        (64, 6, torch.bfloat16, torch.bfloat16, "DS", torch.int64, False, False, False),  # BF16 5-warp DS WS Q=6 multi-wave
+        (64, 6, torch.bfloat16, torch.bfloat16, "DS", torch.int64, False, True, False),   # BF16 5-warp DS WS Q=6 + o_norm
+        (64, 6, torch.bfloat16, torch.bfloat16, "DS", torch.int32, True, False, False),   # BF16 5-warp DS WS Q=6 + TMEM f_b
+        (64, 6, torch.bfloat16, torch.bfloat16, "DS", torch.int64, True, True, False),    # BF16 5-warp DS WS Q=6 + TMEM f_b + o_norm
         (32, 5, torch.bfloat16, torch.bfloat16, "SD", torch.int32, False, False, False),  # BF16 4-warp SD kStdFast
         (6, 6, torch.bfloat16, torch.bfloat16, "SD", torch.int64, True, True, True),      # BF16 General Deferred Q=6
         (4, 8, torch.bfloat16, torch.float32, "DS", torch.int32, False, True, False),     # BF16 General Q=8 + o_norm
