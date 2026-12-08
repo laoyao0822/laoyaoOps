@@ -22,6 +22,12 @@ from laoyao_ops.kernels.ref.dsa_prologue import (
     dsa_indexer_k_quant_insert_ref,
     dsa_indexer_q_quant_fold_ref,
 )
+from laoyao_ops.kernels.ref.dsa_topk import (
+    dsa_fused_mqa_topk_prefill_ref,
+    dsa_mqa_scores_ref,
+    dsa_topk_select_ref,
+    sparse_mla_index_remap_ref,
+)
 from laoyao_ops.kernels.ref.dspark_sampling import (
     dspark_rejection_sample_ref,
     gumbel_noised_argmax_ref,
@@ -83,12 +89,15 @@ __all__ = [
     "dequantize_mxfp4_ref",
     "dequantize_mxfp8_ref",
     "dense_mla_fwd_ref",
+    "dsa_fused_mqa_topk_prefill_ref",
     "dsa_fused_prologue_ref",
     "dsa_indexer_k_gather_ref",
     "dsa_indexer_k_quant_insert_ref",
     "dsa_indexer_mqa_logits_paged_ref",
     "dsa_indexer_mqa_logits_prefill_ref",
     "dsa_indexer_q_quant_fold_ref",
+    "dsa_mqa_scores_ref",
+    "dsa_topk_select_ref",
     "dspark_rejection_sample_ref",
     "fp8_quant_ref",
     "fp8_static_quant_ref",
@@ -136,5 +145,6 @@ __all__ = [
     "skinny_bf16_gemm_ref",
     "sparse_mla_fwd_fp8_ds_ref",
     "sparse_mla_fwd_ref",
+    "sparse_mla_index_remap_ref",
     "unswizzle_ue8m0_32_4_4_ref",
 ]

@@ -1,0 +1,750 @@
+"""GPU E2E verification suite for Phase 2 DSA Top-K Selection, Fused MQA+Top-K Prefill, and Sparse MLA Index Remap.
+
+Covers:
+1. `dsa_topk_select` (P2-07a):
+   - FP32 & BF16 logits (including row-strided slices)
+   - K in {64, 512, 1024, 2048} and non-power-of-2 K
+   - Short-context bypass (L == 0, L < K, L == K)
+   - Medium & long contexts (L = 4096, 32768, 65536) across both SM103 DSMEM cluster
+     (T = 1, 4, 16) and 1-CTA (T = 128) regimes
+   - NaN canonicalization (scattered NaNs, half-NaN, all-NaN rows)
+   - Exact deterministic smallest-index tie breaking (all-equal, constant, K-boundary ties)
+   - Prefill [row_starts, row_ends) with non-zero starts & OOB clamping
+   - Empty T == 0 batch, fail-fast contract checks, CUDA Graph capture + mutated replay
+2. `dsa_fused_mqa_topk_prefill` (P2-07b):
+   - FP8 (UE8M0x4 k_scales with optional q_scales, and FP32 k_scales)
+   - MXFP4 (packed E2M1FN uint8 + UE8M0x4 q_scales & k_scales)
+   - K in {512, 1024, 2048}, short context (<= K) and long context (4096..65536)
+   - Ragged multi-sequence causal/windowed [cu_seqlen_ks, cu_seqlen_ke)
+   - Adversarial constant / all-ties inputs forcing Pass 3 streaming exact recovery
+   - Empty M == 0 / N == 0, fail-fast checks, CUDA Graph capture + replay + workspace UAF check
+3. `sparse_mla_index_remap` (P2-08):
+   - compact_to_front=True and False
+   - Scattered -1s, OOB logical indices, negative/OOB req_ids
+   - idx_mapping indirection, custom block_stride_rows, non-power-of-2 block_size
+   - Strided block_table / topk_indices, exact in-place remap, K=0, T=0
+   - Chained `dsa_topk_select -> sparse_mla_index_remap` PDL CUDA Graph capture + replay
+"""
+
+from __future__ import annotations
+
+import sys
+
+import torch
+
+from laoyao_ops import (
+    KVCacheFormat,
+    aot_status,
+    dsa_fused_mqa_topk_prefill,
+    dsa_topk_select,
+    sparse_mla_index_remap,
+)
+from laoyao_ops._core.workspace import clear_workspaces
+from laoyao_ops.kernels.ref import (
+    dsa_fused_mqa_topk_prefill_ref,
+    dsa_mqa_scores_ref,
+    dsa_topk_select_ref,
+    sparse_mla_index_remap_ref,
+)
+
+
+def _assert_raises(exc_type: type[BaseException], fn, label: str) -> None:
+    try:
+        fn()
+    except exc_type:
+        return
+    raise AssertionError(f"{label}: expected {exc_type.__name__} (fail-fast)")
+
+
+def _assert_topk_exact_set(
+    got: torch.Tensor,
+    ref: torch.Tensor,
+    lengths: list[int],
+    top_k: int,
+    label: str,
+) -> None:
+    assert got.shape == ref.shape and got.dtype == torch.int32, (
+        f"{label}: shape/dtype mismatch got={got.shape}/{got.dtype}, ref={ref.shape}/{ref.dtype}"
+    )
+    got_cpu = got.detach().cpu()
+    ref_cpu = ref.detach().cpu()
+    for r, length in enumerate(lengths):
+        if length <= top_k:
+            assert torch.equal(got_cpu[r], ref_cpu[r]), (
+                f"{label} row {r} (short L={length} <= K={top_k}): got={got_cpu[r][:16]} ref={ref_cpu[r][:16]}"
+            )
+        else:
+            g_sorted = torch.sort(got_cpu[r]).values
+            r_sorted = torch.sort(ref_cpu[r]).values
+            assert torch.equal(g_sorted, r_sorted), (
+                f"{label} row {r} (L={length}, K={top_k}): index set mismatch "
+                f"(diff count={(g_sorted != r_sorted).sum().item()})"
+            )
+
+
+def _assert_fused_topk_matches(
+    got: torch.Tensor,
+    ref: torch.Tensor,
+    row_scores: list[torch.Tensor],
+    top_k: int,
+    label: str,
+    *,
+    require_exact_set: bool = False,
+) -> None:
+    assert got.shape == ref.shape and got.dtype == torch.int32
+    got_cpu = got.detach().cpu()
+    ref_cpu = ref.detach().cpu()
+    for r, sc in enumerate(row_scores):
+        length = sc.numel()
+        if length <= top_k:
+            assert torch.equal(got_cpu[r], ref_cpu[r]), (
+                f"{label} row {r} short L={length}: got={got_cpu[r][:16]} ref={ref_cpu[r][:16]}"
+            )
+            continue
+
+        g_row = got_cpu[r]
+        r_row = ref_cpu[r]
+        assert int(g_row.min().item()) >= 0 and int(g_row.max().item()) < length, (
+            f"{label} row {r}: out-of-range index [{g_row.min().item()}, {g_row.max().item()}] for L={length}"
+        )
+        assert torch.unique(g_row).numel() == top_k, (
+            f"{label} row {r}: duplicate indices ({torch.unique(g_row).numel()} unique != {top_k})"
+        )
+
+        if require_exact_set:
+            assert torch.equal(torch.sort(g_row).values, torch.sort(r_row).values), (
+                f"{label} row {r}: expected exact index set equality on deterministic tie/exact case"
+            )
+            continue
+
+        sc_cpu = sc.detach().cpu().float()
+        g_vals = sc_cpu[g_row.to(torch.long)]
+        r_vals = sc_cpu[r_row.to(torch.long)]
+        g_min = float(g_vals.min().item())
+        r_min = float(r_vals.min().item())
+        tol = max(1e-3, 1e-3 * abs(r_min))
+        assert g_min >= r_min - tol, (
+            f"{label} row {r}: K-th threshold too low: got_min={g_min:.6f}, ref_min={r_min:.6f}, tol={tol:.6f}"
+        )
+        g_sum = float(g_vals.sum().item())
+        r_sum = float(r_vals.sum().item())
+        rel_sum = abs(g_sum - r_sum) / max(abs(r_sum), 1.0)
+        assert rel_sum < 1e-3, (
+            f"{label} row {r}: top-K score sum mismatch got={g_sum:.4f} ref={r_sum:.4f} rel={rel_sum:.6f}"
+        )
+
+
+def _pack_ue8m0x4(exp_tensor: torch.Tensor) -> torch.Tensor:
+    """Pack `[..., 4]` uint8 UE8M0 exponents into `[...]` int32."""
+    assert exp_tensor.dtype == torch.uint8 and exp_tensor.shape[-1] == 4
+    return exp_tensor.contiguous().view(torch.int32).squeeze(-1).contiguous()
+
+
+def _make_fp8_inputs(
+    m: int,
+    n: int,
+    dev: torch.device,
+    *,
+    scale_mode: str,
+    seed: int,
+    constant: bool = False,
+):
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(seed)
+    if constant:
+        q = torch.ones((m, 32, 128), dtype=torch.float32, device=dev).to(torch.float8_e4m3fn)
+        k = torch.ones((n, 128), dtype=torch.float32, device=dev).to(torch.float8_e4m3fn)
+        weights = torch.ones((m, 32), dtype=torch.float32, device=dev)
+        if scale_mode == "fp32":
+            k_scales = torch.ones((n,), dtype=torch.float32, device=dev)
+            q_scales = None
+        else:
+            k_scales = torch.full((n,), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+            q_scales = (
+                torch.full((m, 32), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+                if scale_mode == "ue8m0_qk"
+                else None
+            )
+        return q, k, k_scales, q_scales, weights
+
+    q = (torch.randn((m, 32, 128), generator=gen, device=dev, dtype=torch.float32) * 1.5).to(
+        torch.float8_e4m3fn
+    )
+    k = (torch.randn((n, 128), generator=gen, device=dev, dtype=torch.float32) * 1.5).to(
+        torch.float8_e4m3fn
+    )
+    weights = torch.randn((m, 32), generator=gen, device=dev, dtype=torch.float32) * 0.5 + 0.25
+    if scale_mode == "fp32":
+        k_scales = torch.rand((n,), generator=gen, device=dev, dtype=torch.float32) * 1.5 + 0.25
+        q_scales = None
+    elif scale_mode == "ue8m0_k":
+        k_exp = torch.randint(123, 131, (n, 4), generator=gen, device=dev, dtype=torch.uint8)
+        k_scales = _pack_ue8m0x4(k_exp)
+        q_scales = None
+    elif scale_mode == "ue8m0_qk":
+        k_exp = torch.randint(123, 131, (n, 4), generator=gen, device=dev, dtype=torch.uint8)
+        q_exp = torch.randint(124, 130, (m, 32, 4), generator=gen, device=dev, dtype=torch.uint8)
+        k_scales = _pack_ue8m0x4(k_exp)
+        q_scales = _pack_ue8m0x4(q_exp)
+    else:
+        raise ValueError(f"unknown scale_mode={scale_mode}")
+    return q, k, k_scales, q_scales, weights
+
+
+def _make_mxfp4_inputs(m: int, n: int, dev: torch.device, *, seed: int, constant: bool = False):
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(seed)
+    if constant:
+        # 0x22 = two nibbles of code 2 (+1.0)
+        q = torch.full((m, 32, 64), 0x22, dtype=torch.uint8, device=dev)
+        k = torch.full((n, 64), 0x22, dtype=torch.uint8, device=dev)
+        k_scales = torch.full((n,), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+        q_scales = torch.full((m, 32), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+        weights = torch.ones((m, 32), dtype=torch.float32, device=dev)
+        return q, k, k_scales, q_scales, weights
+
+    q = torch.randint(0, 256, (m, 32, 64), generator=gen, device=dev, dtype=torch.uint8)
+    k = torch.randint(0, 256, (n, 64), generator=gen, device=dev, dtype=torch.uint8)
+    k_exp = torch.randint(123, 131, (n, 4), generator=gen, device=dev, dtype=torch.uint8)
+    q_exp = torch.randint(124, 130, (m, 32, 4), generator=gen, device=dev, dtype=torch.uint8)
+    k_scales = _pack_ue8m0x4(k_exp)
+    q_scales = _pack_ue8m0x4(q_exp)
+    weights = torch.randn((m, 32), generator=gen, device=dev, dtype=torch.float32) * 0.5 + 0.25
+    return q, k, k_scales, q_scales, weights
+
+
+# ---------------------------------------------------------------------------
+# 1. dsa_topk_select Tests (P2-07a)
+# ---------------------------------------------------------------------------
+
+
+def test_dsa_topk_select() -> None:
+    torch.manual_seed(101)
+    dev = torch.device("cuda")
+
+    # (a) FP32 & BF16 across T={1, 4, 16, 128}, K={64, 512, 1024, 2048}, L={4096, 32768, 65536}
+    configs = [
+        # (T, max_cols, top_k, dtype, row_pad)
+        (1, 4096, 64, torch.float32, 0),
+        (1, 32768, 2048, torch.float32, 17),
+        (1, 65536, 2048, torch.bfloat16, 0),
+        (4, 32768, 512, torch.float32, 0),
+        (4, 65536, 1024, torch.bfloat16, 13),
+        (16, 32768, 2048, torch.float32, 0),
+        (16, 65536, 2048, torch.bfloat16, 0),
+        (128, 4096, 512, torch.float32, 0),
+        (128, 32768, 2048, torch.float32, 7),
+        (128, 32768, 1024, torch.bfloat16, 0),
+    ]
+    for idx, (t_rows, max_cols, top_k, dtype, pad) in enumerate(configs):
+        raw = torch.randn((t_rows, max_cols + pad), dtype=dtype, device=dev) * 3.0
+        logits = raw[:, :max_cols]  # row-strided when pad > 0
+        # Mix short (L == 0, L < K, L == K) and long lengths
+        lens = []
+        for r in range(t_rows):
+            if r == 0 and t_rows >= 4:
+                lens.append(0)
+            elif r == 1 and t_rows >= 4:
+                lens.append(min(top_k // 2, max_cols))
+            elif r == 2 and t_rows >= 4:
+                lens.append(min(top_k, max_cols))
+            else:
+                lens.append(max_cols - ((r * 37) % max(1, max_cols // 4)))
+        seq_lens = torch.tensor(lens, dtype=torch.int32, device=dev)
+
+        got = dsa_topk_select(logits, seq_lens=seq_lens, top_k=top_k)
+        ref = dsa_topk_select_ref(logits, seq_lens=seq_lens, top_k=top_k)
+        _assert_topk_exact_set(got, ref, lens, top_k, f"topk_cfg[{idx}] T={t_rows} L={max_cols} K={top_k} {dtype}")
+
+    # (b) NaN handling + all-equal ties + partial K-boundary ties (both cluster & 1-CTA, FP32 & BF16)
+    for dtype in (torch.float32, torch.bfloat16):
+        for t_rows, max_cols, top_k in ((6, 32768, 2048), (72, 24576, 512)):
+            logits = torch.randn((t_rows, max_cols), dtype=dtype, device=dev)
+            # Row 0: all equal constants (tests exact deterministic tie-breaking + overflow recovery)
+            logits[0].fill_(1.25)
+            # Row 1: all NaN (canonicalized to -inf -> picks 0..K-1)
+            logits[1].fill_(float("nan"))
+            # Row 2: half NaN, half finite
+            logits[2, ::2] = float("nan")
+            # Row 3: exact K-boundary tie: top 100 are 10.0, next 5000 are 5.0, rest -1.0
+            logits[3].fill_(-1.0)
+            logits[3, 1000:6000] = 5.0
+            logits[3, 50:150] = 10.0
+            # Row 4: -0.0 and +0.0 mixed with -inf and +inf
+            logits[4].fill_(-0.0)
+            logits[4, ::3] = 0.0
+            logits[4, 10:20] = float("inf")
+            logits[4, 20:40] = float("-inf")
+            # Row 5: short L == top_k with NaNs (bypass should still emit 0..L-1)
+            logits[5].fill_(float("nan"))
+
+            lens = [max_cols] * t_rows
+            lens[5] = top_k
+            seq_lens = torch.tensor(lens, dtype=torch.int32, device=dev)
+            got = dsa_topk_select(logits, seq_lens=seq_lens, top_k=top_k)
+            ref = dsa_topk_select_ref(logits, seq_lens=seq_lens, top_k=top_k)
+            _assert_topk_exact_set(got, ref, lens, top_k, f"topk_nan_ties T={t_rows} {dtype}")
+
+    # (c) Prefill [row_starts, row_ends) with non-zero starts & OOB clamping
+    for dtype in (torch.float32, torch.bfloat16):
+        t_rows, max_cols, top_k = 10, 12000, 512
+        logits = torch.randn((t_rows, max_cols), dtype=dtype, device=dev)
+        starts_list = [0, 100, 500, 2000, 11500, -10, 4000, 8000, 300, 1234]
+        ends_list = [4000, 6000, 800, 9500, 13000, 5000, 4000, 7000, 10000, 12000]
+        row_starts = torch.tensor(starts_list, dtype=torch.int32, device=dev)
+        row_ends = torch.tensor(ends_list, dtype=torch.int32, device=dev)
+        clamped_lens = [
+            max(0, min(e, max_cols) - max(0, min(s, max_cols)))
+            for s, e in zip(starts_list, ends_list)
+        ]
+        got = dsa_topk_select(logits, row_starts, row_ends, top_k=top_k)
+        ref = dsa_topk_select_ref(logits, row_starts, row_ends, top_k=top_k)
+        _assert_topk_exact_set(got, ref, clamped_lens, top_k, f"topk_prefill {dtype}")
+
+    # (d) T == 0 empty batch & max_cols == 0
+    empty_logits = torch.empty((0, 4096), dtype=torch.float32, device=dev)
+    empty_lens = torch.empty((0,), dtype=torch.int32, device=dev)
+    out0 = dsa_topk_select(empty_logits, seq_lens=empty_lens, top_k=2048)
+    assert out0.shape == (0, 2048) and out0.dtype == torch.int32
+
+    zero_cols = torch.empty((4, 0), dtype=torch.bfloat16, device=dev)
+    out_zc = dsa_topk_select(zero_cols, top_k=64)
+    assert out_zc.shape == (4, 64) and (out_zc == -1).all()
+
+    # (e) Fail-fast contracts
+    l_ok = torch.randn((4, 128), dtype=torch.float32, device=dev)
+    s_ok = torch.full((4,), 100, dtype=torch.int32, device=dev)
+    _assert_raises(ValueError, lambda: dsa_topk_select(l_ok, row_ends=s_ok, seq_lens=s_ok, top_k=16), "both ends & seq_lens")
+    _assert_raises(ValueError, lambda: dsa_topk_select(l_ok, top_k=0), "top_k=0")
+    _assert_raises(ValueError, lambda: dsa_topk_select(l_ok.half(), top_k=16), "fp16 unsupported")
+
+    # (f) CUDA Graph capture + mutated replay (both cluster & single-CTA)
+    for t_rows, max_cols, top_k in ((8, 32768, 2048), (72, 8192, 512)):
+        g_logits = torch.randn((t_rows, max_cols), dtype=torch.float32, device=dev)
+        g_lens = torch.full((t_rows,), max_cols - 100, dtype=torch.int32, device=dev)
+        g_out = torch.empty((t_rows, top_k), dtype=torch.int32, device=dev)
+
+        # Warmup
+        dsa_topk_select(g_logits, seq_lens=g_lens, top_k=top_k, out=g_out)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            dsa_topk_select(g_logits, seq_lens=g_lens, top_k=top_k, out=g_out)
+
+        # Mutate inputs and replay
+        g_logits.normal_(mean=0.0, std=2.0)
+        g_logits[0, :50] = float("nan")
+        g_lens.fill_(max_cols - 500)
+        g_lens[1] = top_k // 2
+        graph.replay()
+        torch.cuda.synchronize()
+
+        ref = dsa_topk_select_ref(g_logits, seq_lens=g_lens, top_k=top_k)
+        _assert_topk_exact_set(g_out, ref, g_lens.cpu().tolist(), top_k, f"topk_cudagraph T={t_rows}")
+
+    print("[PASS] test_dsa_topk_select")
+
+
+# ---------------------------------------------------------------------------
+# 2. dsa_fused_mqa_topk_prefill Tests (P2-07b)
+# ---------------------------------------------------------------------------
+
+
+def test_dsa_fused_mqa_topk_prefill() -> None:
+    dev = torch.device("cuda")
+
+    # (a) FP8 (UE8M0x4 & FP32 scales) across short/medium/long contexts and K={512, 1024, 2048}
+    fp8_cases = [
+        # (M, N, top_k, scale_mode)
+        (6, 1024, 512, "fp32"),
+        (10, 4096, 512, "fp32"),
+        (10, 4096, 1024, "ue8m0_k"),
+        (8, 20480, 2048, "fp32"),      # > 16384 -> triggers Pass 1 sample gate + Pass 2 scan
+        (8, 20480, 1024, "ue8m0_k"),
+        (8, 20480, 2048, "ue8m0_qk"),
+        (5, 65536, 2048, "ue8m0_k"),   # 64K keys
+        (5, 65536, 512, "fp32"),
+    ]
+    for ci, (m, n, top_k, smode) in enumerate(fp8_cases):
+        q, k, k_scales, q_scales, weights = _make_fp8_inputs(m, n, dev, scale_mode=smode, seed=200 + ci)
+        # Mix short-context bypass rows, non-zero ks, causal/ragged ke
+        ks_list, ke_list = [], []
+        for r in range(m):
+            if r == 0:
+                ks_list.append(0)
+                ke_list.append(min(top_k // 2, n))  # short bypass
+            elif r == 1:
+                ks_list.append(0)
+                ke_list.append(min(top_k, n))       # exact L == K bypass
+            elif r == 2:
+                ks_list.append(128)
+                ke_list.append(n)                   # non-zero ks
+            else:
+                ks_list.append((r * 64) % max(1, n // 4))
+                ke_list.append(n - ((r * 37) % max(1, n // 8)))
+        cu_ks = torch.tensor(ks_list, dtype=torch.int32, device=dev)
+        cu_ke = torch.tensor(ke_list, dtype=torch.int32, device=dev)
+
+        got = dsa_fused_mqa_topk_prefill(
+            q,
+            k,
+            k_scales,
+            weights,
+            cu_ks,
+            cu_ke,
+            q_scales=q_scales,
+            kv_format=KVCacheFormat.FP8_E4M3,
+            top_k=top_k,
+        )
+        row_scores = dsa_mqa_scores_ref(
+            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=KVCacheFormat.FP8_E4M3
+        )
+        ref = dsa_fused_mqa_topk_prefill_ref(
+            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=KVCacheFormat.FP8_E4M3, top_k=top_k
+        )
+        _assert_fused_topk_matches(
+            got, ref, row_scores, top_k, f"fused_fp8[{ci}] M={m} N={n} K={top_k} {smode}"
+        )
+
+    # (b) MXFP4 across short/medium/long contexts and K={512, 1024, 2048}
+    mxfp4_cases = [
+        (6, 4096, 512),
+        (9, 20480, 1024),
+        (5, 65536, 2048),
+    ]
+    for ci, (m, n, top_k) in enumerate(mxfp4_cases):
+        q, k, k_scales, q_scales, weights = _make_mxfp4_inputs(m, n, dev, seed=300 + ci)
+        ks_list = [0 if r < 2 else (r * 97) % (n // 4) for r in range(m)]
+        ke_list = [min(top_k // 2, n) if r == 0 else n - ((r * 53) % (n // 8)) for r in range(m)]
+        cu_ks = torch.tensor(ks_list, dtype=torch.int32, device=dev)
+        cu_ke = torch.tensor(ke_list, dtype=torch.int32, device=dev)
+
+        got = dsa_fused_mqa_topk_prefill(
+            q,
+            k,
+            k_scales,
+            weights,
+            cu_ks,
+            cu_ke,
+            q_scales=q_scales,
+            kv_format=KVCacheFormat.MXFP4,
+            top_k=top_k,
+        )
+        row_scores = dsa_mqa_scores_ref(
+            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=KVCacheFormat.MXFP4
+        )
+        ref = dsa_fused_mqa_topk_prefill_ref(
+            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=KVCacheFormat.MXFP4, top_k=top_k
+        )
+        _assert_fused_topk_matches(got, ref, row_scores, top_k, f"fused_mxfp4[{ci}] M={m} N={n} K={top_k}")
+
+    # (c) Adversarial constant / all-equal ties:
+    #     N = 24576 (<= 32768) exercises Mode A L2 exact fallback;
+    #     N = 40960 (> 32768) exercises Mode B + Pass 3 streaming exact recovery!
+    for n_adv in (24576, 40960):
+        for fmt, smode in ((KVCacheFormat.FP8_E4M3, "fp32"), (KVCacheFormat.FP8_E4M3, "ue8m0_k"), (KVCacheFormat.MXFP4, "mxfp4")):
+            m, n, top_k = 4, n_adv, 1024
+            if fmt is KVCacheFormat.MXFP4:
+                q, k, k_scales, q_scales, weights = _make_mxfp4_inputs(m, n, dev, seed=400, constant=True)
+            else:
+                q, k, k_scales, q_scales, weights = _make_fp8_inputs(m, n, dev, scale_mode=smode, seed=400, constant=True)
+            cu_ks = torch.tensor([0, 256, 512, 0], dtype=torch.int32, device=dev)
+            cu_ke = torch.tensor([n, n, n - 100, 500], dtype=torch.int32, device=dev)
+
+            got = dsa_fused_mqa_topk_prefill(
+                q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=fmt, top_k=top_k
+            )
+            row_scores = dsa_mqa_scores_ref(
+                q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=fmt
+            )
+            ref = dsa_fused_mqa_topk_prefill_ref(
+                q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=fmt, top_k=top_k
+            )
+            _assert_fused_topk_matches(
+                got, ref, row_scores, top_k, f"fused_adversarial_{fmt.value}_{smode}_N{n}", require_exact_set=True
+            )
+
+    # (c2) Large-M (M > 4 * sm_count -> exercises kQBlk=6 N=192 persistent waves, Mode A, Mode B, and Pass 3!)
+    for fmt, smode, n, top_k, constant in (
+        (KVCacheFormat.FP8_E4M3, "ue8m0_qk", 4096, 512, False),   # Mode A, kQBlk=6
+        (KVCacheFormat.FP8_E4M3, "fp32", 20480, 1024, False),     # Mode B, kQBlk=6
+        (KVCacheFormat.MXFP4, "mxfp4", 20480, 2048, False),       # Mode B MXFP4, kQBlk=6
+        (KVCacheFormat.MXFP4, "mxfp4", 20480, 512, True),         # Pass 3 constant ties, kQBlk=6
+    ):
+        m = 620  # > 4 * 148 = 592 -> kQBlk=6, non-multiple of 6 (tail wave check)
+        if fmt is KVCacheFormat.MXFP4:
+            q, k, k_scales, q_scales, weights = _make_mxfp4_inputs(m, n, dev, seed=405, constant=constant)
+        else:
+            q, k, k_scales, q_scales, weights = _make_fp8_inputs(
+                m, n, dev, scale_mode=smode, seed=405, constant=constant
+            )
+        cu_ks = torch.zeros((m,), dtype=torch.int32, device=dev)
+        cu_ke = torch.full((m,), n, dtype=torch.int32, device=dev)
+        cu_ks[1] = 128
+        cu_ke[0] = top_k // 2  # short bypass row inside a long Q-block
+        cu_ke[m - 1] = n - 77  # tail Q-block non-aligned end
+        got = dsa_fused_mqa_topk_prefill(
+            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=fmt, top_k=top_k
+        )
+        # Spot-check representative rows across wave 0, middle, and tail block
+        check_rows = [0, 1, 2, 7, 8, 15, 296, 297, m - 5, m - 2, m - 1]
+        idx_t = torch.tensor(check_rows, dtype=torch.long, device=dev)
+        qs_sub = q_scales[idx_t].contiguous() if q_scales is not None else None
+        row_scores = dsa_mqa_scores_ref(
+            q[idx_t].contiguous(),
+            k,
+            k_scales,
+            weights[idx_t].contiguous(),
+            cu_ks[idx_t].contiguous(),
+            cu_ke[idx_t].contiguous(),
+            q_scales=qs_sub,
+            kv_format=fmt,
+        )
+        ref_sub = dsa_fused_mqa_topk_prefill_ref(
+            q[idx_t].contiguous(),
+            k,
+            k_scales,
+            weights[idx_t].contiguous(),
+            cu_ks[idx_t].contiguous(),
+            cu_ke[idx_t].contiguous(),
+            q_scales=qs_sub,
+            kv_format=fmt,
+            top_k=top_k,
+        )
+        _assert_fused_topk_matches(
+            got[idx_t].contiguous(),
+            ref_sub,
+            row_scores,
+            top_k,
+            f"fused_qblk8_{fmt.value}_{smode}_N{n}_const{constant}",
+            require_exact_set=constant,
+        )
+
+    # (d) M == 0 and N == 0 edge cases
+    q0, k0, ks0, _, w0 = _make_fp8_inputs(0, 128, dev, scale_mode="fp32", seed=410)
+    out_m0 = dsa_fused_mqa_topk_prefill(
+        q0, k0, ks0, w0, torch.empty((0,), dtype=torch.int32, device=dev), torch.empty((0,), dtype=torch.int32, device=dev), top_k=512
+    )
+    assert out_m0.shape == (0, 512) and out_m0.dtype == torch.int32
+
+    qn0, kn0, ksn0, _, wn0 = _make_fp8_inputs(4, 0, dev, scale_mode="fp32", seed=411)
+    out_n0 = dsa_fused_mqa_topk_prefill(
+        qn0, kn0, ksn0, wn0, torch.zeros((4,), dtype=torch.int32, device=dev), torch.zeros((4,), dtype=torch.int32, device=dev), top_k=512
+    )
+    assert out_n0.shape == (4, 512) and (out_n0 == -1).all()
+
+    # (e) Fail-fast contracts
+    qm, km, ksm, qsm, wm = _make_mxfp4_inputs(4, 256, dev, seed=420)
+    z4 = torch.zeros((4,), dtype=torch.int32, device=dev)
+    _assert_raises(
+        ValueError,
+        lambda: dsa_fused_mqa_topk_prefill(qm, km, ksm, wm, z4, z4, q_scales=None, kv_format=KVCacheFormat.MXFP4, top_k=64),
+        "mxfp4 missing q_scales",
+    )
+    qf, kf, ksf, _, wf = _make_fp8_inputs(4, 256, dev, scale_mode="fp32", seed=421)
+    _assert_raises(
+        ValueError,
+        lambda: dsa_fused_mqa_topk_prefill(qf, kf, ksf, wf, z4, z4, q_scales=qsm, kv_format=KVCacheFormat.FP8_E4M3, top_k=64),
+        "fp8 fp32 k_scales with q_scales",
+    )
+
+    # (f) CUDA Graph capture + multiple replays + clear_workspaces() UAF check (FP8 & MXFP4)
+    for fmt in (KVCacheFormat.FP8_E4M3, KVCacheFormat.MXFP4):
+        m, n, top_k = 8, 20480, 1024
+        if fmt is KVCacheFormat.MXFP4:
+            qg, kg, ksg, qsg, wg = _make_mxfp4_inputs(m, n, dev, seed=500)
+        else:
+            qg, kg, ksg, qsg, wg = _make_fp8_inputs(m, n, dev, scale_mode="ue8m0_k", seed=500)
+        ks_g = torch.zeros((m,), dtype=torch.int32, device=dev)
+        ke_g = torch.full((m,), n, dtype=torch.int32, device=dev)
+        out_g = torch.empty((m, top_k), dtype=torch.int32, device=dev)
+
+        dsa_fused_mqa_topk_prefill(qg, kg, ksg, wg, ks_g, ke_g, q_scales=qsg, kv_format=fmt, top_k=top_k, out=out_g)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            dsa_fused_mqa_topk_prefill(qg, kg, ksg, wg, ks_g, ke_g, q_scales=qsg, kv_format=fmt, top_k=top_k, out=out_g)
+
+        clear_workspaces()  # Verify graph uses its private pool with zero UAF!
+        for rep in range(2):
+            if fmt is KVCacheFormat.MXFP4:
+                q2, k2, ks2, qs2, w2 = _make_mxfp4_inputs(m, n, dev, seed=510 + rep)
+                qsg.copy_(qs2)
+            else:
+                q2, k2, ks2, _, w2 = _make_fp8_inputs(m, n, dev, scale_mode="ue8m0_k", seed=510 + rep)
+            qg.copy_(q2)
+            kg.copy_(k2)
+            ksg.copy_(ks2)
+            wg.copy_(w2)
+            ke_g[0] = top_k // 2 if rep == 0 else n
+            graph.replay()
+            torch.cuda.synchronize()
+
+            row_scores = dsa_mqa_scores_ref(qg, kg, ksg, wg, ks_g, ke_g, q_scales=qsg, kv_format=fmt)
+            ref = dsa_fused_mqa_topk_prefill_ref(qg, kg, ksg, wg, ks_g, ke_g, q_scales=qsg, kv_format=fmt, top_k=top_k)
+            _assert_fused_topk_matches(out_g, ref, row_scores, top_k, f"fused_cudagraph_{fmt.value}_rep{rep}")
+
+    print("[PASS] test_dsa_fused_mqa_topk_prefill")
+
+
+# ---------------------------------------------------------------------------
+# 3. sparse_mla_index_remap Tests (P2-08)
+# ---------------------------------------------------------------------------
+
+
+def test_sparse_mla_index_remap() -> None:
+    torch.manual_seed(600)
+    dev = torch.device("cuda")
+
+    num_reqs = 16
+    max_blocks = 128
+    # Strided block table (padded columns)
+    bt_raw = torch.randint(1, 2000, (num_reqs, max_blocks + 7), dtype=torch.int32, device=dev)
+    block_table = bt_raw[:, :max_blocks]
+
+    for compact in (True, False):
+        for block_size, block_stride_rows in ((64, None), (64, 96), (48, 64), (16, 16)):
+            for k_cols in (0, 17, 512, 2048, 2500):
+                t_rows = 24
+                req_ids = torch.randint(0, num_reqs, (t_rows,), dtype=torch.int32, device=dev)
+                req_ids[0] = -1          # negative req_id -> all invalid
+                req_ids[1] = num_reqs    # OOB req_id -> all invalid
+
+                max_tok = max_blocks * block_size
+                tk_raw = torch.randint(-200, max_tok + 300, (t_rows, k_cols + 5), dtype=torch.int32, device=dev)
+                topk_indices = tk_raw[:, :k_cols]  # row-strided
+                if k_cols > 0:
+                    # Scatter -1s and OOBs
+                    topk_indices[:, ::5] = -1
+                    topk_indices[2, :] = -1  # all invalid row
+
+                got_idx, got_cnt = sparse_mla_index_remap(
+                    req_ids,
+                    block_table,
+                    topk_indices,
+                    block_size=block_size,
+                    block_stride_rows=block_stride_rows,
+                    compact_to_front=compact,
+                )
+                ref_idx, ref_cnt = sparse_mla_index_remap_ref(
+                    req_ids,
+                    block_table,
+                    topk_indices,
+                    block_size=block_size,
+                    block_stride_rows=block_stride_rows,
+                    compact_to_front=compact,
+                )
+                assert torch.equal(got_cnt, ref_cnt), (
+                    f"remap count mismatch compact={compact} bs={block_size} stride={block_stride_rows} K={k_cols}"
+                )
+                assert torch.equal(got_idx, ref_idx), (
+                    f"remap indices mismatch compact={compact} bs={block_size} stride={block_stride_rows} K={k_cols}"
+                )
+
+    # idx_mapping indirection (including negative mapped entry) + in-place out_indices
+    idx_mapping = torch.randperm(num_reqs, dtype=torch.int32, device=dev)
+    idx_mapping[3] = -1
+    req_ids = torch.arange(num_reqs, dtype=torch.int32, device=dev)
+    topk_orig = torch.randint(-10, max_blocks * 64 + 100, (num_reqs, 2048), dtype=torch.int32, device=dev)
+    topk_inplace = topk_orig.clone()
+    got_idx, got_cnt = sparse_mla_index_remap(
+        req_ids,
+        block_table,
+        topk_inplace,
+        block_size=64,
+        block_stride_rows=80,
+        compact_to_front=True,
+        idx_mapping=idx_mapping,
+        out_indices=topk_inplace,
+    )
+    ref_idx, ref_cnt = sparse_mla_index_remap_ref(
+        req_ids,
+        block_table,
+        topk_orig,
+        block_size=64,
+        block_stride_rows=80,
+        compact_to_front=True,
+        idx_mapping=idx_mapping,
+    )
+    assert got_idx.data_ptr() == topk_inplace.data_ptr()
+    assert torch.equal(got_cnt, ref_cnt) and torch.equal(got_idx, ref_idx)
+
+    # T == 0 empty batch
+    out_i0, out_c0 = sparse_mla_index_remap(
+        torch.empty((0,), dtype=torch.int32, device=dev),
+        block_table,
+        torch.empty((0, 2048), dtype=torch.int32, device=dev),
+    )
+    assert out_i0.shape == (0, 2048) and out_c0.shape == (0,)
+
+    # Fail-fast checks
+    _assert_raises(
+        ValueError,
+        lambda: sparse_mla_index_remap(req_ids, block_table, topk_orig, block_size=0),
+        "block_size=0",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: sparse_mla_index_remap(req_ids.long(), block_table, topk_orig),
+        "int64 req_ids",
+    )
+
+    # Chained PDL CUDA Graph: `dsa_topk_select` -> `sparse_mla_index_remap`
+    t_rows, max_cols, top_k = 16, 16384, 2048
+    g_logits = torch.randn((t_rows, max_cols), dtype=torch.bfloat16, device=dev)
+    g_lens = torch.randint(500, max_cols, (t_rows,), dtype=torch.int32, device=dev)
+    g_reqs = torch.randint(0, num_reqs, (t_rows,), dtype=torch.int32, device=dev)
+    g_topk = torch.empty((t_rows, top_k), dtype=torch.int32, device=dev)
+    g_phys = torch.empty((t_rows, top_k), dtype=torch.int32, device=dev)
+    g_cnt = torch.empty((t_rows,), dtype=torch.int32, device=dev)
+
+    # Warmup
+    dsa_topk_select(g_logits, seq_lens=g_lens, top_k=top_k, out=g_topk)
+    sparse_mla_index_remap(g_reqs, block_table, g_topk, block_size=64, out_indices=g_phys, out_valid_counts=g_cnt)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        dsa_topk_select(g_logits, seq_lens=g_lens, top_k=top_k, out=g_topk)
+        sparse_mla_index_remap(
+            g_reqs, block_table, g_topk, block_size=64, compact_to_front=True, out_indices=g_phys, out_valid_counts=g_cnt
+        )
+
+    g_logits.normal_(0.0, 1.0)
+    g_lens[0] = 300
+    g_lens[1] = 12000
+    graph.replay()
+    torch.cuda.synchronize()
+
+    ref_tk = dsa_topk_select_ref(g_logits, seq_lens=g_lens, top_k=top_k)
+    ref_phys, ref_cnt = sparse_mla_index_remap_ref(g_reqs, block_table, g_topk, block_size=64, compact_to_front=True)
+    _assert_topk_exact_set(g_topk, ref_tk, g_lens.cpu().tolist(), top_k, "chained_graph topk")
+    assert torch.equal(g_cnt, ref_cnt) and torch.equal(g_phys, ref_phys)
+
+    print("[PASS] test_sparse_mla_index_remap")
+
+
+def main() -> None:
+    assert "cutlass" not in sys.modules, "cutlass must NOT be imported at runtime"
+    status = aot_status()
+    expected = {
+        "dsa_topk_select[dtype=fp32]",
+        "dsa_topk_select[dtype=bf16]",
+        "dsa_fused_mqa_topk_prefill[kv_format=fp8_e4m3]",
+        "dsa_fused_mqa_topk_prefill[kv_format=mxfp4]",
+        "sparse_mla_index_remap",
+    }
+    assert status["loaded"] and expected.issubset(set(status["kernels"])), (
+        f"Missing Phase 2 DSA Top-K / Remap AOT kernels: {expected - set(status['kernels'])}"
+    )
+    test_dsa_topk_select()
+    test_dsa_fused_mqa_topk_prefill()
+    test_sparse_mla_index_remap()
+    assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
+    print("ALL PHASE 2 DSA TOPK & INDEX REMAP TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()
