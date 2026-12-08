@@ -221,7 +221,6 @@ class Mxfp4GroupedGemmPrefillSm100:
         num_m_blocks: Int32,
         num_n_blocks: Int32,
         num_k_tiles: Int32,
-        num_experts: Int32,
         grid_size: Int32,
         fdd_n: cute.FastDivmodDivisorV2,
     ):
@@ -340,13 +339,6 @@ class Mxfp4GroupedGemmPrefillSm100:
         )
         eff_total_tiles = eff_m_blocks * num_n_blocks
 
-        w_reused = eff_m_blocks >= (num_experts * Int32(2))
-        policy_w = (
-            Int64(_L2_EVICT_NORMAL)
-            if (w_reused or num_k_tiles <= Int32(4))
-            else Int64(_L2_EVICT_FIRST)
-        )
-
         gA_mkl = cute.local_tile(
             mA_mkl, cute.slice_(self.mma_tiler_mnk, (None, 0, None)), (None, None, None)
         )
@@ -402,6 +394,23 @@ class Mxfp4GroupedGemmPrefillSm100:
                 bm, bn = divmod(tile_idx, fdd_n)
                 e = _load_i32_coherent(base_m_indices + Int64(bm) * Int64(512))
                 if e >= Int32(0):
+                    # Per-block adjacent-expert L2 retention: retain hot multi-block experts' weights
+                    # while streaming single-block read-once experts past L2 (handles skewed routing!).
+                    bm_prev = bm - Int32(1) if bm > Int32(0) else Int32(0)
+                    bm_next = (
+                        bm + Int32(1)
+                        if (bm + Int32(1)) < eff_m_blocks
+                        else (eff_m_blocks - Int32(1))
+                    )
+                    e_prev = _load_i32_coherent(base_m_indices + Int64(bm_prev) * Int64(512))
+                    e_next = _load_i32_coherent(base_m_indices + Int64(bm_next) * Int64(512))
+                    w_reused = (
+                        ((bm > Int32(0)) and (e_prev == e))
+                        or (((bm + Int32(1)) < eff_m_blocks) and (e_next == e))
+                        or (num_k_tiles <= Int32(4))
+                    )
+                    policy_w = Int64(_L2_EVICT_NORMAL) if w_reused else Int64(_L2_EVICT_FIRST)
+
                     tAgA_tile = tAgA[(None, bm, None, 0)]
                     tAgSFA_tile = tAgSFA[(None, bm, None, 0)]
                     tBgB_tile = tBgB[(None, bn, None, e)]
@@ -611,6 +620,11 @@ class Mxfp4GroupedGemmPrefillSm100:
                                 acc_pipeline.consumer_release(acc_cons_state)
                             acc_cons_state.advance()
 
+                        if warp_idx == Int32(0):
+                            with cute.arch.elect_one():
+                                tma_store_pipeline.producer_acquire()
+                        epi_barrier.arrive_and_wait()
+
                         buf = sub % epi_stages
                         cute.copy(tiled_r2s, tRS_rD, tRS_sD[(None, None, None, buf)])
                         cute.arch.fence_proxy("async.shared", space="cta")
@@ -620,8 +634,6 @@ class Mxfp4GroupedGemmPrefillSm100:
                             cute.copy(tma_atom_d, bSG_sD[(None, buf)], bSG_gD[(None, 0, sub)])
                             with cute.arch.elect_one():
                                 tma_store_pipeline.producer_commit()
-                                tma_store_pipeline.producer_acquire()
-                        epi_barrier.arrive_and_wait()
 
                 tile_idx = tile_idx + grid_size
 
@@ -770,7 +782,6 @@ class Mxfp4GroupedGemmPrefillSm100:
                 num_m_blocks,
                 num_n_blocks,
                 num_k_tiles,
-                Int32(E),
                 grid_size,
                 fdd_n,
             ).launch(
@@ -819,6 +830,15 @@ class Mxfp4GroupedGemmPrefillSwap2CtaSm100:
         self.mma_tiler_sfb_mnk = (_TILE_M, _TILE_M, _TILE_K)
         self.cta_tile_shape_mn = (_TILE_M, _TILE_M)
         self.epi_tile = (_TILE_M, self.epi_m)
+        self._short_k_1cta = Mxfp4GroupedGemmPrefillSm100(
+            bn=128,
+            ab_stages=6,
+            acc_stages=self.acc_stages,
+            epi_n=32,
+            epi_stages=self.epi_stages,
+            num_sms=self.num_sms,
+            use_pdl=self.use_pdl,
+        )
 
     @cute.kernel
     def kernel(
@@ -846,7 +866,6 @@ class Mxfp4GroupedGemmPrefillSwap2CtaSm100:
         num_m_blocks: Int32,
         num_n_blocks: Int32,
         num_k_tiles: Int32,
-        num_experts: Int32,
         num_clusters: Int32,
         fdd_n: cute.FastDivmodDivisorV2,
     ):
@@ -973,15 +992,6 @@ class Mxfp4GroupedGemmPrefillSwap2CtaSm100:
         )
         eff_total_tiles = eff_m_blocks * num_n_blocks
 
-        # Stream read-once weights past L2 on long-K sparse shapes; keep L2 normal when weights
-        # are reused across M-blocks or on short K (preserves L2 coalescing for K <= 512).
-        w_reused = eff_m_blocks >= (num_experts * Int32(2))
-        policy_w = (
-            Int64(_L2_EVICT_NORMAL)
-            if (w_reused or num_k_tiles <= Int32(4))
-            else Int64(_L2_EVICT_FIRST)
-        )
-
         gA_nkl = cute.local_tile(
             mA_nkl, cute.slice_(self.mma_tiler_mnk, (None, 0, None)), (None, None, None)
         )
@@ -1052,6 +1062,23 @@ class Mxfp4GroupedGemmPrefillSwap2CtaSm100:
                 bm, bn = divmod(tile_idx, fdd_n)
                 e = _load_i32_coherent(base_m_indices + Int64(bm) * Int64(512))
                 if e >= Int32(0):
+                    # Per-block adjacent-expert L2 retention: retain hot multi-block experts' weights
+                    # while streaming single-block read-once experts past L2 (handles skewed routing!).
+                    bm_prev = bm - Int32(1) if bm > Int32(0) else Int32(0)
+                    bm_next = (
+                        bm + Int32(1)
+                        if (bm + Int32(1)) < eff_m_blocks
+                        else (eff_m_blocks - Int32(1))
+                    )
+                    e_prev = _load_i32_coherent(base_m_indices + Int64(bm_prev) * Int64(512))
+                    e_next = _load_i32_coherent(base_m_indices + Int64(bm_next) * Int64(512))
+                    w_reused = (
+                        ((bm > Int32(0)) and (e_prev == e))
+                        or (((bm + Int32(1)) < eff_m_blocks) and (e_next == e))
+                        or (num_k_tiles <= Int32(4))
+                    )
+                    policy_w = Int64(_L2_EVICT_NORMAL) if w_reused else Int64(_L2_EVICT_FIRST)
+
                     tAgA_tile = tAgA[(None, bn, None, e)]
                     tAgSFA_tile = tAgSFA[(None, bn, None, e)]
                     tBgB_tile = tBgB[(None, bm, None, 0)]
@@ -1264,6 +1291,11 @@ class Mxfp4GroupedGemmPrefillSwap2CtaSm100:
                                 acc_pipeline.consumer_release(acc_cons_state)
                             acc_cons_state.advance()
 
+                        if warp_idx == Int32(0):
+                            with cute.arch.elect_one():
+                                tma_store_pipeline.producer_acquire()
+                        epi_barrier.arrive_and_wait()
+
                         buf = sub % epi_stages
                         cute.copy(tiled_r2s, tRS_rD, tRS_sD[(None, None, None, buf)])
                         cute.arch.fence_proxy("async.shared", space="cta")
@@ -1273,8 +1305,6 @@ class Mxfp4GroupedGemmPrefillSwap2CtaSm100:
                             cute.copy(tma_atom_d, bSG_sD[(None, buf)], bSG_gD[(None, 0, sub)])
                             with cute.arch.elect_one():
                                 tma_store_pipeline.producer_commit()
-                                tma_store_pipeline.producer_acquire()
-                        epi_barrier.arrive_and_wait()
 
                 tile_idx = tile_idx + num_clusters
 
@@ -1305,160 +1335,166 @@ class Mxfp4GroupedGemmPrefillSwap2CtaSm100:
         N = w_fp4_u8.shape[1]
 
         if M > Int32(0):
-            # Swap-AB: A = W [N, K, E] (FP4), B = X [M, K, 1] (FP8), D.T = [N, M] (COL_MAJOR)
-            mA_nkl = cute.make_tensor(
-                cute.recast_ptr(w_fp4_u8.iterator, dtype=Float4E2M1FN),
-                cute.make_layout((N, K, E), stride=(K, 1, Int64(N) * Int64(K))),
-            )
-            mB_mkl = cute.make_tensor(
-                cute.recast_ptr(x_fp8_u8.iterator, dtype=Float8E4M3FN),
-                cute.make_layout((M, K, 1), stride=(K, 1, Int64(0))),
-            )
-            mSFA_nkl = cute.make_tensor(
-                cute.recast_ptr(w_sf_u8.iterator, dtype=Float8E8M0FNU),
-                bsl.tile_atom_to_shape_SF((N, K, E), sf_vec_size=_SF_VEC_SIZE),
-            )
-            mSFB_mkl = cute.make_tensor(
-                cute.recast_ptr(x_sf_u8.iterator, dtype=Float8E8M0FNU),
-                bsl.tile_atom_to_shape_SF((M, K, 1), sf_vec_size=_SF_VEC_SIZE),
-            )
-            mD_nm = cute.make_tensor(out.iterator, cute.make_layout((N, M), stride=(1, N)))
+            # On short K (<= 4 K-tiles, e.g. TP8 FC2 K=384), 1-CTA 128x128 avoids 2-CTA cluster
+            # pipeline fill/drain overhead (+15% faster) with zero extra AOT specs.
+            if K <= Int32(512):
+                self._short_k_1cta(
+                    x_fp8_u8, x_sf_u8, w_fp4_u8, w_sf_u8, m_indices, out, stream
+                )
+            else:
+                # Swap-AB: A = W [N, K, E] (FP4), B = X [M, K, 1] (FP8), D.T = [N, M] (COL_MAJOR)
+                mA_nkl = cute.make_tensor(
+                    cute.recast_ptr(w_fp4_u8.iterator, dtype=Float4E2M1FN),
+                    cute.make_layout((N, K, E), stride=(K, 1, Int64(N) * Int64(K))),
+                )
+                mB_mkl = cute.make_tensor(
+                    cute.recast_ptr(x_fp8_u8.iterator, dtype=Float8E4M3FN),
+                    cute.make_layout((M, K, 1), stride=(K, 1, Int64(0))),
+                )
+                mSFA_nkl = cute.make_tensor(
+                    cute.recast_ptr(w_sf_u8.iterator, dtype=Float8E8M0FNU),
+                    bsl.tile_atom_to_shape_SF((N, K, E), sf_vec_size=_SF_VEC_SIZE),
+                )
+                mSFB_mkl = cute.make_tensor(
+                    cute.recast_ptr(x_sf_u8.iterator, dtype=Float8E8M0FNU),
+                    bsl.tile_atom_to_shape_SF((M, K, 1), sf_vec_size=_SF_VEC_SIZE),
+                )
+                mD_nm = cute.make_tensor(out.iterator, cute.make_layout((N, M), stride=(1, N)))
 
-            mma_op = tcgen05.MmaMXF8F6F4Op(
-                Float4E2M1FN,
-                Float8E4M3FN,
-                (256, _TILE_M, _MMA_K),
-                self.cta_group,
-                tcgen05.OperandSource.SMEM,
-                OperandMajorMode.K,
-                OperandMajorMode.K,
-            )
-            tiled_mma = cute.make_tiled_mma(cute.make_mma_atom(mma_op))
+                mma_op = tcgen05.MmaMXF8F6F4Op(
+                    Float4E2M1FN,
+                    Float8E4M3FN,
+                    (256, _TILE_M, _MMA_K),
+                    self.cta_group,
+                    tcgen05.OperandSource.SMEM,
+                    OperandMajorMode.K,
+                    OperandMajorMode.K,
+                )
+                tiled_mma = cute.make_tiled_mma(cute.make_mma_atom(mma_op))
 
-            mma_op_sfb = tcgen05.MmaMXF8F6F4Op(
-                Float4E2M1FN,
-                Float8E4M3FN,
-                (_TILE_M, _TILE_M, _MMA_K),
-                tcgen05.CtaGroup.ONE,
-                tcgen05.OperandSource.SMEM,
-                OperandMajorMode.K,
-                OperandMajorMode.K,
-            )
-            tiled_mma_sfb = cute.make_tiled_mma(cute.make_mma_atom(mma_op_sfb))
+                mma_op_sfb = tcgen05.MmaMXF8F6F4Op(
+                    Float4E2M1FN,
+                    Float8E4M3FN,
+                    (_TILE_M, _TILE_M, _MMA_K),
+                    tcgen05.CtaGroup.ONE,
+                    tcgen05.OperandSource.SMEM,
+                    OperandMajorMode.K,
+                    OperandMajorMode.K,
+                )
+                tiled_mma_sfb = cute.make_tiled_mma(cute.make_mma_atom(mma_op_sfb))
 
-            cluster_layout_vmnk = cute.tiled_divide(
-                cute.make_layout((*self.cluster_shape_mn, 1)), (tiled_mma.thr_id.shape,)
-            )
-            cluster_layout_sfb_vmnk = cute.tiled_divide(
-                cute.make_layout((*self.cluster_shape_mn, 1)), (tiled_mma_sfb.thr_id.shape,)
-            )
+                cluster_layout_vmnk = cute.tiled_divide(
+                    cute.make_layout((*self.cluster_shape_mn, 1)), (tiled_mma.thr_id.shape,)
+                )
+                cluster_layout_sfb_vmnk = cute.tiled_divide(
+                    cute.make_layout((*self.cluster_shape_mn, 1)), (tiled_mma_sfb.thr_id.shape,)
+                )
 
-            a_smem_layout_staged = bh.make_smem_layout_a(
-                tiled_mma, self.mma_tiler_mnk, Uint8, self.ab_stages
-            )
-            b_smem_layout_staged = bh.make_smem_layout_b(
-                tiled_mma, self.mma_tiler_mnk, Float8E4M3FN, self.ab_stages
-            )
-            sfa_smem_layout_staged = bsl.make_smem_layout_sfa(
-                tiled_mma, self.mma_tiler_mnk, _SF_VEC_SIZE, self.ab_stages
-            )
-            sfb_smem_layout_staged = bsl.make_smem_layout_sfb(
-                tiled_mma, self.mma_tiler_mnk, _SF_VEC_SIZE, self.ab_stages
-            )
-            d_smem_layout_staged = bh.make_smem_layout_epi(
-                BFloat16, cute_utils.LayoutEnum.COL_MAJOR, self.epi_tile, self.epi_stages
-            )
+                a_smem_layout_staged = bh.make_smem_layout_a(
+                    tiled_mma, self.mma_tiler_mnk, Uint8, self.ab_stages
+                )
+                b_smem_layout_staged = bh.make_smem_layout_b(
+                    tiled_mma, self.mma_tiler_mnk, Float8E4M3FN, self.ab_stages
+                )
+                sfa_smem_layout_staged = bsl.make_smem_layout_sfa(
+                    tiled_mma, self.mma_tiler_mnk, _SF_VEC_SIZE, self.ab_stages
+                )
+                sfb_smem_layout_staged = bsl.make_smem_layout_sfb(
+                    tiled_mma, self.mma_tiler_mnk, _SF_VEC_SIZE, self.ab_stages
+                )
+                d_smem_layout_staged = bh.make_smem_layout_epi(
+                    BFloat16, cute_utils.LayoutEnum.COL_MAJOR, self.epi_tile, self.epi_stages
+                )
 
-            a_op = bh.cluster_shape_to_tma_atom_A(self.cluster_shape_mn, tiled_mma.thr_id)
-            b_op = bh.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma.thr_id)
-            sfa_op = bh.cluster_shape_to_tma_atom_A(self.cluster_shape_mn, tiled_mma.thr_id)
-            sfb_op = bh.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, tiled_mma.thr_id)
+                a_op = bh.cluster_shape_to_tma_atom_A(self.cluster_shape_mn, tiled_mma.thr_id)
+                b_op = bh.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma.thr_id)
+                sfa_op = bh.cluster_shape_to_tma_atom_A(self.cluster_shape_mn, tiled_mma.thr_id)
+                sfb_op = bh.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, tiled_mma.thr_id)
 
-            tma_atom_a, tma_tensor_a = nvgpu.make_tiled_tma_atom_A(
-                a_op,
-                mA_nkl,
-                cute.slice_(a_smem_layout_staged, (None, None, None, 0)),
-                self.mma_tiler_mnk,
-                tiled_mma,
-                cluster_layout_vmnk.shape,
-                internal_type=Uint8,
-            )
-            tma_atom_b, tma_tensor_b = nvgpu.make_tiled_tma_atom_B(
-                b_op,
-                mB_mkl,
-                cute.slice_(b_smem_layout_staged, (None, None, None, 0)),
-                self.mma_tiler_mnk,
-                tiled_mma,
-                cluster_layout_vmnk.shape,
-            )
-            tma_atom_sfa, tma_tensor_sfa = nvgpu.make_tiled_tma_atom_A(
-                sfa_op,
-                mSFA_nkl,
-                cute.slice_(sfa_smem_layout_staged, (None, None, None, 0)),
-                self.mma_tiler_mnk,
-                tiled_mma,
-                cluster_layout_vmnk.shape,
-                internal_type=Int16,
-            )
-            tma_atom_sfb, tma_tensor_sfb = nvgpu.make_tiled_tma_atom_B(
-                sfb_op,
-                mSFB_mkl,
-                cute.slice_(sfb_smem_layout_staged, (None, None, None, 0)),
-                self.mma_tiler_sfb_mnk,
-                tiled_mma_sfb,
-                cluster_layout_sfb_vmnk.shape,
-                internal_type=Int16,
-            )
-            tma_atom_d, tma_tensor_d = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileS2GOp(),
-                mD_nm,
-                cute.slice_(d_smem_layout_staged, (None, None, 0)),
-                self.epi_tile,
-            )
+                tma_atom_a, tma_tensor_a = nvgpu.make_tiled_tma_atom_A(
+                    a_op,
+                    mA_nkl,
+                    cute.slice_(a_smem_layout_staged, (None, None, None, 0)),
+                    self.mma_tiler_mnk,
+                    tiled_mma,
+                    cluster_layout_vmnk.shape,
+                    internal_type=Uint8,
+                )
+                tma_atom_b, tma_tensor_b = nvgpu.make_tiled_tma_atom_B(
+                    b_op,
+                    mB_mkl,
+                    cute.slice_(b_smem_layout_staged, (None, None, None, 0)),
+                    self.mma_tiler_mnk,
+                    tiled_mma,
+                    cluster_layout_vmnk.shape,
+                )
+                tma_atom_sfa, tma_tensor_sfa = nvgpu.make_tiled_tma_atom_A(
+                    sfa_op,
+                    mSFA_nkl,
+                    cute.slice_(sfa_smem_layout_staged, (None, None, None, 0)),
+                    self.mma_tiler_mnk,
+                    tiled_mma,
+                    cluster_layout_vmnk.shape,
+                    internal_type=Int16,
+                )
+                tma_atom_sfb, tma_tensor_sfb = nvgpu.make_tiled_tma_atom_B(
+                    sfb_op,
+                    mSFB_mkl,
+                    cute.slice_(sfb_smem_layout_staged, (None, None, None, 0)),
+                    self.mma_tiler_sfb_mnk,
+                    tiled_mma_sfb,
+                    cluster_layout_sfb_vmnk.shape,
+                    internal_type=Int16,
+                )
+                tma_atom_d, tma_tensor_d = cpasync.make_tiled_tma_atom(
+                    cpasync.CopyBulkTensorTileS2GOp(),
+                    mD_nm,
+                    cute.slice_(d_smem_layout_staged, (None, None, 0)),
+                    self.epi_tile,
+                )
 
-            num_m_blocks = Int32(M // _TILE_M)
-            num_n_blocks = Int32(N // 256)
-            num_k_tiles = Int32(K // _TILE_K)
-            total_tiles = num_m_blocks * num_n_blocks
-            max_clusters = Int32(self.num_sms // 2)
-            num_clusters = total_tiles if total_tiles < max_clusters else max_clusters
-            grid_size = num_clusters * Int32(2)
-            fdd_n = cute.fast_divmod_create_divisor_v2(num_n_blocks)
+                num_m_blocks = Int32(M // _TILE_M)
+                num_n_blocks = Int32(N // 256)
+                num_k_tiles = Int32(K // _TILE_K)
+                total_tiles = num_m_blocks * num_n_blocks
+                max_clusters = Int32(self.num_sms // 2)
+                num_clusters = total_tiles if total_tiles < max_clusters else max_clusters
+                grid_size = num_clusters * Int32(2)
+                fdd_n = cute.fast_divmod_create_divisor_v2(num_n_blocks)
 
-            self.kernel(
-                tiled_mma,
-                tiled_mma_sfb,
-                tma_atom_a,
-                tma_tensor_a,
-                tma_atom_b,
-                tma_tensor_b,
-                tma_atom_sfa,
-                tma_tensor_sfa,
-                tma_atom_sfb,
-                tma_tensor_sfb,
-                tma_atom_d,
-                tma_tensor_d,
-                m_indices,
-                cluster_layout_vmnk,
-                cluster_layout_sfb_vmnk,
-                a_smem_layout_staged,
-                b_smem_layout_staged,
-                sfa_smem_layout_staged,
-                sfb_smem_layout_staged,
-                d_smem_layout_staged,
-                num_m_blocks,
-                num_n_blocks,
-                num_k_tiles,
-                Int32(E),
-                num_clusters,
-                fdd_n,
-            ).launch(
-                grid=(grid_size, 1, 1),
-                block=(_NUM_THREADS, 1, 1),
-                cluster=(2, 1, 1),
-                stream=stream,
-                use_pdl=self.use_pdl,
-            )
+                self.kernel(
+                    tiled_mma,
+                    tiled_mma_sfb,
+                    tma_atom_a,
+                    tma_tensor_a,
+                    tma_atom_b,
+                    tma_tensor_b,
+                    tma_atom_sfa,
+                    tma_tensor_sfa,
+                    tma_atom_sfb,
+                    tma_tensor_sfb,
+                    tma_atom_d,
+                    tma_tensor_d,
+                    m_indices,
+                    cluster_layout_vmnk,
+                    cluster_layout_sfb_vmnk,
+                    a_smem_layout_staged,
+                    b_smem_layout_staged,
+                    sfa_smem_layout_staged,
+                    sfb_smem_layout_staged,
+                    d_smem_layout_staged,
+                    num_m_blocks,
+                    num_n_blocks,
+                    num_k_tiles,
+                    num_clusters,
+                    fdd_n,
+                ).launch(
+                    grid=(grid_size, 1, 1),
+                    block=(_NUM_THREADS, 1, 1),
+                    cluster=(2, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
 
 
 # ---------------------------------------------------------------------------
