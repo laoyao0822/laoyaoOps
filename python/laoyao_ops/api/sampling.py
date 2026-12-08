@@ -28,11 +28,12 @@ _MAX_DRAFT_STEPS = 65535
 _ARGMAX_WS_PARTIALS_ELEMS = 1024  # int64 (8 KiB)
 _ARGMAX_WS_COUNTERS_ELEMS = 512   # int32 (2 KiB, unused by lock-free Split-V; kept for ABI)
 
-_TOPP_SPLIT_THRESHOLD = 64
-_TOPP_SPLIT_MAX_CTAS = 256
-_TOPP_WS_F32_ELEMS = 4 * _TOPP_SPLIT_MAX_CTAS + 4 * _TOPP_SPLIT_THRESHOLD
-_TOPP_WS_I32_ELEMS = _TOPP_SPLIT_MAX_CTAS + 3 * _TOPP_SPLIT_THRESHOLD + _TOPP_SPLIT_MAX_CTAS * 8
-_TOPP_WS_COUNTERS_ELEMS = 512     # int32 (2 KiB, zero-init once, self-resetting)
+_TOPP_SPLIT_THRESHOLD = 96
+_TOPP_SPLIT_MAX_CTAS = 1024
+_TOPP_MAX_TOPK_SMEM = 512
+_TOPP_WS_F32_ELEMS = 8 * _TOPP_SPLIT_MAX_CTAS + 4 * _TOPP_SPLIT_THRESHOLD + _TOPP_SPLIT_THRESHOLD * _TOPP_MAX_TOPK_SMEM
+_TOPP_WS_I32_ELEMS = 8 * _TOPP_SPLIT_MAX_CTAS + 4 * _TOPP_SPLIT_THRESHOLD + _TOPP_SPLIT_THRESHOLD * _TOPP_MAX_TOPK_SMEM
+_TOPP_WS_COUNTERS_ELEMS = 512     # int32 (2 KiB, unused by lock-free Split-V; kept for ABI)
 
 _KEY_BF16: StaticKey = canonicalize_key(dtype="bf16")
 _KEY_FP32: StaticKey = canonicalize_key(dtype="fp32")
@@ -184,7 +185,7 @@ def top_p_sample(
     ws_f32 = get_typed_workspace("sampling_topp_f32", _TOPP_WS_F32_ELEMS, torch.float32, dev)
     ws_i32 = get_typed_workspace("sampling_topp_i32", _TOPP_WS_I32_ELEMS, torch.int32, dev)
     ws_counters = get_typed_workspace(
-        "sampling_topp_counters", _TOPP_WS_COUNTERS_ELEMS, torch.int32, dev, zero_init=True
+        "sampling_topp_counters", _TOPP_WS_COUNTERS_ELEMS, torch.int32, dev, zero_init=False
     )
     aot_fn(logits, temperatures, top_p, uniform_rand, out_buf, ws_f32, ws_i32, ws_counters)
     return out_buf
@@ -226,7 +227,7 @@ def top_k_top_p_sample(
     ws_f32 = get_typed_workspace("sampling_topp_f32", _TOPP_WS_F32_ELEMS, torch.float32, dev)
     ws_i32 = get_typed_workspace("sampling_topp_i32", _TOPP_WS_I32_ELEMS, torch.int32, dev)
     ws_counters = get_typed_workspace(
-        "sampling_topp_counters", _TOPP_WS_COUNTERS_ELEMS, torch.int32, dev, zero_init=True
+        "sampling_topp_counters", _TOPP_WS_COUNTERS_ELEMS, torch.int32, dev, zero_init=False
     )
     aot_fn(logits, temperatures, top_p, top_k, uniform_rand, out_buf, ws_f32, ws_i32, ws_counters)
     return out_buf
