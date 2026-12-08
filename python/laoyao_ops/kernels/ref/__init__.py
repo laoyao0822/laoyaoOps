@@ -13,6 +13,7 @@ from laoyao_ops.kernels.ref.basic import (
     situ_and_mul_mxfp8_quant_ref,
     situ_and_mul_ref,
 )
+from laoyao_ops.kernels.ref.gemm import skinny_bf16_gemm_ref
 from laoyao_ops.kernels.ref.kda import (
     kda_causal_conv1d_prefill_ref,
     kda_chunk_prefill_ref,
@@ -69,5 +70,6 @@ __all__ = [
     "silu_and_mul_ref",
     "situ_and_mul_mxfp8_quant_ref",
     "situ_and_mul_ref",
+    "skinny_bf16_gemm_ref",
     "unswizzle_ue8m0_32_4_4_ref",
 ]

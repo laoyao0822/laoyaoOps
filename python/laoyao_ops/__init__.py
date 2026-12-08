@@ -41,6 +41,7 @@ from laoyao_ops.api import (
     silu_and_mul_mxfp8_quant,
     situ_and_mul,
     situ_and_mul_mxfp8_quant,
+    skinny_bf16_gemm,
     top_k_top_p_sample,
     top_p_sample,
 )
@@ -89,6 +90,7 @@ __all__ = [
     "silu_and_mul_mxfp8_quant",
     "situ_and_mul",
     "situ_and_mul_mxfp8_quant",
+    "skinny_bf16_gemm",
     "top_k_top_p_sample",
     "top_p_sample",
 ]
