@@ -13,6 +13,7 @@ from laoyao_ops.kernels.ref.basic import (
     situ_and_mul_mxfp8_quant_ref,
     situ_and_mul_ref,
 )
+from laoyao_ops.kernels.ref.dsa_indexer import dsa_indexer_mqa_logits_prefill_ref
 from laoyao_ops.kernels.ref.gemm import skinny_bf16_gemm_ref
 from laoyao_ops.kernels.ref.kda import (
     kda_causal_conv1d_prefill_ref,
@@ -54,6 +55,7 @@ __all__ = [
     "attn_residual_ref",
     "dequantize_mxfp4_ref",
     "dequantize_mxfp8_ref",
+    "dsa_indexer_mqa_logits_prefill_ref",
     "fp8_quant_ref",
     "fused_add_rmsnorm_ref",
     "fused_mtp_input_ref",

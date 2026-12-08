@@ -13,6 +13,7 @@ from laoyao_ops.api.attention import (
     mla_q_concat_quant,
     mla_value_gate,
 )
+from laoyao_ops.api.dsa import dsa_indexer_mqa_logits_prefill
 from laoyao_ops.api.gemm import skinny_bf16_gemm
 from laoyao_ops.api.kda import (
     KdaRecoverSsmCommitTable,
@@ -56,6 +57,7 @@ __all__ = [
     "KdaStateCopyTable",
     "argmax_sample",
     "attn_residual",
+    "dsa_indexer_mqa_logits_prefill",
     "fp8_quant",
     "fused_add_rmsnorm",
     "fused_mtp_input",
