@@ -15,6 +15,10 @@ from laoyao_ops.kernels.ref.basic import (
 )
 from laoyao_ops.kernels.ref.dsa_indexer import dsa_indexer_mqa_logits_prefill_ref
 from laoyao_ops.kernels.ref.dsa_mqa_paged import dsa_indexer_mqa_logits_paged_ref
+from laoyao_ops.kernels.ref.dspark_sampling import (
+    dspark_rejection_sample_ref,
+    gumbel_noised_argmax_ref,
+)
 from laoyao_ops.kernels.ref.gemm import skinny_bf16_gemm_ref
 from laoyao_ops.kernels.ref.kda import (
     kda_causal_conv1d_prefill_ref,
@@ -57,6 +61,7 @@ from laoyao_ops.kernels.ref.quant_extra import (
     silu_and_mul_fp8_packed_ref,
     situ_and_mul_fp8_packed_ref,
 )
+from laoyao_ops.kernels.ref.rope import index_rope_ref, rotary_embedding_ref
 
 __all__ = [
     "attn_residual_ref",
@@ -64,12 +69,15 @@ __all__ = [
     "dequantize_mxfp8_ref",
     "dsa_indexer_mqa_logits_paged_ref",
     "dsa_indexer_mqa_logits_prefill_ref",
+    "dspark_rejection_sample_ref",
     "fp8_quant_ref",
     "fp8_static_quant_ref",
     "fused_add_rmsnorm_ref",
     "fused_mtp_input_ref",
     "fused_q_kv_rmsnorm_ref",
     "fused_rmsnorm_gated_ref",
+    "gumbel_noised_argmax_ref",
+    "index_rope_ref",
     "kda_causal_conv1d_prefill_ref",
     "kda_chunk_prefill_ref",
     "kda_fused_decode_ref",
@@ -96,6 +104,7 @@ __all__ = [
     "quantize_mxfp4_ref",
     "rmsnorm_grouped_ref",
     "rmsnorm_ref",
+    "rotary_embedding_ref",
     "silu_and_mul_fp8_packed_ref",
     "silu_and_mul_mxfp8_quant_ref",
     "silu_and_mul_ref",

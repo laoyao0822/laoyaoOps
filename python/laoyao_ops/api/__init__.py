@@ -60,7 +60,14 @@ from laoyao_ops.api.quant import (
     mxfp8_swizzled_scale_shape,
 )
 from laoyao_ops.api.residual import attn_residual
-from laoyao_ops.api.sampling import argmax_sample, top_k_top_p_sample, top_p_sample
+from laoyao_ops.api.rope import index_rope, rotary_embedding
+from laoyao_ops.api.sampling import (
+    argmax_sample,
+    dspark_rejection_sample,
+    gumbel_noised_argmax,
+    top_k_top_p_sample,
+    top_p_sample,
+)
 
 __all__ = [
     "KdaRecoverSsmCommitTable",
@@ -70,12 +77,15 @@ __all__ = [
     "deepgemm_packed_scale_shape",
     "dsa_indexer_mqa_logits_paged",
     "dsa_indexer_mqa_logits_prefill",
+    "dspark_rejection_sample",
     "fp8_quant",
     "fp8_static_quant",
     "fused_add_rmsnorm",
     "fused_mtp_input",
     "fused_q_kv_rmsnorm",
     "fused_rmsnorm_gated",
+    "gumbel_noised_argmax",
+    "index_rope",
     "kda_causal_conv1d_prefill",
     "kda_chunk_prefill",
     "kda_chunk_prefill_workspace_bytes",
@@ -105,6 +115,7 @@ __all__ = [
     "pack_kda_state_copy_table",
     "pack_mxfp4_moe_weights",
     "rmsnorm",
+    "rotary_embedding",
     "silu_and_mul",
     "silu_and_mul_mxfp8_quant",
     "situ_and_mul",
