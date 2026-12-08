@@ -1,6 +1,7 @@
 """Public hardware-agnostic operator APIs."""
 
 from laoyao_ops.api.activation import (
+    deepgemm_packed_scale_shape,
     silu_and_mul,
     silu_and_mul_mxfp8_quant,
     situ_and_mul,
@@ -51,7 +52,13 @@ from laoyao_ops.api.norm import (
     layernorm_fp32,
     rmsnorm,
 )
-from laoyao_ops.api.quant import fp8_quant, mxfp8_quant, mxfp8_swizzled_scale_shape
+from laoyao_ops.api.quant import (
+    fp8_quant,
+    fp8_static_quant,
+    mxfp4_quant,
+    mxfp8_quant,
+    mxfp8_swizzled_scale_shape,
+)
 from laoyao_ops.api.residual import attn_residual
 from laoyao_ops.api.sampling import argmax_sample, top_k_top_p_sample, top_p_sample
 
@@ -60,9 +67,11 @@ __all__ = [
     "KdaStateCopyTable",
     "argmax_sample",
     "attn_residual",
+    "deepgemm_packed_scale_shape",
     "dsa_indexer_mqa_logits_paged",
     "dsa_indexer_mqa_logits_prefill",
     "fp8_quant",
+    "fp8_static_quant",
     "fused_add_rmsnorm",
     "fused_mtp_input",
     "fused_q_kv_rmsnorm",
@@ -88,6 +97,7 @@ __all__ = [
     "mxfp4_grouped_gemm_prefill",
     "mxfp4_moe_decode",
     "mxfp4_moe_prefill",
+    "mxfp4_quant",
     "mxfp8_quant",
     "mxfp8_swizzled_scale_shape",
     "pack_fp32_router_weight_bf16x2",

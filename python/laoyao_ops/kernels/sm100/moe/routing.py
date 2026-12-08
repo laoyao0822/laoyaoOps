@@ -50,7 +50,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cute_utils
-from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.cutlass_dsl import dsl_user_op
@@ -249,17 +249,57 @@ def _ld_global_v2_u32(addr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uint32
 
 
 @dsl_user_op
-def _ballot_first_lane(pred_i32: Int32, *, loc=None, ip=None) -> Int32:
-    """Return the lowest lane index in [0, 31] across the warp where pred_i32 != 0."""
-    code = (
-        "{ .reg .pred p; .reg .b32 m, r; "
-        "setp.ne.s32 p, $1, 0; "
-        "vote.sync.ballot.b32 m, p, 0xffffffff; "
-        "brev.b32 r, m; "
-        "clz.b32 $0, r; }"
-    )
+def _ld_global_u8_l2(addr: Int64, *, loc=None, ip=None) -> Int32:
+    """Coherent L2-cached 8-bit unsigned global load zero-extended to Int32."""
     val = llvm.inline_asm(
         Int32.mlir_type,
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::256B.u8 $0, [$1];",
+        "=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(val)
+
+
+@dsl_user_op
+def _ld_global_i32_l2(addr: Int64, *, loc=None, ip=None) -> Int32:
+    """Coherent L2-cached 32-bit signed global load."""
+    val = llvm.inline_asm(
+        Int32.mlir_type,
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::256B.s32 $0, [$1];",
+        "=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(val)
+
+
+@cute.jit
+def _load_pad_flag(is_padding_u8: cute.Tensor, tok: Int32, pad_elem_bytes: Int32) -> Int32:
+    """Load token padding flag from a zero-copy uint8 view (1B for bool/uint8, 4B for int32)."""
+    base = _ptr_to_i64(is_padding_u8.iterator)
+    res = Int32(0)
+    if pad_elem_bytes == Int32(1):
+        res = _ld_global_u8_l2(base + Int64(tok))
+    else:
+        res = _ld_global_i32_l2(base + Int64(tok) * Int64(4))
+    return res
+
+
+@dsl_user_op
+def _ballot_u32(pred_i32: Int32, *, loc=None, ip=None) -> Uint32:
+    """Return 32-bit warp ballot mask where pred_i32 != 0."""
+    code = "{ .reg .pred p; setp.ne.s32 p, $1, 0; vote.sync.ballot.b32 $0, p, 0xffffffff; }"
+    val = llvm.inline_asm(
+        Uint32.mlir_type,
         [pred_i32.ir_value(loc=loc, ip=ip)],
         code,
         "=r,r",
@@ -269,7 +309,30 @@ def _ballot_first_lane(pred_i32: Int32, *, loc=None, ip=None) -> Int32:
         loc=loc,
         ip=ip,
     )
+    return Uint32(val)
+
+
+@dsl_user_op
+def _ctz_u32(mask: Uint32, *, loc=None, ip=None) -> Int32:
+    """Index of lowest set bit in [0, 31] (32 if mask == 0)."""
+    val = llvm.inline_asm(
+        Int32.mlir_type,
+        [mask.ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 r; brev.b32 r, $1; clz.b32 $0, r; }",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
     return Int32(val)
+
+
+@cute.jit
+def _ballot_first_lane(pred_i32: Int32) -> Int32:
+    """Return the lowest lane index in [0, 31] across the warp where pred_i32 != 0."""
+    return _ctz_u32(_ballot_u32(pred_i32))
 
 
 @cute.jit
@@ -389,94 +452,75 @@ def _warp_bitonic_merge_desc_u64_f32(p: Uint64, a: Float32, lane: Int32):
 
 
 @cute.jit
+def _warp_bitonic_desc_16_u64_f32(p: Uint64, a: Float32, lane: Int32):
+    """In-warp 16-lane bitonic sort of (Uint64 key_idx, Float32 score) descending (10 shuffles)."""
+    cur_p = p
+    cur_a = a
+    for s in cutlass.range_constexpr(1, 5):
+        dir_asc = (lane & Int32(1 << s)) != Int32(0)
+        for j_exp in cutlass.range_constexpr(s - 1, -1, -1):
+            d = 1 << j_exp
+            other_p = cute.arch.shuffle_sync_bfly(cur_p, offset=d)
+            other_a = cute.arch.shuffle_sync_bfly(cur_a, offset=d)
+            is_hi = (lane & Int32(d)) != Int32(0)
+            want_max = is_hi == dir_asc
+            take_other = (other_p > cur_p) if want_max else (other_p < cur_p)
+            cur_p = other_p if take_other else cur_p
+            cur_a = other_a if take_other else cur_a
+    return cur_p, cur_a
+
+
+@cute.jit
 def _warp_select_top16_from_64(
     s_cp: cute.Tensor,
     s_ca: cute.Tensor,
     tot_cand: Int32,
     lane: Int32,
 ):
-    """Exact descending Top-32 (hence Top-16 in lanes 0..15) from <= 64 SMEM candidates."""
+    """Exact descending Top-32 from <= 64 SMEM candidates (fast 10-shuffle path when <= 16)."""
     p_lo = s_cp[lane] if lane < tot_cand else Uint64(0)
     a_lo = s_ca[lane] if lane < tot_cand else Float32(0.0)
-    p_lo, a_lo = _warp_bitonic_desc_u64_f32(p_lo, a_lo, lane)
-    if tot_cand > Int32(32):
-        idx_hi = lane + Int32(32)
-        p_hi = s_cp[idx_hi] if idx_hi < tot_cand else Uint64(0)
-        a_hi = s_ca[idx_hi] if idx_hi < tot_cand else Float32(0.0)
-        p_hi, a_hi = _warp_bitonic_desc_u64_f32(p_hi, a_hi, lane)
-        rev = Int32(31) - lane
-        p_hi = cute.arch.shuffle_sync(p_hi, rev)
-        a_hi = cute.arch.shuffle_sync(a_hi, rev)
-        take_hi = p_hi > p_lo
-        p_lo = p_hi if take_hi else p_lo
-        a_lo = a_hi if take_hi else a_lo
-        p_lo, a_lo = _warp_bitonic_merge_desc_u64_f32(p_lo, a_lo, lane)
+    if tot_cand <= Int32(16):
+        p_lo, a_lo = _warp_bitonic_desc_16_u64_f32(p_lo, a_lo, lane)
+    else:
+        p_lo, a_lo = _warp_bitonic_desc_u64_f32(p_lo, a_lo, lane)
+        if tot_cand > Int32(32):
+            idx_hi = lane + Int32(32)
+            p_hi = s_cp[idx_hi] if idx_hi < tot_cand else Uint64(0)
+            a_hi = s_ca[idx_hi] if idx_hi < tot_cand else Float32(0.0)
+            p_hi, a_hi = _warp_bitonic_desc_u64_f32(p_hi, a_hi, lane)
+            rev = Int32(31) - lane
+            p_hi = cute.arch.shuffle_sync(p_hi, rev)
+            a_hi = cute.arch.shuffle_sync(a_hi, rev)
+            take_hi = p_hi > p_lo
+            p_lo = p_hi if take_hi else p_lo
+            a_lo = a_hi if take_hi else a_lo
+            p_lo, a_lo = _warp_bitonic_merge_desc_u64_f32(p_lo, a_lo, lane)
     return p_lo, a_lo
 
 
 @cute.jit
-def _warp_sum_16_f32(val: Float32) -> Float32:
+def _warp_sum_f32(val: Float32, width: cutlass.Constexpr[int] = 32) -> Float32:
     cur = val
-    for step in cutlass.range_constexpr(4):
-        shift = 8 >> step
-        cur = cur + cute.arch.shuffle_sync_bfly(cur, offset=shift)
+    for shift in cutlass.range_constexpr(width.bit_length() - 2, -1, -1):
+        cur = cur + cute.arch.shuffle_sync_bfly(cur, offset=1 << shift)
     return cur
 
 
 @cute.jit
-def _warp_sum_f32(val: Float32) -> Float32:
+def _warp_max_f32(val: Float32, width: cutlass.Constexpr[int] = 32) -> Float32:
     cur = val
-    for step in cutlass.range_constexpr(5):
-        shift = 16 >> step
-        cur = cur + cute.arch.shuffle_sync_bfly(cur, offset=shift)
-    return cur
-
-
-@cute.jit
-def _warp_sum_8_f32(val: Float32) -> Float32:
-    cur = val
-    for step in cutlass.range_constexpr(3):
-        shift = 4 >> step
-        cur = cur + cute.arch.shuffle_sync_bfly(cur, offset=shift)
-    return cur
-
-
-@cute.jit
-def _warp_max_f32(val: Float32) -> Float32:
-    cur = val
-    for step in cutlass.range_constexpr(5):
-        shift = 16 >> step
-        other = cute.arch.shuffle_sync_bfly(cur, offset=shift)
+    for shift in cutlass.range_constexpr(width.bit_length() - 2, -1, -1):
+        other = cute.arch.shuffle_sync_bfly(cur, offset=1 << shift)
         cur = _fmax_f32(cur, other)
     return cur
 
 
 @cute.jit
-def _warp_max_8_f32(val: Float32) -> Float32:
+def _warp_max_u64(val: Uint64, width: cutlass.Constexpr[int] = 32) -> Uint64:
     cur = val
-    for step in cutlass.range_constexpr(3):
-        shift = 4 >> step
-        other = cute.arch.shuffle_sync_bfly(cur, offset=shift)
-        cur = _fmax_f32(cur, other)
-    return cur
-
-
-@cute.jit
-def _warp_max_u64(val: Uint64) -> Uint64:
-    cur = val
-    for step in cutlass.range_constexpr(5):
-        shift = 16 >> step
-        other = cute.arch.shuffle_sync_bfly(cur, offset=shift)
-        cur = other if other > cur else cur
-    return cur
-
-
-@cute.jit
-def _warp_max_8_u64(val: Uint64) -> Uint64:
-    cur = val
-    for step in cutlass.range_constexpr(3):
-        shift = 4 >> step
-        other = cute.arch.shuffle_sync_bfly(cur, offset=shift)
+    for shift in cutlass.range_constexpr(width.bit_length() - 2, -1, -1):
+        other = cute.arch.shuffle_sync_bfly(cur, offset=1 << shift)
         cur = other if other > cur else cur
     return cur
 
@@ -501,11 +545,44 @@ class MoeTopkRoutingK3Sm100:
     def __init__(
         self,
         logits_dtype: type[cutlass.Numeric] = Float32,
+        has_padding: bool = False,
         use_pdl: bool = True,
     ) -> None:
         self.logits_dtype = logits_dtype
         self.is_bf16 = logits_dtype is BFloat16
+        self.has_padding = bool(has_padding)
         self.use_pdl = use_pdl
+
+    @cute.jit
+    def _launch(
+        self,
+        router_logits: cute.Tensor,
+        bias: cute.Tensor,
+        is_padding_u8: cute.Tensor,
+        out_weights: cute.Tensor,
+        out_ids: cute.Tensor,
+        renormalize: Int32,
+        routed_scaling_factor: Float32,
+        pad_elem_bytes: Int32,
+        stream: cuda.CUstream,
+    ):
+        T = Int32(router_logits.shape[0])
+        if T > Int32(0):
+            self.kernel(
+                router_logits,
+                bias,
+                is_padding_u8,
+                out_weights,
+                out_ids,
+                renormalize,
+                routed_scaling_factor,
+                pad_elem_bytes,
+            ).launch(
+                grid=(T, 1, 1),
+                block=(_K3_THREADS, 1, 1),
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     @cute.jit
     def __call__(
@@ -522,24 +599,20 @@ class MoeTopkRoutingK3Sm100:
         topk_group: Int32,
         stream: cuda.CUstream,
     ):
-        T = Int32(router_logits.shape[0])
-        if T > Int32(0):
-            self.kernel(
-                router_logits,
-                bias,
-                out_weights,
-                out_ids,
-                renormalize,
-                routed_scaling_factor,
-            ).launch(
-                grid=(T, 1, 1),
-                block=(_K3_THREADS, 1, 1),
-                stream=stream,
-                use_pdl=self.use_pdl,
-            )
+        self._launch(
+            router_logits,
+            bias,
+            out_ids,  # dead-code-eliminated when has_padding=False
+            out_weights,
+            out_ids,
+            renormalize,
+            routed_scaling_factor,
+            Int32(0),
+            stream,
+        )
 
-    @cute.kernel
-    def kernel(
+    @cute.jit
+    def _route_body(
         self,
         router_logits: cute.Tensor,
         bias: cute.Tensor,
@@ -547,32 +620,15 @@ class MoeTopkRoutingK3Sm100:
         out_ids: cute.Tensor,
         renormalize: Int32,
         routed_scaling_factor: Float32,
+        tid: Int32,
+        tok: Int32,
+        lane: Int32,
+        wid: Int32,
+        s_top28: cute.Tensor,
+        s_meta: cute.Tensor,
+        s_cp: cute.Tensor,
+        s_ca: cute.Tensor,
     ):
-        tid, _, _ = cute.arch.thread_idx()
-        tok, _, _ = cute.arch.block_idx()
-        lane = tid & Int32(31)
-        wid = tid >> Int32(5)
-
-        # Tiny SMEM (~912 B): 9 CTAs/SM = 98.4% SM occupancy on Blackwell B300.
-        smem = _SmemAllocator()
-        s_top28 = smem.allocate_tensor(Uint32, cute.make_layout((32,)), byte_alignment=16)
-        s_meta = smem.allocate_tensor(Uint32, cute.make_layout((4,)), byte_alignment=16)
-        s_cp = smem.allocate_tensor(
-            Uint64, cute.make_layout((_K3_MAX_CAND,)), byte_alignment=16
-        )
-        s_ca = smem.allocate_tensor(
-            Float32, cute.make_layout((_K3_MAX_CAND,)), byte_alignment=16
-        )
-
-        # Initialize counter & padding lanes before PDL wait.
-        if tid == Int32(0):
-            s_meta[1] = Uint32(0)
-        if (wid == Int32(0)) and (lane >= Int32(28)):
-            s_top28[lane] = Uint32(0)
-
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-
         # Vectorized load of 4 experts/thread + coherent bias + exact IEEE FP32 sigmoid.
         b_addr = _ptr_to_i64(bias.iterator) + Int64(tid) * Int64(16)
         b0, b1, b2, b3 = _ld_global_v4_f32(b_addr, nc=False)
@@ -703,7 +759,7 @@ class MoeTopkRoutingK3Sm100:
                     l8 = lane & Int32(7)
                     wp = s_cp[l8]
                     wa = s_ca[l8]
-                    win_p = _warp_max_8_u64(wp)
+                    win_p = _warp_max_u64(wp, 8)
                     win_w = _ballot_first_lane(
                         Int32(1) if ((lane < Int32(_K3_NUM_WARPS)) and (wp == win_p)) else Int32(0)
                     )
@@ -723,7 +779,7 @@ class MoeTopkRoutingK3Sm100:
 
         # Unified Warp 0 epilogue: 16-lane butterfly sum, unbiased renorm, scale, coalesced store.
         if wid == Int32(0):
-            sum_w = _warp_sum_16_f32(sa if lane < Int32(K3_TOP_K) else Float32(0.0))
+            sum_w = _warp_sum_f32(sa if lane < Int32(K3_TOP_K) else Float32(0.0), 16)
             if lane < Int32(K3_TOP_K):
                 w = sa
                 if renormalize != Int32(0):
@@ -741,6 +797,107 @@ class MoeTopkRoutingK3Sm100:
                 )
                 out_w_row[lane] = w
                 out_i_row[lane] = _unpack_idx(sp)
+
+    @cute.kernel
+    def kernel(
+        self,
+        router_logits: cute.Tensor,
+        bias: cute.Tensor,
+        is_padding_u8: cute.Tensor,
+        out_weights: cute.Tensor,
+        out_ids: cute.Tensor,
+        renormalize: Int32,
+        routed_scaling_factor: Float32,
+        pad_elem_bytes: Int32,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        tok, _, _ = cute.arch.block_idx()
+        lane = tid & Int32(31)
+        wid = tid >> Int32(5)
+
+        # Tiny SMEM (~912 B): 9 CTAs/SM = 98.4% SM occupancy on Blackwell B300.
+        smem = _SmemAllocator()
+        s_top28 = smem.allocate_tensor(Uint32, cute.make_layout((32,)), byte_alignment=16)
+        s_meta = smem.allocate_tensor(Uint32, cute.make_layout((4,)), byte_alignment=16)
+        s_cp = smem.allocate_tensor(
+            Uint64, cute.make_layout((_K3_MAX_CAND,)), byte_alignment=16
+        )
+        s_ca = smem.allocate_tensor(
+            Float32, cute.make_layout((_K3_MAX_CAND,)), byte_alignment=16
+        )
+
+        # Initialize counter & padding lanes before PDL wait.
+        if tid == Int32(0):
+            s_meta[1] = Uint32(0)
+        if (wid == Int32(0)) and (lane >= Int32(28)):
+            s_top28[lane] = Uint32(0)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        is_pad = (
+            _load_pad_flag(is_padding_u8, tok, pad_elem_bytes) != Int32(0)
+            if cutlass.const_expr(self.has_padding)
+            else False
+        )
+        if is_pad:
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
+            if wid == Int32(0):
+                if lane < Int32(K3_TOP_K):
+                    row_off = Int64(tok) * Int64(K3_TOP_K)
+                    out_w_row = cute.make_tensor(
+                        out_weights.iterator + row_off,
+                        cute.make_layout((K3_TOP_K,), stride=(1,)),
+                    )
+                    out_i_row = cute.make_tensor(
+                        out_ids.iterator + row_off,
+                        cute.make_layout((K3_TOP_K,), stride=(1,)),
+                    )
+                    out_w_row[lane] = Float32(0.0)
+                    out_i_row[lane] = Int32(-1)
+        else:
+            self._route_body(
+                router_logits, bias, out_weights, out_ids,
+                renormalize, routed_scaling_factor,
+                tid, tok, lane, wid, s_top28, s_meta, s_cp, s_ca,
+            )
+
+
+class _K3PaddingWrapper:
+    """Wrapper exposing `(is_padding_u8, pad_elem_bytes)` in the TVM-FFI ABI for K3 fast-path."""
+
+    def __init__(self, impl: MoeTopkRoutingK3Sm100) -> None:
+        self.impl = impl
+
+    @cute.jit
+    def __call__(
+        self,
+        router_logits: cute.Tensor,
+        bias: cute.Tensor,
+        is_padding_u8: cute.Tensor,
+        out_weights: cute.Tensor,
+        out_ids: cute.Tensor,
+        top_k: Int32,
+        scoring_mode: Int32,
+        renormalize: Int32,
+        routed_scaling_factor: Float32,
+        num_expert_group: Int32,
+        topk_group: Int32,
+        pad_elem_bytes: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.impl._launch(
+            router_logits,
+            bias,
+            is_padding_u8,
+            out_weights,
+            out_ids,
+            renormalize,
+            routed_scaling_factor,
+            pad_elem_bytes,
+            stream,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -763,6 +920,7 @@ class MoeTopkRoutingGeneralSm100:
         self,
         logits_dtype: type[cutlass.Numeric] = Float32,
         bias_dtype: str = "none",
+        has_padding: bool = False,
         use_pdl: bool = True,
     ) -> None:
         if bias_dtype not in ("none", "fp32", "bf16"):
@@ -772,6 +930,7 @@ class MoeTopkRoutingGeneralSm100:
         self.bias_dtype = bias_dtype
         self.has_bias = bias_dtype != "none"
         self.bias_is_bf16 = bias_dtype == "bf16"
+        self.has_padding = bool(has_padding)
         self.use_pdl = use_pdl
 
     @cute.jit
@@ -841,6 +1000,351 @@ class MoeTopkRoutingGeneralSm100:
         return res
 
     @cute.jit
+    def _launch(
+        self,
+        router_logits: cute.Tensor,
+        bias: cute.Tensor,
+        is_padding_u8: cute.Tensor,
+        out_weights: cute.Tensor,
+        out_ids: cute.Tensor,
+        top_k: Int32,
+        scoring_mode: Int32,
+        renormalize: Int32,
+        routed_scaling_factor: Float32,
+        num_expert_group: Int32,
+        topk_group: Int32,
+        pad_elem_bytes: Int32,
+        stream: cuda.CUstream,
+    ):
+        T = Int32(router_logits.shape[0])
+        E = Int32(router_logits.shape[1])
+        if T > Int32(0):
+            use_grouped = (num_expert_group > Int32(1)) and (topk_group < num_expert_group)
+            use_pruned = (not use_grouped) and (top_k <= Int32(32)) and (E <= Int32(1024))
+            if use_pruned:
+                if E <= Int32(512):
+                    self._kernel_pruned_m4(
+                        router_logits, bias, is_padding_u8, out_weights, out_ids,
+                        top_k, scoring_mode, renormalize, routed_scaling_factor, pad_elem_bytes,
+                    ).launch(grid=(T, 1, 1), block=(128, 1, 1), stream=stream, use_pdl=self.use_pdl)
+                else:
+                    self._kernel_pruned_m8(
+                        router_logits, bias, is_padding_u8, out_weights, out_ids,
+                        top_k, scoring_mode, renormalize, routed_scaling_factor, pad_elem_bytes,
+                    ).launch(grid=(T, 1, 1), block=(128, 1, 1), stream=stream, use_pdl=self.use_pdl)
+            else:
+                self.kernel(
+                    router_logits,
+                    bias,
+                    is_padding_u8,
+                    out_weights,
+                    out_ids,
+                    top_k,
+                    scoring_mode,
+                    renormalize,
+                    routed_scaling_factor,
+                    num_expert_group,
+                    topk_group,
+                    pad_elem_bytes,
+                ).launch(
+                    grid=(T, 1, 1),
+                    block=(_GEN_THREADS, 1, 1),
+                    stream=stream,
+                    use_pdl=self.use_pdl,
+                )
+
+    @cute.jit
+    def _pruned_topk_body(
+        self,
+        router_logits: cute.Tensor,
+        bias: cute.Tensor,
+        is_padding_u8: cute.Tensor,
+        out_weights: cute.Tensor,
+        out_ids: cute.Tensor,
+        top_k: Int32,
+        scoring_mode: Int32,
+        renormalize: Int32,
+        routed_scaling_factor: Float32,
+        pad_elem_bytes: Int32,
+        block_threads: cutlass.Constexpr[int],
+        max_items: cutlass.Constexpr[int],
+    ):
+        """64T/128T (~944 B SMEM) Group-Max Pruned Bitonic Top-K for arbitrary E <= 1024, K <= 32."""
+        num_warps: cutlass.Constexpr[int] = block_threads // 32
+        grp_threads: cutlass.Constexpr[int] = block_threads // 32  # 2 for 64T, 4 for 128T
+        grp_shift: cutlass.Constexpr[int] = grp_threads.bit_length() - 1
+
+        tid, _, _ = cute.arch.thread_idx()
+        tok, _, _ = cute.arch.block_idx()
+        lane = tid & Int32(31)
+        wid = tid >> Int32(5)
+        lw = lane & Int32(num_warps - 1)
+
+        # Tiny SMEM (~944 B): 32 CTAs/SM (64T) or 16 CTAs/SM (128T) = 100% SM occupancy on B300.
+        smem = _SmemAllocator()
+        s_top32 = smem.allocate_tensor(Uint32, cute.make_layout((32,)), byte_alignment=16)
+        s_meta = smem.allocate_tensor(Uint32, cute.make_layout((4,)), byte_alignment=16)
+        s_wred = smem.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
+        s_cp = smem.allocate_tensor(Uint64, cute.make_layout((_K3_MAX_CAND,)), byte_alignment=16)
+        s_ca = smem.allocate_tensor(Float32, cute.make_layout((_K3_MAX_CAND,)), byte_alignment=16)
+
+        if tid == Int32(0):
+            s_meta[1] = Uint32(0)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        E = Int32(router_logits.shape[1])
+        K_stride = Int32(out_ids.shape[1])
+        out_w_row = cute.make_tensor(
+            out_weights.iterator + Int64(tok) * Int64(K_stride),
+            cute.make_layout((K_stride,), stride=(1,)),
+        )
+        out_i_row = cute.make_tensor(
+            out_ids.iterator + Int64(tok) * Int64(K_stride),
+            cute.make_layout((K_stride,), stride=(1,)),
+        )
+
+        is_pad = (
+            _load_pad_flag(is_padding_u8, tok, pad_elem_bytes) != Int32(0)
+            if cutlass.const_expr(self.has_padding)
+            else False
+        )
+        if is_pad:
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
+            if wid == Int32(0):
+                if lane < top_k:
+                    out_w_row[lane] = Float32(0.0)
+                    out_i_row[lane] = Int32(-1)
+        else:
+            row = cute.make_tensor(
+                router_logits.iterator + Int64(tok) * Int64(E),
+                cute.make_layout((E,), stride=(1,)),
+            )
+
+            # Batch-issue all <= max_items loads in parallel (1 single HBM RTT) before SFU math.
+            xs = [Float32(-float("inf"))] * max_items
+            bs = [Float32(0.0)] * max_items
+            for i in cutlass.range_constexpr(max_items):
+                ei = tid + Int32(i * block_threads)
+                if ei < E:
+                    xs[i] = self._load_logit(row, ei)
+                    if cutlass.const_expr(self.has_bias):
+                        bs[i] = self._load_bias(bias, ei)
+
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
+
+            acts = [Float32(0.0)] * max_items
+            if scoring_mode == Int32(SCORING_SIGMOID):
+                for i in cutlass.range_constexpr(max_items):
+                    if tid + Int32(i * block_threads) < E:
+                        acts[i] = _sigmoid_f32(xs[i])
+            else:
+                local_max = Float32(-float("inf"))
+                for i in cutlass.range_constexpr(max_items):
+                    if tid + Int32(i * block_threads) < E:
+                        local_max = _fmax_f32(local_max, xs[i])
+                w_max = _warp_max_f32(local_max, 32)
+                if lane == Int32(0):
+                    s_wred[wid] = w_max
+                cute.arch.sync_threads()
+                row_max = _warp_max_f32(s_wred[lw], num_warps)
+
+                local_sum = Float32(0.0)
+                for i in cutlass.range_constexpr(max_items):
+                    if tid + Int32(i * block_threads) < E:
+                        ex = cute.math.exp(xs[i] - row_max, fastmath=False)
+                        acts[i] = ex
+                        local_sum = local_sum + ex
+                w_sum = _warp_sum_f32(local_sum, 32)
+                if lane == Int32(0):
+                    s_wred[wid] = w_sum
+                cute.arch.sync_threads()
+                row_sum = _warp_sum_f32(s_wred[lw], num_warps)
+
+                for i in cutlass.range_constexpr(max_items):
+                    if tid + Int32(i * block_threads) < E:
+                        acts[i] = _fdiv_rn(acts[i], row_sum)
+
+            ks = [Uint32(0)] * max_items
+            local_kmax = Uint32(0)
+            for i in cutlass.range_constexpr(max_items):
+                if tid + Int32(i * block_threads) < E:
+                    sfc = (acts[i] + bs[i]) if cutlass.const_expr(self.has_bias) else acts[i]
+                    ki = _f32_to_ordered_key(sfc)
+                    ks[i] = ki
+                    local_kmax = ki if ki > local_kmax else local_kmax
+
+            # Step 1: 1-shuffle (64T) or 2-shuffle (128T) max across 32 disjoint groups.
+            for shift in cutlass.range_constexpr(grp_shift - 1, -1, -1):
+                o = cute.arch.shuffle_sync_bfly(local_kmax, offset=1 << shift)
+                local_kmax = o if o > local_kmax else local_kmax
+            if (lane & Int32(grp_threads - 1)) == Int32(0):
+                s_top32[tid >> Int32(grp_shift)] = local_kmax
+            cute.arch.sync_threads()
+
+            # Step 2: Warp 0 sorts 32 disjoint group maxes -> lane (top_k-1) is exact lower bound L.
+            if wid == Int32(0):
+                ts = _warp_bitonic_desc_u32(s_top32[lane], lane)
+                if lane == (top_k - Int32(1)):
+                    s_meta[0] = ts
+            cute.arch.sync_threads()
+
+            # Step 3: Prune valid experts k >= L and compact survivors into s_cp/s_ca.
+            L = s_meta[0]
+            cnt = Uint32(0)
+            for i in cutlass.range_constexpr(max_items):
+                if (ks[i] != Uint32(0)) and (ks[i] >= L):
+                    cnt = cnt + Uint32(1)
+            if cnt != Uint32(0):
+                slot = Int32(_smem_atomic_add_u32(s_meta.iterator + Int32(1), cnt))
+                for i in cutlass.range_constexpr(max_items):
+                    if (ks[i] != Uint32(0)) and (ks[i] >= L) and (slot < Int32(_K3_MAX_CAND)):
+                        s_cp[slot] = _pack_key_idx(ks[i], tid + Int32(i * block_threads))
+                        s_ca[slot] = acts[i]
+                        slot = slot + Int32(1)
+            cute.arch.sync_threads()
+
+            tot_cand = Int32(s_meta[1])
+            sp = Uint64(0)
+            sa = Float32(0.0)
+
+            if tot_cand <= Int32(_K3_MAX_CAND):
+                if wid == Int32(0):
+                    sp, sa = _warp_select_top16_from_64(s_cp, s_ca, tot_cand, lane)
+            else:
+                # Rare overflow (>64 survivors, e.g. massive ties): exact in-register block-argmax.
+                cps = [Uint64(0)] * max_items
+                for i in cutlass.range_constexpr(max_items):
+                    if ks[i] != Uint32(0):
+                        cps[i] = _pack_key_idx(ks[i], tid + Int32(i * block_threads))
+                prev_p = Uint64(0xFFFFFFFFFFFFFFFF)
+                r = Int32(0)
+                while r < top_k:
+                    best_p = Uint64(0)
+                    best_a = Float32(0.0)
+                    for i in cutlass.range_constexpr(max_items):
+                        if (cps[i] < prev_p) and (cps[i] > best_p):
+                            best_p = cps[i]
+                            best_a = acts[i]
+                    w_p = _warp_max_u64(best_p, 32)
+                    wl = _ballot_first_lane(Int32(1) if (best_p == w_p) else Int32(0))
+                    w_a = cute.arch.shuffle_sync(best_a, wl)
+                    if lane == Int32(0):
+                        s_cp[wid] = w_p
+                        s_ca[wid] = w_a
+                    cute.arch.sync_threads()
+
+                    if wid == Int32(0):
+                        wp = s_cp[lw]
+                        wa = s_ca[lw]
+                        win_p = _warp_max_u64(wp, num_warps)
+                        win_w = _ballot_first_lane(
+                            Int32(1) if ((lane < Int32(num_warps)) and (wp == win_p)) else Int32(0)
+                        )
+                        win_a = cute.arch.shuffle_sync(wa, win_w)
+                        if lane == Int32(0):
+                            s_cp[Int32(16) + r] = win_p
+                            s_ca[Int32(16) + r] = win_a
+                            s_cp[Int32(48)] = win_p
+                    cute.arch.sync_threads()
+                    prev_p = s_cp[Int32(48)]
+                    r = r + Int32(1)
+
+                if wid == Int32(0):
+                    if lane < top_k:
+                        sp = s_cp[Int32(16) + lane]
+                        sa = s_ca[Int32(16) + lane]
+
+            # Unified Warp 0 epilogue: 32-lane butterfly sum, unbiased renorm, scale, coalesced store.
+            if wid == Int32(0):
+                sum_w = _warp_sum_f32(sa if lane < top_k else Float32(0.0), 32)
+                if lane < top_k:
+                    w = sa
+                    if renormalize != Int32(0):
+                        w = _fdiv_rn(w, sum_w + Float32(1e-20))
+                    out_w_row[lane] = w * routed_scaling_factor
+                    out_i_row[lane] = _unpack_idx(sp)
+
+    @cute.kernel
+    def _kernel_pruned_m4(
+        self, router_logits: cute.Tensor, bias: cute.Tensor, is_padding_u8: cute.Tensor,
+        out_weights: cute.Tensor, out_ids: cute.Tensor, top_k: Int32, scoring_mode: Int32,
+        renormalize: Int32, routed_scaling_factor: Float32, pad_elem_bytes: Int32,
+    ):
+        self._pruned_topk_body(
+            router_logits, bias, is_padding_u8, out_weights, out_ids,
+            top_k, scoring_mode, renormalize, routed_scaling_factor, pad_elem_bytes, 128, 4,
+        )
+
+    @cute.kernel
+    def _kernel_pruned_m8(
+        self, router_logits: cute.Tensor, bias: cute.Tensor, is_padding_u8: cute.Tensor,
+        out_weights: cute.Tensor, out_ids: cute.Tensor, top_k: Int32, scoring_mode: Int32,
+        renormalize: Int32, routed_scaling_factor: Float32, pad_elem_bytes: Int32,
+    ):
+        self._pruned_topk_body(
+            router_logits, bias, is_padding_u8, out_weights, out_ids,
+            top_k, scoring_mode, renormalize, routed_scaling_factor, pad_elem_bytes, 128, 8,
+        )
+
+    @cute.jit
+    def _select_topk_groups_smem(
+        self,
+        s_group_keys: cute.Tensor,
+        s_warp_u64: cute.Tensor,
+        G: Int32,
+        topk_group: Int32,
+        tid: Int32,
+        lane: Int32,
+        wid: Int32,
+        l8: Int32,
+    ):
+        """Mark the top `topk_group` groups in `s_group_keys` by clearing them to sentinel 0."""
+        gr = Int32(0)
+        while gr < topk_group:
+            best_g = Uint64(0)
+            g = tid
+            while g < G:
+                gk = s_group_keys[g]
+                if gk != Uint32(_KEY_SENTINEL_EMPTY):
+                    cand = _pack_key_idx(gk, g)
+                    if cand > best_g:
+                        best_g = cand
+                g = g + Int32(_GEN_THREADS)
+            w_g = _warp_max_u64(best_g)
+            if lane == Int32(0):
+                s_warp_u64[wid] = w_g
+            cute.arch.sync_threads()
+            if wid == Int32(0):
+                win_g_p = _warp_max_u64(s_warp_u64[l8], 8)
+                if lane == Int32(0):
+                    s_group_keys[_unpack_idx(win_g_p)] = Uint32(_KEY_SENTINEL_EMPTY)
+            cute.arch.sync_threads()
+            gr = gr + Int32(1)
+
+    @cute.jit
+    def _renorm_out_row(
+        self,
+        out_w_row: cute.Tensor,
+        s_scalar: cute.Tensor,
+        sum_w: Float32,
+        top_k: Int32,
+        routed_scaling_factor: Float32,
+        tid: Int32,
+    ):
+        if tid == Int32(0):
+            s_scalar[0] = sum_w
+        cute.arch.sync_threads()
+        denom = s_scalar[0] + Float32(1e-20)
+        r = tid
+        while r < top_k:
+            out_w_row[r] = _fdiv_rn(out_w_row[r], denom) * routed_scaling_factor
+            r = r + Int32(_GEN_THREADS)
+
+    @cute.jit
     def __call__(
         self,
         router_logits: cute.Tensor,
@@ -855,86 +1359,48 @@ class MoeTopkRoutingGeneralSm100:
         topk_group: Int32,
         stream: cuda.CUstream,
     ):
-        T = Int32(router_logits.shape[0])
-        if T > Int32(0):
-            self.kernel(
-                router_logits,
-                bias,
-                out_weights,
-                out_ids,
-                top_k,
-                scoring_mode,
-                renormalize,
-                routed_scaling_factor,
-                num_expert_group,
-                topk_group,
-            ).launch(
-                grid=(T, 1, 1),
-                block=(_GEN_THREADS, 1, 1),
-                stream=stream,
-                use_pdl=self.use_pdl,
-            )
+        self._launch(
+            router_logits,
+            bias,
+            out_ids,  # dead-code-eliminated when has_padding=False
+            out_weights,
+            out_ids,
+            top_k,
+            scoring_mode,
+            renormalize,
+            routed_scaling_factor,
+            num_expert_group,
+            topk_group,
+            Int32(0),
+            stream,
+        )
 
-    @cute.kernel
-    def kernel(
+    @cute.jit
+    def _route_body(
         self,
-        router_logits: cute.Tensor,
+        row: cute.Tensor,
         bias: cute.Tensor,
-        out_weights: cute.Tensor,
-        out_ids: cute.Tensor,
+        out_w_row: cute.Tensor,
+        out_i_row: cute.Tensor,
+        E: Int32,
         top_k: Int32,
         scoring_mode: Int32,
         renormalize: Int32,
         routed_scaling_factor: Float32,
         num_expert_group: Int32,
         topk_group: Int32,
+        tid: Int32,
+        lane: Int32,
+        wid: Int32,
+        l8: Int32,
+        s_scores: cute.Tensor,
+        s_keys: cute.Tensor,
+        s_group_keys: cute.Tensor,
+        s_warp_max: cute.Tensor,
+        s_warp_sum: cute.Tensor,
+        s_warp_u64: cute.Tensor,
+        s_scalar: cute.Tensor,
     ):
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-
-        tid, _, _ = cute.arch.thread_idx()
-        tok, _, _ = cute.arch.block_idx()
-        lane = tid & Int32(31)
-        wid = tid >> Int32(5)
-        l8 = lane & Int32(7)
-
-        E = Int32(router_logits.shape[1])
-        K_stride = Int32(out_ids.shape[1])
-        row = cute.make_tensor(
-            router_logits.iterator + Int64(tok) * Int64(E),
-            cute.make_layout((E,), stride=(1,)),
-        )
-        out_w_row = cute.make_tensor(
-            out_weights.iterator + Int64(tok) * Int64(K_stride),
-            cute.make_layout((K_stride,), stride=(1,)),
-        )
-        out_i_row = cute.make_tensor(
-            out_ids.iterator + Int64(tok) * Int64(K_stride),
-            cute.make_layout((K_stride,), stride=(1,)),
-        )
-
-        # Static SMEM: 40.1 KiB (< 48 KiB default cap, 5 CTAs/SM on B300).
-        smem = _SmemAllocator()
-        s_scores = smem.allocate_tensor(
-            Float32, cute.make_layout((_GEN_SMEM_MAX_E,)), byte_alignment=16
-        )
-        s_keys = smem.allocate_tensor(
-            Uint32, cute.make_layout((_GEN_SMEM_MAX_E,)), byte_alignment=16
-        )
-        s_group_keys = smem.allocate_tensor(
-            Uint32, cute.make_layout((_GEN_SMEM_MAX_G,)), byte_alignment=16
-        )
-        s_warp_max = smem.allocate_tensor(
-            Float32, cute.make_layout((_GEN_NUM_WARPS,)), byte_alignment=16
-        )
-        s_warp_sum = smem.allocate_tensor(
-            Float32, cute.make_layout((_GEN_NUM_WARPS,)), byte_alignment=16
-        )
-        s_warp_u64 = smem.allocate_tensor(
-            Uint64, cute.make_layout((_GEN_NUM_WARPS,)), byte_alignment=16
-        )
-        s_scalar = smem.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
-
         use_grouped = (num_expert_group > Int32(1)) and (topk_group < num_expert_group)
         use_smem = (E <= Int32(_GEN_SMEM_MAX_E)) and (
             (not use_grouped) or (num_expert_group <= Int32(_GEN_SMEM_MAX_G))
@@ -971,7 +1437,7 @@ class MoeTopkRoutingGeneralSm100:
                 if lane == Int32(0):
                     s_warp_max[wid] = w_max
                 cute.arch.sync_threads()
-                row_max = _warp_max_8_f32(s_warp_max[l8])
+                row_max = _warp_max_f32(s_warp_max[l8], 8)
 
                 local_sum = Float32(0.0)
                 e = tid
@@ -985,7 +1451,7 @@ class MoeTopkRoutingGeneralSm100:
                 if lane == Int32(0):
                     s_warp_sum[wid] = w_sum
                 cute.arch.sync_threads()
-                row_sum = _warp_sum_8_f32(s_warp_sum[l8])
+                row_sum = _warp_sum_f32(s_warp_sum[l8], 8)
 
                 e = tid
                 while e < E:
@@ -1026,30 +1492,9 @@ class MoeTopkRoutingGeneralSm100:
                     g = g + Int32(_GEN_THREADS)
                 cute.arch.sync_threads()
 
-                # Mark top `topk_group` groups by clearing their s_group_keys entry to 0.
-                gr = Int32(0)
-                while gr < topk_group:
-                    best_g = Uint64(0)
-                    g = tid
-                    while g < G:
-                        gk = s_group_keys[g]
-                        if gk != Uint32(_KEY_SENTINEL_EMPTY):
-                            cand = _pack_key_idx(gk, g)
-                            if cand > best_g:
-                                best_g = cand
-                        g = g + Int32(_GEN_THREADS)
-
-                    w_g = _warp_max_u64(best_g)
-                    if lane == Int32(0):
-                        s_warp_u64[wid] = w_g
-                    cute.arch.sync_threads()
-
-                    if wid == Int32(0):
-                        win_g_p = _warp_max_8_u64(s_warp_u64[l8])
-                        if lane == Int32(0):
-                            s_group_keys[_unpack_idx(win_g_p)] = Uint32(_KEY_SENTINEL_EMPTY)
-                    cute.arch.sync_threads()
-                    gr = gr + Int32(1)
+                self._select_topk_groups_smem(
+                    s_group_keys, s_warp_u64, G, topk_group, tid, lane, wid, l8
+                )
 
                 # Mask all experts belonging to unselected groups (s_group_keys[g] != 0) to -inf.
                 e = tid
@@ -1079,7 +1524,7 @@ class MoeTopkRoutingGeneralSm100:
                 cute.arch.sync_threads()
 
                 if wid == Int32(0):
-                    win_p = _warp_max_8_u64(s_warp_u64[l8])
+                    win_p = _warp_max_u64(s_warp_u64[l8], 8)
                     if lane == Int32(0):
                         win_e = _unpack_idx(win_p)
                         s_keys[win_e] = Uint32(_KEY_SENTINEL_EMPTY)
@@ -1095,14 +1540,7 @@ class MoeTopkRoutingGeneralSm100:
                 r = r + Int32(1)
 
             if renormalize != Int32(0):
-                if tid == Int32(0):
-                    s_scalar[0] = sum_w
-                cute.arch.sync_threads()
-                denom = s_scalar[0] + Float32(1e-20)
-                r = tid
-                while r < top_k:
-                    out_w_row[r] = _fdiv_rn(out_w_row[r], denom) * routed_scaling_factor
-                    r = r + Int32(_GEN_THREADS)
+                self._renorm_out_row(out_w_row, s_scalar, sum_w, top_k, routed_scaling_factor, tid)
 
         else:
             # ------------------------------------------------------------------
@@ -1120,7 +1558,7 @@ class MoeTopkRoutingGeneralSm100:
                 if lane == Int32(0):
                     s_warp_max[wid] = w_max
                 cute.arch.sync_threads()
-                row_max = _warp_max_8_f32(s_warp_max[l8])
+                row_max = _warp_max_f32(s_warp_max[l8], 8)
 
                 local_sum = Float32(0.0)
                 e = tid
@@ -1133,7 +1571,7 @@ class MoeTopkRoutingGeneralSm100:
                 if lane == Int32(0):
                     s_warp_sum[wid] = w_sum
                 cute.arch.sync_threads()
-                row_sum = _warp_sum_8_f32(s_warp_sum[l8])
+                row_sum = _warp_sum_f32(s_warp_sum[l8], 8)
 
             G = num_expert_group
             G_sz = E // G if use_grouped else Int32(1)
@@ -1150,28 +1588,9 @@ class MoeTopkRoutingGeneralSm100:
                         )
                         g = g + Int32(_GEN_THREADS)
                     cute.arch.sync_threads()
-
-                    gr = Int32(0)
-                    while gr < topk_group:
-                        best_g = Uint64(0)
-                        g = tid
-                        while g < G:
-                            gk = s_group_keys[g]
-                            if gk != Uint32(_KEY_SENTINEL_EMPTY):
-                                cand = _pack_key_idx(gk, g)
-                                if cand > best_g:
-                                    best_g = cand
-                            g = g + Int32(_GEN_THREADS)
-                        w_g = _warp_max_u64(best_g)
-                        if lane == Int32(0):
-                            s_warp_u64[wid] = w_g
-                        cute.arch.sync_threads()
-                        if wid == Int32(0):
-                            win_g_p = _warp_max_8_u64(s_warp_u64[l8])
-                            if lane == Int32(0):
-                                s_group_keys[_unpack_idx(win_g_p)] = Uint32(_KEY_SENTINEL_EMPTY)
-                        cute.arch.sync_threads()
-                        gr = gr + Int32(1)
+                    self._select_topk_groups_smem(
+                        s_group_keys, s_warp_u64, G, topk_group, tid, lane, wid, l8
+                    )
                 else:
                     # Find exact topk_group-th largest (group_key, -g) cutoff via strict total order.
                     prev_gk = Uint32(_KEY_MAX_BOUND)
@@ -1193,7 +1612,7 @@ class MoeTopkRoutingGeneralSm100:
                         if lane == Int32(0):
                             s_warp_u64[wid] = w_g
                         cute.arch.sync_threads()
-                        win_g_p = _warp_max_8_u64(s_warp_u64[l8])
+                        win_g_p = _warp_max_u64(s_warp_u64[l8], 8)
                         prev_gk = _unpack_key(win_g_p)
                         prev_g = _unpack_idx(win_g_p)
                         cute.arch.sync_threads()
@@ -1249,7 +1668,7 @@ class MoeTopkRoutingGeneralSm100:
                     s_warp_u64[wid] = w_p
                 cute.arch.sync_threads()
 
-                win_p = _warp_max_8_u64(s_warp_u64[l8])
+                win_p = _warp_max_u64(s_warp_u64[l8], 8)
                 prev_key = _unpack_key(win_p)
                 prev_idx = _unpack_idx(win_p)
 
@@ -1266,14 +1685,88 @@ class MoeTopkRoutingGeneralSm100:
                 r = r + Int32(1)
 
             if renormalize != Int32(0):
-                if tid == Int32(0):
-                    s_scalar[0] = sum_w
-                cute.arch.sync_threads()
-                denom = s_scalar[0] + Float32(1e-20)
-                r = tid
-                while r < top_k:
-                    out_w_row[r] = _fdiv_rn(out_w_row[r], denom) * routed_scaling_factor
-                    r = r + Int32(_GEN_THREADS)
+                self._renorm_out_row(out_w_row, s_scalar, sum_w, top_k, routed_scaling_factor, tid)
+
+    @cute.kernel
+    def kernel(
+        self,
+        router_logits: cute.Tensor,
+        bias: cute.Tensor,
+        is_padding_u8: cute.Tensor,
+        out_weights: cute.Tensor,
+        out_ids: cute.Tensor,
+        top_k: Int32,
+        scoring_mode: Int32,
+        renormalize: Int32,
+        routed_scaling_factor: Float32,
+        num_expert_group: Int32,
+        topk_group: Int32,
+        pad_elem_bytes: Int32,
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        tid, _, _ = cute.arch.thread_idx()
+        tok, _, _ = cute.arch.block_idx()
+        lane = tid & Int32(31)
+        wid = tid >> Int32(5)
+        l8 = lane & Int32(7)
+
+        E = Int32(router_logits.shape[1])
+        K_stride = Int32(out_ids.shape[1])
+        row = cute.make_tensor(
+            router_logits.iterator + Int64(tok) * Int64(E),
+            cute.make_layout((E,), stride=(1,)),
+        )
+        out_w_row = cute.make_tensor(
+            out_weights.iterator + Int64(tok) * Int64(K_stride),
+            cute.make_layout((K_stride,), stride=(1,)),
+        )
+        out_i_row = cute.make_tensor(
+            out_ids.iterator + Int64(tok) * Int64(K_stride),
+            cute.make_layout((K_stride,), stride=(1,)),
+        )
+
+        # Static SMEM: 40.1 KiB (< 48 KiB default cap, 5 CTAs/SM on B300).
+        smem = _SmemAllocator()
+        s_scores = smem.allocate_tensor(
+            Float32, cute.make_layout((_GEN_SMEM_MAX_E,)), byte_alignment=16
+        )
+        s_keys = smem.allocate_tensor(
+            Uint32, cute.make_layout((_GEN_SMEM_MAX_E,)), byte_alignment=16
+        )
+        s_group_keys = smem.allocate_tensor(
+            Uint32, cute.make_layout((_GEN_SMEM_MAX_G,)), byte_alignment=16
+        )
+        s_warp_max = smem.allocate_tensor(
+            Float32, cute.make_layout((_GEN_NUM_WARPS,)), byte_alignment=16
+        )
+        s_warp_sum = smem.allocate_tensor(
+            Float32, cute.make_layout((_GEN_NUM_WARPS,)), byte_alignment=16
+        )
+        s_warp_u64 = smem.allocate_tensor(
+            Uint64, cute.make_layout((_GEN_NUM_WARPS,)), byte_alignment=16
+        )
+        s_scalar = smem.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
+
+        is_pad = (
+            _load_pad_flag(is_padding_u8, tok, pad_elem_bytes) != Int32(0)
+            if cutlass.const_expr(self.has_padding)
+            else False
+        )
+        if is_pad:
+            r = tid
+            while r < top_k:
+                out_w_row[r] = Float32(0.0)
+                out_i_row[r] = Int32(-1)
+                r = r + Int32(_GEN_THREADS)
+        else:
+            self._route_body(
+                row, bias, out_w_row, out_i_row, E, top_k,
+                scoring_mode, renormalize, routed_scaling_factor,
+                num_expert_group, topk_group, tid, lane, wid, l8,
+                s_scores, s_keys, s_group_keys, s_warp_max, s_warp_sum, s_warp_u64, s_scalar,
+            )
 
         if cutlass.const_expr(self.use_pdl):
             cute.arch.sync_threads()
@@ -1300,9 +1793,10 @@ class _GeneralNoBiasWrapper:
         topk_group: Int32,
         stream: cuda.CUstream,
     ):
-        self.impl(
+        self.impl._launch(
             router_logits,
             out_weights,  # dead-code-eliminated because impl.has_bias is False
+            out_ids,  # dead-code-eliminated because impl.has_padding is False
             out_weights,
             out_ids,
             top_k,
@@ -1311,6 +1805,86 @@ class _GeneralNoBiasWrapper:
             routed_scaling_factor,
             num_expert_group,
             topk_group,
+            Int32(0),
+            stream,
+        )
+
+
+class _GeneralPaddingWrapper:
+    """Wrapper exposing `(is_padding_u8, pad_elem_bytes)` in the TVM-FFI ABI (with bias)."""
+
+    def __init__(self, impl: MoeTopkRoutingGeneralSm100) -> None:
+        self.impl = impl
+
+    @cute.jit
+    def __call__(
+        self,
+        router_logits: cute.Tensor,
+        bias: cute.Tensor,
+        is_padding_u8: cute.Tensor,
+        out_weights: cute.Tensor,
+        out_ids: cute.Tensor,
+        top_k: Int32,
+        scoring_mode: Int32,
+        renormalize: Int32,
+        routed_scaling_factor: Float32,
+        num_expert_group: Int32,
+        topk_group: Int32,
+        pad_elem_bytes: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.impl._launch(
+            router_logits,
+            bias,
+            is_padding_u8,
+            out_weights,
+            out_ids,
+            top_k,
+            scoring_mode,
+            renormalize,
+            routed_scaling_factor,
+            num_expert_group,
+            topk_group,
+            pad_elem_bytes,
+            stream,
+        )
+
+
+class _GeneralNoBiasPaddingWrapper:
+    """Wrapper exposing `(is_padding_u8, pad_elem_bytes)` in the TVM-FFI ABI (bias_dtype='none')."""
+
+    def __init__(self, impl: MoeTopkRoutingGeneralSm100) -> None:
+        self.impl = impl
+
+    @cute.jit
+    def __call__(
+        self,
+        router_logits: cute.Tensor,
+        is_padding_u8: cute.Tensor,
+        out_weights: cute.Tensor,
+        out_ids: cute.Tensor,
+        top_k: Int32,
+        scoring_mode: Int32,
+        renormalize: Int32,
+        routed_scaling_factor: Float32,
+        num_expert_group: Int32,
+        topk_group: Int32,
+        pad_elem_bytes: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.impl._launch(
+            router_logits,
+            out_weights,  # dead-code-eliminated because impl.has_bias is False
+            is_padding_u8,
+            out_weights,
+            out_ids,
+            top_k,
+            scoring_mode,
+            renormalize,
+            routed_scaling_factor,
+            num_expert_group,
+            topk_group,
+            pad_elem_bytes,
             stream,
         )
 
@@ -1333,6 +1907,7 @@ def compile_moe_routing_k3_sm100(
     arch_tag: str,
     *,
     logits_dtype: str = "fp32",
+    has_padding: bool = False,
     use_pdl: bool = True,
 ) -> Any:
     """Compile Kimi K3.1 Pro fast-path router (E=896, K=16, sigmoid, fp32 bias) via TVM-FFI."""
@@ -1352,21 +1927,16 @@ def compile_moe_routing_k3_sm100(
     )
     fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    return cute.compile(
-        MoeTopkRoutingK3Sm100(logits_dtype=elem_dtype, use_pdl=use_pdl),
-        fake_logits,
-        fake_bias,
-        fake_out_w,
-        fake_out_i,
-        Int32(K3_TOP_K),
-        Int32(SCORING_SIGMOID),
-        Int32(1),
-        Float32(1.0),
-        Int32(1),
-        Int32(1),
-        fake_stream,
-        options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
-    )
+    impl = MoeTopkRoutingK3Sm100(logits_dtype=elem_dtype, has_padding=has_padding, use_pdl=use_pdl)
+    target: Any = _K3PaddingWrapper(impl) if has_padding else impl
+    args: list[Any] = [fake_logits, fake_bias]
+    if has_padding:
+        args.append(make_fake_compact_tensor(Uint8, (cute.sym_int64(),), assumed_align=1))
+    args.extend([fake_out_w, fake_out_i, Int32(K3_TOP_K), Int32(SCORING_SIGMOID), Int32(1), Float32(1.0), Int32(1), Int32(1)])
+    if has_padding:
+        args.append(Int32(1))
+    args.append(fake_stream)
+    return cute.compile(target, *args, options=f"--enable-tvm-ffi --gpu-arch {arch_tag}")
 
 
 def compile_moe_routing_general_sm100(
@@ -1374,6 +1944,7 @@ def compile_moe_routing_general_sm100(
     *,
     logits_dtype: str = "fp32",
     bias_dtype: str = "none",
+    has_padding: bool = False,
     use_pdl: bool = True,
 ) -> Any:
     """Compile universal dynamic MoE Top-K router (arbitrary T, E, K, groups) via TVM-FFI."""
@@ -1393,83 +1964,77 @@ def compile_moe_routing_general_sm100(
     impl = MoeTopkRoutingGeneralSm100(
         logits_dtype=elem_dtype,
         bias_dtype=bias_dtype,
+        has_padding=has_padding,
         use_pdl=use_pdl,
     )
+    has_bias = bias_dtype != "none"
+    if has_bias and has_padding:
+        target: Any = _GeneralPaddingWrapper(impl)
+    elif has_bias:
+        target = impl
+    elif has_padding:
+        target = _GeneralNoBiasPaddingWrapper(impl)
+    else:
+        target = _GeneralNoBiasWrapper(impl)
 
-    if bias_dtype == "none":
-        return cute.compile(
-            _GeneralNoBiasWrapper(impl),
-            fake_logits,
-            fake_out_w,
-            fake_out_i,
-            Int32(8),
-            Int32(SCORING_SIGMOID),
-            Int32(1),
-            Float32(1.0),
-            Int32(1),
-            Int32(1),
-            fake_stream,
-            options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
-        )
-
-    b_dtype, bias_align = _resolve_dtype(bias_dtype)
-    fake_bias = make_fake_compact_tensor(b_dtype, (E,), assumed_align=bias_align)
-    return cute.compile(
-        impl,
-        fake_logits,
-        fake_bias,
-        fake_out_w,
-        fake_out_i,
-        Int32(8),
-        Int32(SCORING_SIGMOID),
-        Int32(1),
-        Float32(1.0),
-        Int32(1),
-        Int32(1),
-        fake_stream,
-        options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
-    )
+    args: list[Any] = [fake_logits]
+    if has_bias:
+        b_dtype, bias_align = _resolve_dtype(bias_dtype)
+        args.append(make_fake_compact_tensor(b_dtype, (E,), assumed_align=bias_align))
+    if has_padding:
+        args.append(make_fake_compact_tensor(Uint8, (cute.sym_int64(),), assumed_align=1))
+    args.extend([fake_out_w, fake_out_i, Int32(8), Int32(SCORING_SIGMOID), Int32(1), Float32(1.0), Int32(1), Int32(1)])
+    if has_padding:
+        args.append(Int32(1))
+    args.append(fake_stream)
+    return cute.compile(target, *args, options=f"--enable-tvm-ffi --gpu-arch {arch_tag}")
 
 
 def get_moe_routing_aot_specs() -> list[CuteAotSpec]:
-    """Return CuteAotSpec list for `moe_topk_routing` (K3 fast-path + universal general)."""
+    """Return CuteAotSpec list for `moe_topk_routing` (K3 fast-path + universal general, dense & is_padding)."""
     specs: list[CuteAotSpec] = []
 
     # 1. Fast Kimi K3.1 Pro Hot-Path (E=896, K=16, sigmoid, fp32 bias)
     for l_dt in ("fp32", "bf16"):
-        specs.append(
-            CuteAotSpec(
-                op_name="moe_topk_routing",
-                static_key=canonicalize_key(
-                    variant="k3_e896_k16", logits_dtype=l_dt, bias_dtype="fp32"
-                ),
-                compile_fn=lambda arch, _ldt=l_dt: compile_moe_routing_k3_sm100(
-                    arch, logits_dtype=_ldt, use_pdl=True
-                ),
-                description=(
-                    f"SM100/SM103 Kimi K3.1 Pro group-max pruned bitonic MoE Top-16 routing "
-                    f"(E=896, K=16, sigmoid, logits={l_dt}, bias=fp32, PDL)"
-                ),
-            )
-        )
-
-    # 2. Universal Dynamic Kernel (arbitrary E >= 1, 1 <= K <= E, groups, sigmoid/softmax)
-    for l_dt in ("fp32", "bf16"):
-        for b_dt in ("none", "fp32", "bf16"):
+        for has_pad in (False, True):
+            pad_kw = {"has_padding": True} if has_pad else {}
+            pad_tag = " with is_padding mask" if has_pad else ""
             specs.append(
                 CuteAotSpec(
                     op_name="moe_topk_routing",
                     static_key=canonicalize_key(
-                        variant="general", logits_dtype=l_dt, bias_dtype=b_dt
+                        variant="k3_e896_k16", logits_dtype=l_dt, bias_dtype="fp32", **pad_kw
                     ),
-                    compile_fn=lambda arch, _ldt=l_dt, _bdt=b_dt: compile_moe_routing_general_sm100(
-                        arch, logits_dtype=_ldt, bias_dtype=_bdt, use_pdl=True
+                    compile_fn=lambda arch, _ldt=l_dt, _hp=has_pad: compile_moe_routing_k3_sm100(
+                        arch, logits_dtype=_ldt, has_padding=_hp, use_pdl=True
                     ),
                     description=(
-                        f"SM100/SM103 universal MoE Top-K routing "
-                        f"(dynamic T/E/K/groups, sigmoid/softmax, logits={l_dt}, bias={b_dt}, PDL)"
+                        f"SM100/SM103 Kimi K3.1 Pro group-max pruned bitonic MoE Top-16 routing{pad_tag} "
+                        f"(E=896, K=16, sigmoid, logits={l_dt}, bias=fp32, PDL)"
                     ),
                 )
             )
+
+    # 2. Universal Dynamic Kernel (arbitrary E >= 1, 1 <= K <= E, groups, sigmoid/softmax)
+    for l_dt in ("fp32", "bf16"):
+        for b_dt in ("none", "fp32", "bf16"):
+            for has_pad in (False, True):
+                pad_kw = {"has_padding": True} if has_pad else {}
+                pad_tag = " with is_padding mask" if has_pad else ""
+                specs.append(
+                    CuteAotSpec(
+                        op_name="moe_topk_routing",
+                        static_key=canonicalize_key(
+                            variant="general", logits_dtype=l_dt, bias_dtype=b_dt, **pad_kw
+                        ),
+                        compile_fn=lambda arch, _ldt=l_dt, _bdt=b_dt, _hp=has_pad: compile_moe_routing_general_sm100(
+                            arch, logits_dtype=_ldt, bias_dtype=_bdt, has_padding=_hp, use_pdl=True
+                        ),
+                        description=(
+                            f"SM100/SM103 universal MoE Top-K routing{pad_tag} "
+                            f"(dynamic T/E/K/groups, sigmoid/softmax, logits={l_dt}, bias={b_dt}, PDL)"
+                        ),
+                    )
+                )
 
     return specs

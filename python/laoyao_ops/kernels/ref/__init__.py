@@ -51,6 +51,12 @@ from laoyao_ops.kernels.ref.moe import (
     quantize_mxfp4_ref,
     unswizzle_ue8m0_32_4_4_ref,
 )
+from laoyao_ops.kernels.ref.quant_extra import (
+    fp8_static_quant_ref,
+    mxfp4_quant_ref,
+    silu_and_mul_fp8_packed_ref,
+    situ_and_mul_fp8_packed_ref,
+)
 
 __all__ = [
     "attn_residual_ref",
@@ -59,6 +65,7 @@ __all__ = [
     "dsa_indexer_mqa_logits_paged_ref",
     "dsa_indexer_mqa_logits_prefill_ref",
     "fp8_quant_ref",
+    "fp8_static_quant_ref",
     "fused_add_rmsnorm_ref",
     "fused_mtp_input_ref",
     "fused_q_kv_rmsnorm_ref",
@@ -83,13 +90,16 @@ __all__ = [
     "moe_topk_routing_ref",
     "moe_unpermute_combine_ref",
     "mxfp4_grouped_gemm_ref",
+    "mxfp4_quant_ref",
     "mxfp8_quant_ref",
     "pack_mxfp4_moe_weights_ref",
     "quantize_mxfp4_ref",
     "rmsnorm_grouped_ref",
     "rmsnorm_ref",
+    "silu_and_mul_fp8_packed_ref",
     "silu_and_mul_mxfp8_quant_ref",
     "silu_and_mul_ref",
+    "situ_and_mul_fp8_packed_ref",
     "situ_and_mul_mxfp8_quant_ref",
     "situ_and_mul_ref",
     "skinny_bf16_gemm_ref",

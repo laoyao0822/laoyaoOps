@@ -32,18 +32,33 @@ _ROUTER_GEMM_KEYS: dict[torch.dtype, StaticKey] = {
     torch.float32: canonicalize_key(dtype="bf16", weight_dtype="fp32"),
 }
 
-_ROUTING_K3_KEYS: dict[torch.dtype, StaticKey] = {
-    torch.float32: canonicalize_key(variant="k3_e896_k16", logits_dtype="fp32", bias_dtype="fp32"),
-    torch.bfloat16: canonicalize_key(variant="k3_e896_k16", logits_dtype="bf16", bias_dtype="fp32"),
+_DTYPE_TAGS: dict[Optional[torch.dtype], str] = {
+    None: "none",
+    torch.float32: "fp32",
+    torch.bfloat16: "bf16",
 }
 
-_ROUTING_GENERAL_KEYS: dict[tuple[torch.dtype, Optional[torch.dtype]], StaticKey] = {
-    (torch.float32, None): canonicalize_key(variant="general", logits_dtype="fp32", bias_dtype="none"),
-    (torch.float32, torch.float32): canonicalize_key(variant="general", logits_dtype="fp32", bias_dtype="fp32"),
-    (torch.float32, torch.bfloat16): canonicalize_key(variant="general", logits_dtype="fp32", bias_dtype="bf16"),
-    (torch.bfloat16, None): canonicalize_key(variant="general", logits_dtype="bf16", bias_dtype="none"),
-    (torch.bfloat16, torch.float32): canonicalize_key(variant="general", logits_dtype="bf16", bias_dtype="fp32"),
-    (torch.bfloat16, torch.bfloat16): canonicalize_key(variant="general", logits_dtype="bf16", bias_dtype="bf16"),
+_ROUTING_K3_KEYS: dict[tuple[torch.dtype, bool], StaticKey] = {
+    (dt, pad): canonicalize_key(
+        variant="k3_e896_k16",
+        logits_dtype=_DTYPE_TAGS[dt],
+        bias_dtype="fp32",
+        **({"has_padding": True} if pad else {}),
+    )
+    for dt in (torch.float32, torch.bfloat16)
+    for pad in (False, True)
+}
+
+_ROUTING_GENERAL_KEYS: dict[tuple[torch.dtype, Optional[torch.dtype], bool], StaticKey] = {
+    (ldt, bdt, pad): canonicalize_key(
+        variant="general",
+        logits_dtype=_DTYPE_TAGS[ldt],
+        bias_dtype=_DTYPE_TAGS[bdt],
+        **({"has_padding": True} if pad else {}),
+    )
+    for ldt in (torch.float32, torch.bfloat16)
+    for bdt in (None, torch.float32, torch.bfloat16)
+    for pad in (False, True)
 }
 
 _PERMUTE_KEYS: dict[bool, StaticKey] = {
@@ -326,10 +341,11 @@ def moe_topk_routing(
     routed_scaling_factor: float = 1.0,
     num_expert_group: int = 1,
     topk_group: int = 1,
+    is_padding: Optional[torch.Tensor] = None,
     out_weights: Optional[torch.Tensor] = None,
     out_ids: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Kimi-K3 / DeepSeek-V3 MoE Top-K routing (`sigmoid`/`softmax` + bias + optional groups)."""
+    """Kimi-K3 / DeepSeek-V3 MoE Top-K routing (`sigmoid`/`softmax` + bias + optional groups + is_padding)."""
     if (
         not isinstance(router_logits, torch.Tensor)
         or not router_logits.is_cuda
@@ -375,6 +391,22 @@ def moe_topk_routing(
                 f"moe_topk_routing: e_score_correction_bias must be contiguous CUDA 1D [{e}] fp32/bf16"
             )
 
+    if is_padding is not None:
+        if (
+            not isinstance(is_padding, torch.Tensor)
+            or not is_padding.is_cuda
+            or is_padding.device != dev
+            or is_padding.ndim != 1
+            or is_padding.shape[0] != t
+            or not is_padding.is_contiguous()
+            or is_padding.dtype not in (torch.bool, torch.uint8, torch.int32)
+        ):
+            raise ValueError(
+                f"moe_topk_routing: is_padding must be contiguous CUDA 1D [{t}] bool/uint8/int32"
+            )
+        if is_padding.dtype == torch.int32 and t > 0 and (is_padding.data_ptr() & 3) != 0:
+            raise ValueError("moe_topk_routing: int32 is_padding must be 4-byte aligned")
+
     if out_weights is None:
         out_weights = torch.empty((t, top_k), dtype=torch.float32, device=dev)
     elif (
@@ -399,7 +431,11 @@ def moe_topk_routing(
     ):
         raise ValueError(f"moe_topk_routing: out_ids must be contiguous CUDA int32 {(t, top_k)}")
 
-    inputs = [router_logits] if bias is None else [router_logits, bias]
+    inputs = [router_logits]
+    if bias is not None:
+        inputs.append(bias)
+    if is_padding is not None:
+        inputs.append(is_padding)
     _check_non_overlapping("moe_topk_routing", [out_weights, out_ids], inputs)
 
     logits_align = 16 if router_logits.dtype == torch.float32 else 8
@@ -414,25 +450,28 @@ def moe_topk_routing(
         and (router_logits.data_ptr() & (logits_align - 1)) == 0
     )
 
-    if use_k3_fast:
-        fn = require_aot_kernel("moe_topk_routing", _ROUTING_K3_KEYS[router_logits.dtype], device_index=dev.index)
-    else:
-        b_dt = None if bias is None else bias.dtype
-        fn = require_aot_kernel(
-            "moe_topk_routing",
-            _ROUTING_GENERAL_KEYS[(router_logits.dtype, b_dt)],
-            device_index=dev.index,
-        )
+    has_pad = is_padding is not None
+    key = (
+        _ROUTING_K3_KEYS[(router_logits.dtype, has_pad)]
+        if use_k3_fast
+        else _ROUTING_GENERAL_KEYS[(router_logits.dtype, None if bias is None else bias.dtype, has_pad)]
+    )
+    fn = require_aot_kernel("moe_topk_routing", key, device_index=dev.index)
 
     if t == 0:
         return out_weights, out_ids
 
     scoring_mode = _SCORING_MODES[scoring_func]
     renorm_i32 = 1 if renormalize else 0
+    call_args: list[object] = [router_logits]
     if bias is not None:
-        fn(
-            router_logits,
-            bias,
+        call_args.append(bias)
+    if has_pad:
+        assert is_padding is not None
+        pad_u8 = is_padding if is_padding.dtype == torch.uint8 else is_padding.view(torch.uint8)
+        call_args.append(pad_u8)
+    call_args.extend(
+        (
             out_weights,
             out_ids,
             top_k,
@@ -442,18 +481,11 @@ def moe_topk_routing(
             num_expert_group,
             topk_group,
         )
-    else:
-        fn(
-            router_logits,
-            out_weights,
-            out_ids,
-            top_k,
-            scoring_mode,
-            renorm_i32,
-            scale_f,
-            num_expert_group,
-            topk_group,
-        )
+    )
+    if has_pad:
+        assert is_padding is not None
+        call_args.append(is_padding.element_size())
+    fn(*call_args)
     return out_weights, out_ids
 
 

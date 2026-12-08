@@ -20,6 +20,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     from laoyao_ops.kernels.sm100.basic.fused_q_kv_rmsnorm import get_fused_q_kv_rmsnorm_aot_specs
     from laoyao_ops.kernels.sm100.basic.layernorm import get_layernorm_aot_specs
     from laoyao_ops.kernels.sm100.basic.quant import get_quant_aot_specs
+    from laoyao_ops.kernels.sm100.basic.quant_extra import get_quant_extra_aot_specs
     from laoyao_ops.kernels.sm100.basic.rmsnorm import get_rmsnorm_aot_specs
     from laoyao_ops.kernels.sm100.basic.rmsnorm_gated import get_rmsnorm_gated_aot_specs
     from laoyao_ops.kernels.sm100.basic.sampling import get_sampling_aot_specs
@@ -73,6 +74,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_activation_aot_specs())
     specs.extend(get_activation_quant_aot_specs())
     specs.extend(get_quant_aot_specs())
+    specs.extend(get_quant_extra_aot_specs())
     specs.extend(get_attn_res_aot_specs())
     specs.extend(get_sampling_aot_specs())
     specs.extend(get_skinny_bf16_gemm_aot_specs())
