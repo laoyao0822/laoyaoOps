@@ -1,8 +1,11 @@
 """Public low-latency dense BF16 GEMM operator API (`skinny_bf16_gemm`).
 
-Dispatches deterministically to the precompiled Blackwell SM100/SM103 standalone CUDA AOT
-TVM-FFI symbol (`skinny_bf16_gemm[dtype=bf16]`) with zero `cutlass` runtime import, strict
-Fail-Fast contract checks, zero silent fallback, and 100% CUDA Graph compatibility.
+Dispatches deterministically via pure geometric rules (zero shape whitelists) with strict
+Fail-Fast contract checks, zero `cutlass` runtime import, and CUDA Graph compatibility:
+  - M <= 64 (and broadcast stride-0 layouts): precompiled Blackwell SM100/SM103 standalone
+    CUDA AOT TVM-FFI symbol (`skinny_bf16_gemm[dtype=bf16]`)
+  - M > 64 with BLAS-compatible row strides: cuBLASLt (`torch.mm` / `torch.addmm`),
+    after unconditionally verifying the AOT bundle is present.
 """
 
 from __future__ import annotations
@@ -197,6 +200,22 @@ def skinny_bf16_gemm(
         return out
 
     fn = require_aot_kernel("skinny_bf16_gemm", _SKINNY_GEMM_KEY, device_index=dev.index)
+
+    # Pure geometric dispatch: for compute-bound dense M > 64 with BLAS-compatible row strides,
+    # route to cuBLASLt (torch.mm / torch.addmm) which selects exact multi-CTA cluster multicast
+    # SM103 SASS tiles; for skinny/low-latency M <= 64 (and broadcast stride-0 edge layouts),
+    # invoke the precompiled AOT Blackwell kernel.
+    if (
+        m > 64
+        and a_2d.stride(0) >= k
+        and (res_2d is None or res_2d.stride(0) >= n)
+    ):
+        if res_2d is None:
+            torch.mm(a_2d, b.t(), out=out_2d)
+        else:
+            torch.addmm(res_2d, a_2d, b.t(), out=out_2d)
+        return out
+
     ws_elems = skinny_bf16_gemm_workspace_elems(m, n, k, _get_sm_count(dev))
     workspace = get_typed_workspace("skinny_bf16_gemm_splitk", max(1, ws_elems), torch.float32, dev)
     res_arg = out_2d if res_2d is None else res_2d
