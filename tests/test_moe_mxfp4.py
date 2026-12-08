@@ -387,7 +387,7 @@ def test_full_latent_moe_layer_cuda_graphs() -> None:
 def main() -> None:
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported at runtime"
     status = ops.aot_status()
-    assert status["loaded"] and len(status["kernels"]) == 82, f"Expected 82 AOT kernels, got {status}"
+    assert status["loaded"] and len(status["kernels"]) == 93, f"Expected 93 AOT kernels, got {status}"
     test_mxfp4_grouped_gemm_prefill()
     test_mxfp4_moe_prefill_and_decode_tp_ep()
     test_kimi_k31p_full_shapes_and_edges()

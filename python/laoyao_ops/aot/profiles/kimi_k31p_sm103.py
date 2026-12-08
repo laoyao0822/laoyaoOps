@@ -21,6 +21,16 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     from laoyao_ops.kernels.sm100.basic.rmsnorm import get_rmsnorm_aot_specs
     from laoyao_ops.kernels.sm100.basic.rmsnorm_gated import get_rmsnorm_gated_aot_specs
     from laoyao_ops.kernels.sm100.basic.sampling import get_sampling_aot_specs
+    from laoyao_ops.kernels.sm100.kda.decode.fused_decode import get_kda_fused_decode_aot_specs
+    from laoyao_ops.kernels.sm100.kda.prefill.chunk_kda import get_kda_chunk_prefill_aot_specs
+    from laoyao_ops.kernels.sm100.kda.prefill.conv1d import get_kda_conv1d_prefill_aot_specs
+    from laoyao_ops.kernels.sm100.kda.state_copy import get_kda_state_copy_aot_specs
+    from laoyao_ops.kernels.sm100.kda.verify.recoverssm_commit import (
+        get_kda_recoverssm_commit_aot_specs,
+    )
+    from laoyao_ops.kernels.sm100.kda.verify.recoverssm_verify import (
+        get_kda_recoverssm_verify_aot_specs,
+    )
     from laoyao_ops.kernels.sm100.kimi_k3.attn_res import get_attn_res_aot_specs
     from laoyao_ops.kernels.sm100.moe.combine import get_moe_combine_aot_specs
     from laoyao_ops.kernels.sm100.moe.decode.mxfp4_moe_decode import get_mxfp4_moe_decode_aot_specs
@@ -56,4 +66,10 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_moe_combine_aot_specs())
     specs.extend(get_mxfp4_grouped_gemm_prefill_aot_specs())
     specs.extend(get_mxfp4_moe_decode_aot_specs())
+    specs.extend(get_kda_conv1d_prefill_aot_specs())
+    specs.extend(get_kda_chunk_prefill_aot_specs())
+    specs.extend(get_kda_fused_decode_aot_specs())
+    specs.extend(get_kda_recoverssm_verify_aot_specs())
+    specs.extend(get_kda_recoverssm_commit_aot_specs())
+    specs.extend(get_kda_state_copy_aot_specs())
     return specs

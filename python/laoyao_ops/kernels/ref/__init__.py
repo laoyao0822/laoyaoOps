@@ -13,6 +13,15 @@ from laoyao_ops.kernels.ref.basic import (
     situ_and_mul_mxfp8_quant_ref,
     situ_and_mul_ref,
 )
+from laoyao_ops.kernels.ref.kda import (
+    kda_causal_conv1d_prefill_ref,
+    kda_chunk_prefill_ref,
+    kda_fused_decode_ref,
+    kda_gate_ref,
+    kda_recoverssm_commit_ref,
+    kda_recoverssm_verify_ref,
+    kda_state_copy_ref,
+)
 from laoyao_ops.kernels.ref.kimi_k3 import attn_residual_ref
 from laoyao_ops.kernels.ref.moe import (
     dequantize_mxfp4_ref,
@@ -36,6 +45,13 @@ __all__ = [
     "fp8_quant_ref",
     "fused_add_rmsnorm_ref",
     "fused_rmsnorm_gated_ref",
+    "kda_causal_conv1d_prefill_ref",
+    "kda_chunk_prefill_ref",
+    "kda_fused_decode_ref",
+    "kda_gate_ref",
+    "kda_recoverssm_commit_ref",
+    "kda_recoverssm_verify_ref",
+    "kda_state_copy_ref",
     "latent_moe_routed_ref",
     "layernorm_fp32_ref",
     "mla_output_gate_ref",

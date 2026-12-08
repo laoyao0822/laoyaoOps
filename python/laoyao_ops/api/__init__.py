@@ -7,6 +7,19 @@ from laoyao_ops.api.activation import (
     situ_and_mul_mxfp8_quant,
 )
 from laoyao_ops.api.attention import mla_output_gate
+from laoyao_ops.api.kda import (
+    KdaRecoverSsmCommitTable,
+    KdaStateCopyTable,
+    kda_causal_conv1d_prefill,
+    kda_chunk_prefill,
+    kda_chunk_prefill_workspace_bytes,
+    kda_fused_decode,
+    kda_recoverssm_commit,
+    kda_recoverssm_verify,
+    kda_state_copy,
+    pack_kda_recoverssm_commit_table,
+    pack_kda_state_copy_table,
+)
 from laoyao_ops.api.moe import (
     moe_align_permute_mxfp8,
     moe_max_padded_tokens,
@@ -30,11 +43,20 @@ from laoyao_ops.api.residual import attn_residual
 from laoyao_ops.api.sampling import argmax_sample, top_k_top_p_sample, top_p_sample
 
 __all__ = [
+    "KdaRecoverSsmCommitTable",
+    "KdaStateCopyTable",
     "argmax_sample",
     "attn_residual",
     "fp8_quant",
     "fused_add_rmsnorm",
     "fused_rmsnorm_gated",
+    "kda_causal_conv1d_prefill",
+    "kda_chunk_prefill",
+    "kda_chunk_prefill_workspace_bytes",
+    "kda_fused_decode",
+    "kda_recoverssm_commit",
+    "kda_recoverssm_verify",
+    "kda_state_copy",
     "layernorm_fp32",
     "mla_output_gate",
     "moe_align_permute_mxfp8",
@@ -48,6 +70,8 @@ __all__ = [
     "mxfp8_quant",
     "mxfp8_swizzled_scale_shape",
     "pack_fp32_router_weight_bf16x2",
+    "pack_kda_recoverssm_commit_table",
+    "pack_kda_state_copy_table",
     "pack_mxfp4_moe_weights",
     "rmsnorm",
     "silu_and_mul",
