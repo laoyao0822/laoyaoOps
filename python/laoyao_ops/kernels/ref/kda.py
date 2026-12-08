@@ -89,8 +89,10 @@ def kda_causal_conv1d_prefill_ref(
     in_state_indices: Optional[torch.Tensor] = None,
     has_initial_state: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
-    activation: str = "silu",
+    activation: Optional[str] = "silu",
     conv_layout: str = "SD",
+    checkpoint_offsets: Optional[torch.Tensor] = None,
+    checkpoint_state_indices: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reference 1-launch packed QKV varlen depthwise causal Conv1D (`d_conv=4`).
 
@@ -103,12 +105,19 @@ def kda_causal_conv1d_prefill_ref(
         in_state_indices: Optional `[N]` int32 source slots (defaults to `out_state_indices`; `<= 0` -> zero init).
         has_initial_state: Optional `[N]` bool mask (`False` -> zero init even if `in_slot > 0`).
         bias: Optional `[3 * D_proj]` FP32.
-        activation: `"silu"` or `"none"`.
+        activation: `"silu"`, `"none"`, or `None`.
         conv_layout: `"SD"` or `"DS"`.
+        checkpoint_offsets: Optional `[N]` int32 1-based token count from seq start (`<= 0` or `> seqlen` skips).
+        checkpoint_state_indices: Optional `[N]` int32 checkpoint destination slots (`<= 0` skips).
 
     Returns:
         `(q, k, v)` each contiguous `[T, D_proj]` in `qkv.dtype`, updating `conv_state` in place.
     """
+    if (checkpoint_offsets is None) != (checkpoint_state_indices is None):
+        raise ValueError(
+            "kda_causal_conv1d_prefill_ref: checkpoint_offsets and checkpoint_state_indices "
+            "must both be provided or both None"
+        )
     t_total, dim3 = qkv.shape
     assert dim3 % 3 == 0
     d_proj = dim3 // 3
@@ -124,6 +133,12 @@ def kda_causal_conv1d_prefill_ref(
         in_slot = int(in_state_indices[i].item()) if in_state_indices is not None else out_slot
         use_init = (in_slot > 0) and (
             True if has_initial_state is None else bool(has_initial_state[i].item())
+        )
+        ckpt_off = int(checkpoint_offsets[i].item()) if checkpoint_offsets is not None else 0
+        ckpt_slot = (
+            int(checkpoint_state_indices[i].item())
+            if checkpoint_state_indices is not None
+            else 0
         )
         seqlen = eos - bos
         if seqlen <= 0:
@@ -149,6 +164,8 @@ def kda_causal_conv1d_prefill_ref(
             y = F.silu(y)
         out[bos:eos].copy_(y.to(qkv.dtype))
 
+        if ckpt_slot > 0 and 0 < ckpt_off <= seqlen:
+            _conv_write_window(conv_state, ckpt_slot, padded[ckpt_off : ckpt_off + 3], conv_layout)
         if out_slot > 0:
             _conv_write_window(conv_state, out_slot, padded[seqlen : seqlen + 3], conv_layout)
 
@@ -377,10 +394,12 @@ def kda_recoverssm_verify_ref(
     o_gate: Optional[torch.Tensor] = None,
     norm_weight: Optional[torch.Tensor] = None,
     pending_accepted: Optional[torch.Tensor] = None,
+    token_indx: Optional[torch.Tensor] = None,
     lower_bound: Optional[float] = -5.0,
     scale: Optional[float] = None,
     norm_eps: float = 1e-5,
     conv_layout: str = "SD",
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Reference RecoverSSM speculative verify (standard & Deferred Fused modes, `1 <= Q <= 8`).
 
@@ -393,6 +412,10 @@ def kda_recoverssm_verify_ref(
       step's `n` accepted tokens from `correction_cache[rec]` / `key_gate_cache[rec]` into `ssm_state[slot]`
       (updating `ssm_state[slot]` in-place iff `n > 0`), then verifies `Q` new tokens and overwrites
       `correction_cache[rec]` / `key_gate_cache[rec]` with the new records.
+    - When `token_indx` (`int32` or `int64`, `[N_idx <= T_total]`) is provided:
+      Logical token `bos + step` gathers from row `token_indx[bos + step]` and scatters into
+      `out[token_indx[bos + step]]`, zeroes trailing `token_indx[qsl[B] : N_idx]`, and leaves
+      rows not referenced by `token_indx` unmodified when `out` is provided.
     - If `o_gate` and `norm_weight` are provided, fuses sigmoid-gated RMSNorm into `out`.
     """
     t_total = qkv.shape[0]
@@ -401,18 +424,19 @@ def kda_recoverssm_verify_ref(
     d_proj = h * d
     b_size = state_indices.numel()
     sc = (d ** -0.5) if scale is None else float(scale)
+    n_logical = token_indx.numel() if token_indx is not None else t_total
 
     if query_start_loc is None:
         if b_size == 0:
-            assert t_total == 0
+            assert n_logical == 0
             qsl = torch.zeros((1,), dtype=torch.int32, device=qkv.device)
         else:
-            assert t_total % b_size == 0
-            q_uniform = t_total // b_size
+            assert n_logical % b_size == 0
+            q_uniform = n_logical // b_size
             if q_uniform == 0:
                 qsl = torch.zeros((b_size + 1,), dtype=torch.int32, device=qkv.device)
             else:
-                qsl = torch.arange(0, t_total + 1, q_uniform, dtype=torch.int32, device=qkv.device)
+                qsl = torch.arange(0, n_logical + 1, q_uniform, dtype=torch.int32, device=qkv.device)
     else:
         qsl = query_start_loc
 
@@ -426,7 +450,15 @@ def kda_recoverssm_verify_ref(
     w_conv = conv_weight.reshape(3 * d_proj, 4).float()
     g_all = kda_gate_ref(g_in, a_log, dt_bias, lower_bound=lower_bound)  # [T, H, D]
     beta_all = torch.sigmoid(raw_beta.float())  # [T, H]
-    out = torch.zeros((t_total, h, d), dtype=torch.bfloat16, device=qkv.device)
+    if out is None:
+        out_ret = torch.zeros((t_total, h, d), dtype=torch.bfloat16, device=qkv.device)
+        out_view = out_ret
+    else:
+        out_ret = out
+        out_view = out.unflatten(1, (h, d)) if out.ndim == 2 else out
+
+    def _tok_row(logical: int) -> int:
+        return int(token_indx[logical].item()) if token_indx is not None else logical
 
     for b in range(b_size):
         bos = int(qsl[b].item())
@@ -434,7 +466,11 @@ def kda_recoverssm_verify_ref(
         qlen = eos - bos
         slot = int(state_indices[b].item())
         rec = int(record_rows[b].item())
-        if slot <= 0 or qlen <= 0:
+        if qlen <= 0:
+            continue
+        if slot <= 0:
+            for step in range(qlen):
+                out_view[_tok_row(bos + step)].zero_()
             continue
 
         state = ssm_state[slot].float().clone()  # [H, V, K]
@@ -464,7 +500,11 @@ def kda_recoverssm_verify_ref(
 
         # Conv1d over Q tokens + write rolled window [h1, h2, x_0, ..., x_{qlen-1}]
         hist = _conv_read_3(conv_state, slot, first_tap, conv_layout)  # [3, 3*d_proj]
-        x_seq = qkv[bos:eos].float()  # [qlen, 3*d_proj]
+        if token_indx is not None:
+            idx_b = token_indx[bos:eos].to(torch.int64)
+            x_seq = qkv.index_select(0, idx_b).float()  # [qlen, 3*d_proj]
+        else:
+            x_seq = qkv[bos:eos].float()  # [qlen, 3*d_proj]
         padded = torch.cat([hist, x_seq], dim=0)  # [qlen + 3, 3*d_proj]
         conv_y = (
             padded[0:qlen] * w_conv[:, 0]
@@ -477,7 +517,7 @@ def kda_recoverssm_verify_ref(
 
         q_seq, k_raw_seq, v_seq = conv_y.view(qlen, 3, h, d).unbind(1)
         for step in range(qlen):
-            tok = bos + step
+            tok = _tok_row(bos + step)
             q_t = _l2norm_fp32(q_seq[step]) * sc
             k_raw_t = k_raw_seq[step]
             k_t = _l2norm_fp32(k_raw_t)
@@ -495,14 +535,20 @@ def kda_recoverssm_verify_ref(
                 nw = norm_weight.float().view(1, d)
                 rstd = torch.rsqrt((o_t * o_t).mean(dim=-1, keepdim=True) + float(norm_eps))
                 o_t = (o_t * rstd * nw) * torch.sigmoid(og_3d[tok].float())
-            out[tok].copy_(o_t.to(torch.bfloat16))
+            out_view[tok].copy_(o_t.to(torch.bfloat16))
 
             if rec >= 0:
                 correction_cache[rec, :, step, :].copy_(u_t)
                 key_gate_cache[rec, :, step, :d].copy_(k_raw_t.to(key_gate_cache.dtype))
                 key_gate_cache[rec, :, step, d:].copy_(g_in[tok].to(key_gate_cache.dtype))
 
-    return out
+    if token_indx is not None:
+        real_tokens = int(qsl[b_size].item())
+        if n_logical > real_tokens:
+            pad_rows = token_indx[real_tokens:n_logical].to(torch.int64)
+            out_view.index_fill_(0, pad_rows, 0)
+
+    return out_ret
 
 
 def kda_recoverssm_commit_ref(

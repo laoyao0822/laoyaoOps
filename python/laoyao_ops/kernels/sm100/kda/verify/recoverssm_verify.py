@@ -27,7 +27,8 @@ def get_kda_recoverssm_verify_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_KDA_STATE_BF16=0",),
             description=(
                 "Blackwell SM100/SM103 KDA RecoverSSM & Deferred Fused Verify "
-                "(FP32 ssm_state: Cluster-Split + Persistent Warp-Specialized fma.rn.f32x2)"
+                "(FP32 ssm_state: Cluster-Split + Persistent Warp-Specialized fma.rn.f32x2, "
+                "optional fused token_indx gather/scatter)"
             ),
         ),
         CudaAotSpec(
@@ -37,7 +38,8 @@ def get_kda_recoverssm_verify_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_KDA_STATE_BF16=1",),
             description=(
                 "Blackwell SM100/SM103 KDA RecoverSSM & Deferred Fused Verify "
-                "(BF16 ssm_state: SM103 tcgen05 bf16_split TMA+UMMA chunked WY probe projection)"
+                "(BF16 ssm_state: SM103 tcgen05 bf16_split TMA+UMMA chunked WY probe projection, "
+                "optional fused token_indx gather/scatter)"
             ),
         ),
     ]

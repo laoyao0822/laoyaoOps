@@ -384,6 +384,8 @@ def kda_causal_conv1d_prefill(
     bias: Optional[torch.Tensor] = None,
     activation: Optional[str] = "silu",
     conv_layout: str = "SD",
+    checkpoint_offsets: Optional[torch.Tensor] = None,
+    checkpoint_state_indices: Optional[torch.Tensor] = None,
     out_q: Optional[torch.Tensor] = None,
     out_k: Optional[torch.Tensor] = None,
     out_v: Optional[torch.Tensor] = None,
@@ -395,7 +397,8 @@ def kda_causal_conv1d_prefill(
             `D_proj` must be a positive multiple of 64).
         conv_weight: `[3 * D_proj, 4]` (or `[3 * D_proj, 1, 4]`) contiguous FP32 (16B aligned).
         conv_state: `[num_slots, >=3, 3 * D_proj]` (`"SD"`) or `[num_slots, 3 * D_proj, >=3]`
-            (`"DS"`), BF16 or FP32; updated in-place at `out_state_indices > 0`.
+            (`"DS"`), BF16 or FP32; updated in-place at `out_state_indices > 0` and optional
+            `checkpoint_state_indices > 0`.
         cu_seqlens: `[N + 1]` contiguous int32 cumulative sequence lengths.
         out_state_indices: `[N]` contiguous int32 destination slots (`<= 0` skips state write).
         in_state_indices: Optional `[N]` contiguous int32 source slots (defaults to
@@ -404,6 +407,10 @@ def kda_causal_conv1d_prefill(
         bias: Optional `[3 * D_proj]` contiguous FP32 channel bias (16B aligned).
         activation: `"silu"` (default) or `"none"` / `None`.
         conv_layout: `"SD"` (default) or `"DS"`.
+        checkpoint_offsets: Optional `[N]` contiguous int32 1-based token count from seq start
+            matching `kda_chunk_prefill` (`<= 0` or `> seqlen` skips checkpoint for that seq).
+        checkpoint_state_indices: Optional `[N]` contiguous int32 checkpoint destination slots
+            (`<= 0` skips writing; slot 0 padding sink).
         out_q, out_k, out_v: Optional preallocated contiguous `[T, D_proj]` BF16 outputs.
 
     Returns:
@@ -456,6 +463,21 @@ def kda_causal_conv1d_prefill(
 
     has_init_arg, use_has_init = _check_has_init(op, has_initial_state, num_seqs, dev)
 
+    if (checkpoint_offsets is None) != (checkpoint_state_indices is None):
+        raise ValueError(
+            f"{op}: checkpoint_offsets and checkpoint_state_indices must both be provided or both None"
+        )
+    if checkpoint_offsets is not None and checkpoint_state_indices is not None:
+        _check_index_1d(op, "checkpoint_offsets", checkpoint_offsets, num_seqs)
+        _check_index_1d(op, "checkpoint_state_indices", checkpoint_state_indices, num_seqs)
+        if checkpoint_offsets.device != dev or checkpoint_state_indices.device != dev:
+            raise ValueError(f"{op}: checkpoint tensors must be on {dev}")
+        ckpt_off_arg, ckpt_idx_arg, has_ckpts = checkpoint_offsets, checkpoint_state_indices, 1
+    else:
+        ckpt_off_arg = _dummy(torch.int32, (1,), dev)
+        ckpt_idx_arg = ckpt_off_arg
+        has_ckpts = 0
+
     if out_q is None and out_k is None and out_v is None:
         # Single 3-plane allocation (each plane is 128B-aligned since d_proj % 64 == 0).
         packed = torch.empty((3, t_total, d_proj), dtype=torch.bfloat16, device=dev)
@@ -481,6 +503,10 @@ def kda_causal_conv1d_prefill(
         inps = [qkv, w, conv_state, cu_seqlens, in_idx, out_state_indices]
         if bias is not None:
             inps.append(bias)
+        if checkpoint_offsets is not None:
+            inps.append(checkpoint_offsets)
+        if checkpoint_state_indices is not None:
+            inps.append(checkpoint_state_indices)
         _check_non_overlapping(op, user_outs, inps)
 
     fn = _get_fn(op, _CONV_STATE_DTYPE_KEYS[conv_state.dtype], dev)
@@ -496,12 +522,15 @@ def kda_causal_conv1d_prefill(
         in_idx,
         out_state_indices,
         has_init_arg,
+        ckpt_off_arg,
+        ckpt_idx_arg,
         oq,
         ok,
         ov,
         has_bias,
         apply_silu,
         use_has_init,
+        has_ckpts,
     )
     return oq, ok, ov
 
@@ -782,6 +811,7 @@ def kda_recoverssm_verify(
     o_gate: Optional[torch.Tensor] = None,
     norm_weight: Optional[torch.Tensor] = None,
     pending_accepted: Optional[torch.Tensor] = None,
+    token_indx: Optional[torch.Tensor] = None,
     lower_bound: Optional[float] = -5.0,
     scale: Optional[float] = None,
     norm_eps: float = 1e-5,
@@ -793,6 +823,15 @@ def kda_recoverssm_verify(
     Fuses `[optional f_b_proj] + conv1d + SiLU + conv_state roll + [optional deferred fold
     when pending_accepted is given] + Q-token speculative probe & triangular solve +
     correction/key_gate cache recording + [optional sigmoid-gated RMSNorm]`.
+
+    When `token_indx` (`int32` or `int64`, 1D contiguous `[N_idx <= T_total]`) is provided:
+    - Logical token `bos + t` reads `qkv`, `raw_g`/`f_a`, `raw_beta`, `o_gate` from row
+      `row = token_indx[bos + t]` and scatters output to `out[row]` (zeroing `out[row]` when
+      `state_indices[b] <= 0`).
+    - Any trailing entries `token_indx[query_start_loc[B] : N_idx]` are zeroed in-place in
+      `out` (matching KDA-over-DP padding semantics when `N_idx == T_total` with `out=empty`).
+    - Rows in `[0, T_total)` not referenced by `token_indx` remain untouched when `out` is
+      preallocated.
 
     Requires `conv_state` length `>= max_Q + 2` (where `max_Q = correction_cache.size(2)`).
     """
@@ -813,21 +852,43 @@ def kda_recoverssm_verify(
     _check_index_1d(op, "record_rows", record_rows, b_size)
 
     dev = qkv.device
+    if token_indx is not None:
+        if (
+            token_indx.ndim != 1
+            or token_indx.dtype not in (torch.int32, torch.int64)
+            or not token_indx.is_contiguous()
+        ):
+            raise ValueError(
+                f"{op}: token_indx must be contiguous 1D int32 or int64, "
+                f"got shape={tuple(token_indx.shape)}, dtype={token_indx.dtype}, "
+                f"contiguous={token_indx.is_contiguous()}"
+            )
+        if token_indx.size(0) > t_total:
+            raise ValueError(
+                f"{op}: token_indx length ({token_indx.size(0)}) exceeds T_total ({t_total})"
+            )
+        tok_idx_arg, has_token_indx = token_indx, 1
+        n_logical = token_indx.size(0)
+    else:
+        tok_idx_arg, has_token_indx = _dummy(torch.int32, (1,), dev), 0
+        n_logical = t_total
+
     if query_start_loc is None:
         if b_size == 0:
-            if t_total != 0:
-                raise ValueError(f"{op}: T={t_total} must be 0 when B=0")
+            if n_logical != 0:
+                raise ValueError(f"{op}: logical tokens={n_logical} must be 0 when B=0")
             qsl = torch.zeros((1,), dtype=torch.int32, device=dev)
         else:
-            if (t_total % b_size) != 0:
+            if (n_logical % b_size) != 0:
                 raise ValueError(
-                    f"{op}: T={t_total} must be divisible by B={b_size} when query_start_loc is None"
+                    f"{op}: logical tokens={n_logical} must be divisible by B={b_size} "
+                    f"when query_start_loc is None"
                 )
-            q_uniform = t_total // b_size
+            q_uniform = n_logical // b_size
             if q_uniform == 0:
                 qsl = torch.zeros((b_size + 1,), dtype=torch.int32, device=dev)
             else:
-                qsl = torch.arange(0, t_total + 1, q_uniform, dtype=torch.int32, device=dev)
+                qsl = torch.arange(0, n_logical + 1, q_uniform, dtype=torch.int32, device=dev)
     else:
         _check_index_1d(op, "query_start_loc", query_start_loc, b_size + 1)
         qsl = query_start_loc
@@ -890,8 +951,8 @@ def kda_recoverssm_verify(
         raise ValueError(
             f"{op}: key_gate_cache must be bfloat16 [max_reqs, {num_heads}, {max_q}, 256] with stride(3)==1"
         )
-    if query_start_loc is None and b_size > 0 and (t_total // b_size) > max_q:
-        raise ValueError(f"{op}: uniform Q={t_total // b_size} exceeds cache max_Q={max_q}")
+    if query_start_loc is None and b_size > 0 and (n_logical // b_size) > max_q:
+        raise ValueError(f"{op}: uniform Q={n_logical // b_size} exceeds cache max_Q={max_q}")
 
     cs_view, _ = _normalize_conv_state(op, conv_state, dim3, conv_layout, min_state_len=max_q + 2)
     state_key = _check_ssm_state(op, ssm_state, num_heads, allow_strided_head=True)
@@ -915,6 +976,7 @@ def kda_recoverssm_verify(
         pend_arg,
         correction_cache,
         key_gate_cache,
+        tok_idx_arg,
     )
 
     use_lb, lb_val = _check_lower_bound(op, lower_bound)
@@ -922,7 +984,10 @@ def kda_recoverssm_verify(
     eps = _check_f32_scalar(op, "norm_eps", norm_eps, positive=True)
 
     if out is None:
-        out_t = torch.empty((t_total, num_heads, _KDA_HEAD_DIM), dtype=torch.bfloat16, device=dev)
+        if token_indx is not None and token_indx.size(0) < t_total:
+            out_t = torch.zeros((t_total, num_heads, _KDA_HEAD_DIM), dtype=torch.bfloat16, device=dev)
+        else:
+            out_t = torch.empty((t_total, num_heads, _KDA_HEAD_DIM), dtype=torch.bfloat16, device=dev)
     else:
         _check_proj_2d_or_3d(op, "out", out, t_total, num_heads, require_contiguous_heads=True)
         if out.device != dev:
@@ -930,6 +995,8 @@ def kda_recoverssm_verify(
         inps = [qkv, raw_g_or_fa, raw_beta, conv_state, ssm_state, correction_cache, key_gate_cache]
         if o_gate is not None:
             inps.append(o_gate)
+        if token_indx is not None:
+            inps.append(token_indx)
         _check_non_overlapping(op, [out], inps)
         out_t = out
 
@@ -952,6 +1019,7 @@ def kda_recoverssm_verify(
         pend_arg,
         correction_cache,
         key_gate_cache,
+        tok_idx_arg,
         out_t,
         sc,
         lb_val,
@@ -960,6 +1028,7 @@ def kda_recoverssm_verify(
         fuse_fb,
         fuse_onorm,
         use_deferred,
+        has_token_indx,
     )
     return out_t
 

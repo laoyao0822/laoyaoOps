@@ -19,25 +19,34 @@
   - Both SD (`[num_slots, state_len, 3*D]` transposed to `[num_slots, 3*D, state_len]` with
     `s_dim == 1`) and DS (`[num_slots, 3*D, state_len]` with `s_tap == 1`) layouts via dynamic
     strides on `conv_state`.
+  - Optional mid-sequence prefix-cache checkpoint export (`checkpoint_offsets` /
+    `checkpoint_state_indices`) aligned with `kda_chunk_prefill`: when `has_ckpts != 0` and
+    `1 <= ckpt_off <= seqlen` and `ckpt_slot > 0`, exports the exact `W-1 = 3` pre-activation
+    taps ending after `ckpt_off` tokens (blending `conv_state[in_slot]` or zeros when
+    `ckpt_off < 3`), race-free even under slot aliasing. When `has_ckpts == 0`, dispatches to
+    the unchanged fast SD kernel with zero extra register/branch overhead.
   - Only 2 AOT symbols total (`conv_state_dtype` in `{"bf16", "fp32"}`), Programmatic Dependent
     Launch (`use_pdl=True`), and coherent loads (no `.nc`) on all mutable/PDL inputs.
 
 Runtime TVM-FFI invocation signature (stream auto-injected via TVM-FFI env stream):
     fn(
-        qkv,                # [T, 3*D] bf16, stride=(s_qkv, 1)
-        conv_weight,        # [3*D, 4] fp32 compact
-        bias,               # [bias_len] fp32 compact (ignored if has_bias == 0)
-        conv_state,         # [num_slots, 3*D, state_len] (bf16|fp32), stride=(s_slot, s_dim, s_tap)
-        cu_seqlens,         # [N + 1] int32 compact
-        in_state_indices,   # [N] int32 compact
-        out_state_indices,  # [N] int32 compact
-        has_initial_state,  # [has_init_len] uint8 compact (ignored if use_has_init == 0)
-        out_q,              # [T, D] bf16 compact
-        out_k,              # [T, D] bf16 compact
-        out_v,              # [T, D] bf16 compact
-        has_bias,           # Int32 (0 or 1)
-        apply_silu,         # Int32 (0 or 1)
-        use_has_init,       # Int32 (0 or 1)
+        qkv,                      # [T, 3*D] bf16, stride=(s_qkv, 1)
+        conv_weight,              # [3*D, 4] fp32 compact
+        bias,                     # [bias_len] fp32 compact (ignored if has_bias == 0)
+        conv_state,               # [num_slots, 3*D, state_len] (bf16|fp32), stride=(s_slot, s_dim, s_tap)
+        cu_seqlens,               # [N + 1] int32 compact
+        in_state_indices,         # [N] int32 compact
+        out_state_indices,        # [N] int32 compact
+        has_initial_state,        # [has_init_len] uint8 compact (ignored if use_has_init == 0)
+        checkpoint_offsets,       # [ckpt_off_len] int32 compact (ignored if has_ckpts == 0)
+        checkpoint_state_indices, # [ckpt_idx_len] int32 compact (ignored if has_ckpts == 0)
+        out_q,                    # [T, D] bf16 compact
+        out_k,                    # [T, D] bf16 compact
+        out_v,                    # [T, D] bf16 compact
+        has_bias,                 # Int32 (0 or 1)
+        apply_silu,               # Int32 (0 or 1)
+        use_has_init,             # Int32 (0 or 1)
+        has_ckpts,                # Int32 (0 or 1)
     )
 """
 
@@ -973,12 +982,15 @@ class KdaCausalConv1dPrefillSm100:
         in_state_indices: cute.Tensor,
         out_state_indices: cute.Tensor,
         has_initial_state: cute.Tensor,
+        checkpoint_offsets: cute.Tensor,
+        checkpoint_state_indices: cute.Tensor,
         out_q: cute.Tensor,
         out_k: cute.Tensor,
         out_v: cute.Tensor,
         has_bias: Int32,
         apply_silu: Int32,
         use_has_init: Int32,
+        has_ckpts: Int32,
         stream: cuda.CUstream,
     ):
         T = Int32(qkv.shape[0])
@@ -1045,36 +1057,70 @@ class KdaCausalConv1dPrefillSm100:
                     and apply_silu != Int32(0)
                 ):
                     fast_grid = (total_work + Int32(_FAST_WARPS_PER_CTA - 1)) >> Int32(2)
-                    self._kernel_n128_fast_sd(
-                        qkv,
-                        conv_weight,
-                        conv_state,
-                        cu_seqlens,
-                        in_state_indices,
-                        out_state_indices,
-                        has_initial_state,
-                        out_q,
-                        out_k,
-                        out_v,
-                        d_proj,
-                        num_seqs,
-                        search_steps,
-                        search_stride,
-                        total_work,
-                        fdd_col,
-                        s_qkv_bytes,
-                        s_out_bytes,
-                        s_slot_bytes,
-                        s_tap_bytes,
-                        use_has_init,
-                    ).launch(
-                        grid=(fast_grid, 1, 1),
-                        block=(32 * _FAST_WARPS_PER_CTA, 1, 1),
-                        min_blocks_per_mp=8,
-                        preferred_smem_carveout=0,
-                        stream=stream,
-                        use_pdl=self.use_pdl,
-                    )
+                    if has_ckpts == Int32(0):
+                        self._kernel_n128_fast_sd(
+                            qkv,
+                            conv_weight,
+                            conv_state,
+                            cu_seqlens,
+                            in_state_indices,
+                            out_state_indices,
+                            has_initial_state,
+                            out_q,
+                            out_k,
+                            out_v,
+                            d_proj,
+                            num_seqs,
+                            search_steps,
+                            search_stride,
+                            total_work,
+                            fdd_col,
+                            s_qkv_bytes,
+                            s_out_bytes,
+                            s_slot_bytes,
+                            s_tap_bytes,
+                            use_has_init,
+                        ).launch(
+                            grid=(fast_grid, 1, 1),
+                            block=(32 * _FAST_WARPS_PER_CTA, 1, 1),
+                            min_blocks_per_mp=8,
+                            preferred_smem_carveout=0,
+                            stream=stream,
+                            use_pdl=self.use_pdl,
+                        )
+                    else:
+                        self._kernel_n128_fast_sd_ckpt(
+                            qkv,
+                            conv_weight,
+                            conv_state,
+                            cu_seqlens,
+                            in_state_indices,
+                            out_state_indices,
+                            has_initial_state,
+                            checkpoint_offsets,
+                            checkpoint_state_indices,
+                            out_q,
+                            out_k,
+                            out_v,
+                            d_proj,
+                            num_seqs,
+                            search_steps,
+                            search_stride,
+                            total_work,
+                            fdd_col,
+                            s_qkv_bytes,
+                            s_out_bytes,
+                            s_slot_bytes,
+                            s_tap_bytes,
+                            use_has_init,
+                        ).launch(
+                            grid=(fast_grid, 1, 1),
+                            block=(32 * _FAST_WARPS_PER_CTA, 1, 1),
+                            min_blocks_per_mp=8,
+                            preferred_smem_carveout=0,
+                            stream=stream,
+                            use_pdl=self.use_pdl,
+                        )
                 else:
                     self._kernel_n128_general(
                         qkv,
@@ -1085,6 +1131,8 @@ class KdaCausalConv1dPrefillSm100:
                         in_state_indices,
                         out_state_indices,
                         has_initial_state,
+                        checkpoint_offsets,
+                        checkpoint_state_indices,
                         out_q,
                         out_k,
                         out_v,
@@ -1103,6 +1151,7 @@ class KdaCausalConv1dPrefillSm100:
                         has_bias,
                         apply_silu,
                         use_has_init,
+                        has_ckpts,
                     ).launch(
                         grid=(total_work, 1, 1),
                         block=(32, 1, 1),
@@ -1143,6 +1192,8 @@ class KdaCausalConv1dPrefillSm100:
                     in_state_indices,
                     out_state_indices,
                     has_initial_state,
+                    checkpoint_offsets,
+                    checkpoint_state_indices,
                     out_q,
                     out_k,
                     out_v,
@@ -1161,6 +1212,7 @@ class KdaCausalConv1dPrefillSm100:
                     has_bias,
                     apply_silu,
                     use_has_init,
+                    has_ckpts,
                 ).launch(
                     grid=(total_work, 1, 1),
                     block=(32, 1, 1),
@@ -1168,8 +1220,83 @@ class KdaCausalConv1dPrefillSm100:
                     use_pdl=self.use_pdl,
                 )
 
-    @cute.kernel
-    def _kernel_n128_fast_sd(
+    @cute.jit
+    def _store_fast_sd_bf16_taps(
+        self,
+        cs_dst: Int64,
+        x_seq_end: Int64,
+        s_qkv_bytes: Int64,
+        s_tap_bytes: Int64,
+        end_off: Int32,
+        it1_0: Uint32,
+        it1_1: Uint32,
+        it2_0: Uint32,
+        it2_1: Uint32,
+    ):
+        """Write 3 BF16 SD taps ending at 1-based token count `end_off >= 1`."""
+        n0_0 = Uint32(0); n0_1 = Uint32(0)
+        n1_0 = Uint32(0); n1_1 = Uint32(0)
+        n2_0 = Uint32(0); n2_1 = Uint32(0)
+        if end_off >= Int32(3):
+            n0_0, n0_1 = _load_u32x2_l2(x_seq_end + Int64(end_off - Int32(3)) * s_qkv_bytes)
+            n1_0, n1_1 = _load_u32x2_l2(x_seq_end + Int64(end_off - Int32(2)) * s_qkv_bytes)
+            n2_0, n2_1 = _load_u32x2_l2(x_seq_end + Int64(end_off - Int32(1)) * s_qkv_bytes)
+        elif end_off == Int32(1):
+            n0_0 = it1_0; n0_1 = it1_1
+            n1_0 = it2_0; n1_1 = it2_1
+            n2_0, n2_1 = _load_u32x2_l2(x_seq_end)
+        else:
+            n0_0 = it2_0; n0_1 = it2_1
+            n1_0, n1_1 = _load_u32x2_l2(x_seq_end)
+            n2_0, n2_1 = _load_u32x2_l2(x_seq_end + s_qkv_bytes)
+        _store_u32x2_mem(cs_dst, n0_0, n0_1)
+        _store_u32x2_mem(cs_dst + s_tap_bytes, n1_0, n1_1)
+        _store_u32x2_mem(cs_dst + Int64(2) * s_tap_bytes, n2_0, n2_1)
+
+    @cute.jit
+    def _store_fast_sd_fp32_taps(
+        self,
+        cs_dst: Int64,
+        x_seq_end: Int64,
+        s_qkv_bytes: Int64,
+        s_tap_bytes: Int64,
+        end_off: Int32,
+        fp1_0: Int64,
+        fp1_1: Int64,
+        fp2_0: Int64,
+        fp2_1: Int64,
+    ):
+        """Write 3 FP32 SD taps ending at 1-based token count `end_off >= 1`."""
+        p00 = Int64(0); p01 = Int64(0)
+        p10 = Int64(0); p11 = Int64(0)
+        p20 = Int64(0); p21 = Int64(0)
+        if end_off >= Int32(3):
+            a0, a1 = _load_u32x2_l2(x_seq_end + Int64(end_off - Int32(3)) * s_qkv_bytes)
+            b0, b1 = _load_u32x2_l2(x_seq_end + Int64(end_off - Int32(2)) * s_qkv_bytes)
+            c0, c1 = _load_u32x2_l2(x_seq_end + Int64(end_off - Int32(1)) * s_qkv_bytes)
+            p00 = _unpack_bf16x2_f32x2(a0); p01 = _unpack_bf16x2_f32x2(a1)
+            p10 = _unpack_bf16x2_f32x2(b0); p11 = _unpack_bf16x2_f32x2(b1)
+            p20 = _unpack_bf16x2_f32x2(c0); p21 = _unpack_bf16x2_f32x2(c1)
+        elif end_off == Int32(1):
+            p00 = fp1_0; p01 = fp1_1
+            p10 = fp2_0; p11 = fp2_1
+            c0, c1 = _load_u32x2_l2(x_seq_end)
+            p20 = _unpack_bf16x2_f32x2(c0); p21 = _unpack_bf16x2_f32x2(c1)
+        else:
+            p00 = fp2_0; p01 = fp2_1
+            b0, b1 = _load_u32x2_l2(x_seq_end)
+            c0, c1 = _load_u32x2_l2(x_seq_end + s_qkv_bytes)
+            p10 = _unpack_bf16x2_f32x2(b0); p11 = _unpack_bf16x2_f32x2(b1)
+            p20 = _unpack_bf16x2_f32x2(c0); p21 = _unpack_bf16x2_f32x2(c1)
+        _store_f32x2_b64(cs_dst, p00)
+        _store_f32x2_b64(cs_dst + Int64(8), p01)
+        _store_f32x2_b64(cs_dst + s_tap_bytes, p10)
+        _store_f32x2_b64(cs_dst + s_tap_bytes + Int64(8), p11)
+        _store_f32x2_b64(cs_dst + Int64(2) * s_tap_bytes, p20)
+        _store_f32x2_b64(cs_dst + Int64(2) * s_tap_bytes + Int64(8), p21)
+
+    @cute.jit
+    def _run_fast_sd_body(
         self,
         qkv: cute.Tensor,
         conv_weight: cute.Tensor,
@@ -1178,6 +1305,8 @@ class KdaCausalConv1dPrefillSm100:
         in_state_indices: cute.Tensor,
         out_state_indices: cute.Tensor,
         has_initial_state: cute.Tensor,
+        checkpoint_offsets: cute.Tensor,
+        checkpoint_state_indices: cute.Tensor,
         out_q: cute.Tensor,
         out_k: cute.Tensor,
         out_v: cute.Tensor,
@@ -1192,8 +1321,9 @@ class KdaCausalConv1dPrefillSm100:
         s_slot_bytes: Int64,
         s_tap_bytes: Int64,
         use_has_init: Int32,
+        has_ckpt_static: cutlass.Constexpr[bool],
     ):
-        """Hot-path KDA prefill kernel (D%128==0, SD conv_state, SiLU, no bias): 64 regs, 0 spills."""
+        """Hot-path KDA prefill body (D%128==0, SD conv_state, SiLU, no bias): 64 regs, 0 spills."""
         tid, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
         lane = tid & Int32(31)
@@ -1380,105 +1510,332 @@ class KdaCausalConv1dPrefillSm100:
 
                 # r_base <= _CHUNK holds iff chunk == 0 (frees chunk register across loop).
                 if r_base <= Int32(_CHUNK):
-                    out_slot = _load_i32_l2(
-                        ptr_to_i64(out_state_indices.iterator) + Int64(seq) * Int64(4)
-                    )
-                    if out_slot > Int32(0):
-                        tid_e, _, _ = cute.arch.thread_idx()
-                        bx_e, _, _ = cute.arch.block_idx()
-                        _, col_b_e = divmod(
-                            _uniform_i32(bx_e * Int32(_FAST_WARPS_PER_CTA) + (tid_e >> Int32(5))),
-                            fdd_col,
+                    if cutlass.const_expr(not has_ckpt_static):
+                        out_slot = _load_i32_l2(
+                            ptr_to_i64(out_state_indices.iterator) + Int64(seq) * Int64(4)
                         )
-                        my_col_e = (col_b_e << Int32(7)) + ((tid_e & Int32(31)) << Int32(2))
-                        elem_b = Int64(2) if cutlass.const_expr(self.is_bf16_state) else Int64(4)
-                        cs_out = (
-                            ptr_to_i64(conv_state.iterator)
-                            + Int64(out_slot) * s_slot_bytes
-                            + Int64(my_col_e) * elem_b
-                        )
-                        x_seq_end = xp - Int64(r_base + Int32(_BLOCK_M)) * s_qkv_bytes
-                        if seqlen >= Int32(3):
-                            a0, a1 = _load_u32x2_l2(x_seq_end + Int64(seqlen - Int32(3)) * s_qkv_bytes)
-                            b0, b1 = _load_u32x2_l2(x_seq_end + Int64(seqlen - Int32(2)) * s_qkv_bytes)
-                            c0, c1 = _load_u32x2_l2(x_seq_end + Int64(seqlen - Int32(1)) * s_qkv_bytes)
-                            if cutlass.const_expr(self.is_bf16_state):
-                                _store_u32x2_mem(cs_out, a0, a1)
-                                _store_u32x2_mem(cs_out + s_tap_bytes, b0, b1)
-                                _store_u32x2_mem(cs_out + Int64(2) * s_tap_bytes, c0, c1)
-                            else:
-                                _store_f32x2_b64(cs_out, _unpack_bf16x2_f32x2(a0))
-                                _store_f32x2_b64(cs_out + Int64(8), _unpack_bf16x2_f32x2(a1))
-                                _store_f32x2_b64(cs_out + s_tap_bytes, _unpack_bf16x2_f32x2(b0))
-                                _store_f32x2_b64(cs_out + s_tap_bytes + Int64(8), _unpack_bf16x2_f32x2(b1))
-                                _store_f32x2_b64(cs_out + Int64(2) * s_tap_bytes, _unpack_bf16x2_f32x2(c0))
-                                _store_f32x2_b64(cs_out + Int64(2) * s_tap_bytes + Int64(8), _unpack_bf16x2_f32x2(c1))
-                        else:
-                            # Rare short sequence (seqlen in {1, 2}): read all 3 taps before writing
-                            # so in_slot == out_slot remains 100% race-free.
-                            in_slot_s = _uniform_i32(
-                                _load_i32_l2(ptr_to_i64(in_state_indices.iterator) + Int64(seq) * Int64(4))
+                        if out_slot > Int32(0):
+                            tid_e, _, _ = cute.arch.thread_idx()
+                            bx_e, _, _ = cute.arch.block_idx()
+                            _, col_b_e = divmod(
+                                _uniform_i32(bx_e * Int32(_FAST_WARPS_PER_CTA) + (tid_e >> Int32(5))),
+                                fdd_col,
                             )
-                            has_init_s = Uint32(1)
-                            if use_has_init != Int32(0):
-                                has_init_s = _load_u8_l2(
-                                    ptr_to_i64(has_initial_state.iterator) + Int64(seq)
-                                )
-                            use_init_s = Int32(1) if (in_slot_s > Int32(0) and has_init_s != Uint32(0)) else Int32(0)
-                            cs_in_s = (
+                            my_col_e = (col_b_e << Int32(7)) + ((tid_e & Int32(31)) << Int32(2))
+                            elem_b = Int64(2) if cutlass.const_expr(self.is_bf16_state) else Int64(4)
+                            cs_out = (
                                 ptr_to_i64(conv_state.iterator)
-                                + Int64(in_slot_s) * s_slot_bytes
+                                + Int64(out_slot) * s_slot_bytes
                                 + Int64(my_col_e) * elem_b
                             )
-                            if cutlass.const_expr(self.is_bf16_state):
-                                n0_0 = Uint32(0); n0_1 = Uint32(0)
-                                n1_0 = Uint32(0); n1_1 = Uint32(0)
-                                n2_0 = Uint32(0); n2_1 = Uint32(0)
-                                if seqlen == Int32(1):
-                                    if use_init_s != Int32(0):
-                                        n0_0, n0_1 = _load_u32x2_l2(cs_in_s + s_tap_bytes)
-                                        n1_0, n1_1 = _load_u32x2_l2(cs_in_s + Int64(2) * s_tap_bytes)
-                                    n2_0, n2_1 = _load_u32x2_l2(x_seq_end)
+                            x_seq_end = xp - Int64(r_base + Int32(_BLOCK_M)) * s_qkv_bytes
+                            if seqlen >= Int32(3):
+                                a0, a1 = _load_u32x2_l2(x_seq_end + Int64(seqlen - Int32(3)) * s_qkv_bytes)
+                                b0, b1 = _load_u32x2_l2(x_seq_end + Int64(seqlen - Int32(2)) * s_qkv_bytes)
+                                c0, c1 = _load_u32x2_l2(x_seq_end + Int64(seqlen - Int32(1)) * s_qkv_bytes)
+                                if cutlass.const_expr(self.is_bf16_state):
+                                    _store_u32x2_mem(cs_out, a0, a1)
+                                    _store_u32x2_mem(cs_out + s_tap_bytes, b0, b1)
+                                    _store_u32x2_mem(cs_out + Int64(2) * s_tap_bytes, c0, c1)
                                 else:
-                                    if use_init_s != Int32(0):
-                                        n0_0, n0_1 = _load_u32x2_l2(cs_in_s + Int64(2) * s_tap_bytes)
-                                    n1_0, n1_1 = _load_u32x2_l2(x_seq_end)
-                                    n2_0, n2_1 = _load_u32x2_l2(x_seq_end + s_qkv_bytes)
-                                _store_u32x2_mem(cs_out, n0_0, n0_1)
-                                _store_u32x2_mem(cs_out + s_tap_bytes, n1_0, n1_1)
-                                _store_u32x2_mem(cs_out + Int64(2) * s_tap_bytes, n2_0, n2_1)
+                                    _store_f32x2_b64(cs_out, _unpack_bf16x2_f32x2(a0))
+                                    _store_f32x2_b64(cs_out + Int64(8), _unpack_bf16x2_f32x2(a1))
+                                    _store_f32x2_b64(cs_out + s_tap_bytes, _unpack_bf16x2_f32x2(b0))
+                                    _store_f32x2_b64(cs_out + s_tap_bytes + Int64(8), _unpack_bf16x2_f32x2(b1))
+                                    _store_f32x2_b64(cs_out + Int64(2) * s_tap_bytes, _unpack_bf16x2_f32x2(c0))
+                                    _store_f32x2_b64(cs_out + Int64(2) * s_tap_bytes + Int64(8), _unpack_bf16x2_f32x2(c1))
                             else:
-                                p00 = Int64(0); p01 = Int64(0)
-                                p10 = Int64(0); p11 = Int64(0)
-                                p20 = Int64(0); p21 = Int64(0)
-                                if seqlen == Int32(1):
-                                    if use_init_s != Int32(0):
-                                        p00 = _load_f32x2_b64_l2(cs_in_s + s_tap_bytes)
-                                        p01 = _load_f32x2_b64_l2(cs_in_s + s_tap_bytes + Int64(8))
-                                        p10 = _load_f32x2_b64_l2(cs_in_s + Int64(2) * s_tap_bytes)
-                                        p11 = _load_f32x2_b64_l2(cs_in_s + Int64(2) * s_tap_bytes + Int64(8))
-                                    c0, c1 = _load_u32x2_l2(x_seq_end)
-                                    p20 = _unpack_bf16x2_f32x2(c0)
-                                    p21 = _unpack_bf16x2_f32x2(c1)
+                                # Rare short sequence (seqlen in {1, 2}): read all 3 taps before writing
+                                # so in_slot == out_slot remains 100% race-free.
+                                in_slot_s = _uniform_i32(
+                                    _load_i32_l2(ptr_to_i64(in_state_indices.iterator) + Int64(seq) * Int64(4))
+                                )
+                                has_init_s = Uint32(1)
+                                if use_has_init != Int32(0):
+                                    has_init_s = _load_u8_l2(
+                                        ptr_to_i64(has_initial_state.iterator) + Int64(seq)
+                                    )
+                                use_init_s = Int32(1) if (in_slot_s > Int32(0) and has_init_s != Uint32(0)) else Int32(0)
+                                cs_in_s = (
+                                    ptr_to_i64(conv_state.iterator)
+                                    + Int64(in_slot_s) * s_slot_bytes
+                                    + Int64(my_col_e) * elem_b
+                                )
+                                if cutlass.const_expr(self.is_bf16_state):
+                                    n0_0 = Uint32(0); n0_1 = Uint32(0)
+                                    n1_0 = Uint32(0); n1_1 = Uint32(0)
+                                    n2_0 = Uint32(0); n2_1 = Uint32(0)
+                                    if seqlen == Int32(1):
+                                        if use_init_s != Int32(0):
+                                            n0_0, n0_1 = _load_u32x2_l2(cs_in_s + s_tap_bytes)
+                                            n1_0, n1_1 = _load_u32x2_l2(cs_in_s + Int64(2) * s_tap_bytes)
+                                        n2_0, n2_1 = _load_u32x2_l2(x_seq_end)
+                                    else:
+                                        if use_init_s != Int32(0):
+                                            n0_0, n0_1 = _load_u32x2_l2(cs_in_s + Int64(2) * s_tap_bytes)
+                                        n1_0, n1_1 = _load_u32x2_l2(x_seq_end)
+                                        n2_0, n2_1 = _load_u32x2_l2(x_seq_end + s_qkv_bytes)
+                                    _store_u32x2_mem(cs_out, n0_0, n0_1)
+                                    _store_u32x2_mem(cs_out + s_tap_bytes, n1_0, n1_1)
+                                    _store_u32x2_mem(cs_out + Int64(2) * s_tap_bytes, n2_0, n2_1)
                                 else:
-                                    if use_init_s != Int32(0):
-                                        p00 = _load_f32x2_b64_l2(cs_in_s + Int64(2) * s_tap_bytes)
-                                        p01 = _load_f32x2_b64_l2(cs_in_s + Int64(2) * s_tap_bytes + Int64(8))
-                                    b0, b1 = _load_u32x2_l2(x_seq_end)
-                                    c0, c1 = _load_u32x2_l2(x_seq_end + s_qkv_bytes)
-                                    p10 = _unpack_bf16x2_f32x2(b0)
-                                    p11 = _unpack_bf16x2_f32x2(b1)
-                                    p20 = _unpack_bf16x2_f32x2(c0)
-                                    p21 = _unpack_bf16x2_f32x2(c1)
-                                _store_f32x2_b64(cs_out, p00)
-                                _store_f32x2_b64(cs_out + Int64(8), p01)
-                                _store_f32x2_b64(cs_out + s_tap_bytes, p10)
-                                _store_f32x2_b64(cs_out + s_tap_bytes + Int64(8), p11)
-                                _store_f32x2_b64(cs_out + Int64(2) * s_tap_bytes, p20)
-                                _store_f32x2_b64(cs_out + Int64(2) * s_tap_bytes + Int64(8), p21)
+                                    p00 = Int64(0); p01 = Int64(0)
+                                    p10 = Int64(0); p11 = Int64(0)
+                                    p20 = Int64(0); p21 = Int64(0)
+                                    if seqlen == Int32(1):
+                                        if use_init_s != Int32(0):
+                                            p00 = _load_f32x2_b64_l2(cs_in_s + s_tap_bytes)
+                                            p01 = _load_f32x2_b64_l2(cs_in_s + s_tap_bytes + Int64(8))
+                                            p10 = _load_f32x2_b64_l2(cs_in_s + Int64(2) * s_tap_bytes)
+                                            p11 = _load_f32x2_b64_l2(cs_in_s + Int64(2) * s_tap_bytes + Int64(8))
+                                        c0, c1 = _load_u32x2_l2(x_seq_end)
+                                        p20 = _unpack_bf16x2_f32x2(c0)
+                                        p21 = _unpack_bf16x2_f32x2(c1)
+                                    else:
+                                        if use_init_s != Int32(0):
+                                            p00 = _load_f32x2_b64_l2(cs_in_s + Int64(2) * s_tap_bytes)
+                                            p01 = _load_f32x2_b64_l2(cs_in_s + Int64(2) * s_tap_bytes + Int64(8))
+                                        b0, b1 = _load_u32x2_l2(x_seq_end)
+                                        c0, c1 = _load_u32x2_l2(x_seq_end + s_qkv_bytes)
+                                        p10 = _unpack_bf16x2_f32x2(b0)
+                                        p11 = _unpack_bf16x2_f32x2(b1)
+                                        p20 = _unpack_bf16x2_f32x2(c0)
+                                        p21 = _unpack_bf16x2_f32x2(c1)
+                                    _store_f32x2_b64(cs_out, p00)
+                                    _store_f32x2_b64(cs_out + Int64(8), p01)
+                                    _store_f32x2_b64(cs_out + s_tap_bytes, p10)
+                                    _store_f32x2_b64(cs_out + s_tap_bytes + Int64(8), p11)
+                                    _store_f32x2_b64(cs_out + Int64(2) * s_tap_bytes, p20)
+                                    _store_f32x2_b64(cs_out + Int64(2) * s_tap_bytes + Int64(8), p21)
+                    else:
+                        out_slot = _uniform_i32(
+                            _load_i32_l2(ptr_to_i64(out_state_indices.iterator) + Int64(seq) * Int64(4))
+                        )
+                        ckpt_off = _uniform_i32(
+                            _load_i32_l2(ptr_to_i64(checkpoint_offsets.iterator) + Int64(seq) * Int64(4))
+                        )
+                        ckpt_slot = _uniform_i32(
+                            _load_i32_l2(ptr_to_i64(checkpoint_state_indices.iterator) + Int64(seq) * Int64(4))
+                        )
+                        do_ckpt = Int32(0)
+                        if ckpt_slot > Int32(0):
+                            if ckpt_off > Int32(0):
+                                if ckpt_off <= seqlen:
+                                    do_ckpt = Int32(1)
+                        do_out = Int32(1) if out_slot > Int32(0) else Int32(0)
+                        if do_ckpt != Int32(0) or do_out != Int32(0):
+                            tid_e, _, _ = cute.arch.thread_idx()
+                            bx_e, _, _ = cute.arch.block_idx()
+                            _, col_b_e = divmod(
+                                _uniform_i32(bx_e * Int32(_FAST_WARPS_PER_CTA) + (tid_e >> Int32(5))),
+                                fdd_col,
+                            )
+                            my_col_e = (col_b_e << Int32(7)) + ((tid_e & Int32(31)) << Int32(2))
+                            elem_b = Int64(2) if cutlass.const_expr(self.is_bf16_state) else Int64(4)
+                            cs_col_base = ptr_to_i64(conv_state.iterator) + Int64(my_col_e) * elem_b
+                            x_seq_end = xp - Int64(r_base + Int32(_BLOCK_M)) * s_qkv_bytes
+                            need_init = Int32(0)
+                            if do_ckpt != Int32(0):
+                                if ckpt_off < Int32(3):
+                                    need_init = Int32(1)
+                            if do_out != Int32(0):
+                                if seqlen < Int32(3):
+                                    need_init = Int32(1)
+                            if cutlass.const_expr(self.is_bf16_state):
+                                it1_0 = Uint32(0); it1_1 = Uint32(0)
+                                it2_0 = Uint32(0); it2_1 = Uint32(0)
+                                if need_init != Int32(0):
+                                    in_slot_s = _uniform_i32(
+                                        _load_i32_l2(
+                                            ptr_to_i64(in_state_indices.iterator) + Int64(seq) * Int64(4)
+                                        )
+                                    )
+                                    has_init_s = Uint32(1)
+                                    if use_has_init != Int32(0):
+                                        has_init_s = _load_u8_l2(
+                                            ptr_to_i64(has_initial_state.iterator) + Int64(seq)
+                                        )
+                                    if in_slot_s > Int32(0) and has_init_s != Uint32(0):
+                                        cs_in_s = cs_col_base + Int64(in_slot_s) * s_slot_bytes
+                                        it1_0, it1_1 = _load_u32x2_l2(cs_in_s + s_tap_bytes)
+                                        it2_0, it2_1 = _load_u32x2_l2(cs_in_s + Int64(2) * s_tap_bytes)
+                                if do_ckpt != Int32(0):
+                                    self._store_fast_sd_bf16_taps(
+                                        cs_col_base + Int64(ckpt_slot) * s_slot_bytes,
+                                        x_seq_end,
+                                        s_qkv_bytes,
+                                        s_tap_bytes,
+                                        ckpt_off,
+                                        it1_0,
+                                        it1_1,
+                                        it2_0,
+                                        it2_1,
+                                    )
+                                if do_out != Int32(0):
+                                    self._store_fast_sd_bf16_taps(
+                                        cs_col_base + Int64(out_slot) * s_slot_bytes,
+                                        x_seq_end,
+                                        s_qkv_bytes,
+                                        s_tap_bytes,
+                                        seqlen,
+                                        it1_0,
+                                        it1_1,
+                                        it2_0,
+                                        it2_1,
+                                    )
+                            else:
+                                fp1_0 = Int64(0); fp1_1 = Int64(0)
+                                fp2_0 = Int64(0); fp2_1 = Int64(0)
+                                if need_init != Int32(0):
+                                    in_slot_s = _uniform_i32(
+                                        _load_i32_l2(
+                                            ptr_to_i64(in_state_indices.iterator) + Int64(seq) * Int64(4)
+                                        )
+                                    )
+                                    has_init_s = Uint32(1)
+                                    if use_has_init != Int32(0):
+                                        has_init_s = _load_u8_l2(
+                                            ptr_to_i64(has_initial_state.iterator) + Int64(seq)
+                                        )
+                                    if in_slot_s > Int32(0) and has_init_s != Uint32(0):
+                                        cs_in_s = cs_col_base + Int64(in_slot_s) * s_slot_bytes
+                                        fp1_0 = _load_f32x2_b64_l2(cs_in_s + s_tap_bytes)
+                                        fp1_1 = _load_f32x2_b64_l2(cs_in_s + s_tap_bytes + Int64(8))
+                                        fp2_0 = _load_f32x2_b64_l2(cs_in_s + Int64(2) * s_tap_bytes)
+                                        fp2_1 = _load_f32x2_b64_l2(cs_in_s + Int64(2) * s_tap_bytes + Int64(8))
+                                if do_ckpt != Int32(0):
+                                    self._store_fast_sd_fp32_taps(
+                                        cs_col_base + Int64(ckpt_slot) * s_slot_bytes,
+                                        x_seq_end,
+                                        s_qkv_bytes,
+                                        s_tap_bytes,
+                                        ckpt_off,
+                                        fp1_0,
+                                        fp1_1,
+                                        fp2_0,
+                                        fp2_1,
+                                    )
+                                if do_out != Int32(0):
+                                    self._store_fast_sd_fp32_taps(
+                                        cs_col_base + Int64(out_slot) * s_slot_bytes,
+                                        x_seq_end,
+                                        s_qkv_bytes,
+                                        s_tap_bytes,
+                                        seqlen,
+                                        fp1_0,
+                                        fp1_1,
+                                        fp2_0,
+                                        fp2_1,
+                                    )
 
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.kernel
+    def _kernel_n128_fast_sd(
+        self,
+        qkv: cute.Tensor,
+        conv_weight: cute.Tensor,
+        conv_state: cute.Tensor,
+        cu_seqlens: cute.Tensor,
+        in_state_indices: cute.Tensor,
+        out_state_indices: cute.Tensor,
+        has_initial_state: cute.Tensor,
+        out_q: cute.Tensor,
+        out_k: cute.Tensor,
+        out_v: cute.Tensor,
+        d_proj: Int32,
+        num_seqs: Int32,
+        search_steps: Int32,
+        search_stride: Int32,
+        total_work: Int32,
+        fdd_col: cute.FastDivmodDivisorV2,
+        s_qkv_bytes: Int64,
+        s_out_bytes: Int64,
+        s_slot_bytes: Int64,
+        s_tap_bytes: Int64,
+        use_has_init: Int32,
+    ):
+        self._run_fast_sd_body(
+            qkv,
+            conv_weight,
+            conv_state,
+            cu_seqlens,
+            in_state_indices,
+            out_state_indices,
+            has_initial_state,
+            in_state_indices,
+            out_state_indices,
+            out_q,
+            out_k,
+            out_v,
+            d_proj,
+            num_seqs,
+            search_steps,
+            search_stride,
+            total_work,
+            fdd_col,
+            s_qkv_bytes,
+            s_out_bytes,
+            s_slot_bytes,
+            s_tap_bytes,
+            use_has_init,
+            False,
+        )
+
+    @cute.kernel
+    def _kernel_n128_fast_sd_ckpt(
+        self,
+        qkv: cute.Tensor,
+        conv_weight: cute.Tensor,
+        conv_state: cute.Tensor,
+        cu_seqlens: cute.Tensor,
+        in_state_indices: cute.Tensor,
+        out_state_indices: cute.Tensor,
+        has_initial_state: cute.Tensor,
+        checkpoint_offsets: cute.Tensor,
+        checkpoint_state_indices: cute.Tensor,
+        out_q: cute.Tensor,
+        out_k: cute.Tensor,
+        out_v: cute.Tensor,
+        d_proj: Int32,
+        num_seqs: Int32,
+        search_steps: Int32,
+        search_stride: Int32,
+        total_work: Int32,
+        fdd_col: cute.FastDivmodDivisorV2,
+        s_qkv_bytes: Int64,
+        s_out_bytes: Int64,
+        s_slot_bytes: Int64,
+        s_tap_bytes: Int64,
+        use_has_init: Int32,
+    ):
+        self._run_fast_sd_body(
+            qkv,
+            conv_weight,
+            conv_state,
+            cu_seqlens,
+            in_state_indices,
+            out_state_indices,
+            has_initial_state,
+            checkpoint_offsets,
+            checkpoint_state_indices,
+            out_q,
+            out_k,
+            out_v,
+            d_proj,
+            num_seqs,
+            search_steps,
+            search_stride,
+            total_work,
+            fdd_col,
+            s_qkv_bytes,
+            s_out_bytes,
+            s_slot_bytes,
+            s_tap_bytes,
+            use_has_init,
+            True,
+        )
 
     @cute.jit
     def _run_general_body(
@@ -1491,6 +1848,8 @@ class KdaCausalConv1dPrefillSm100:
         in_state_indices: cute.Tensor,
         out_state_indices: cute.Tensor,
         has_initial_state: cute.Tensor,
+        checkpoint_offsets: cute.Tensor,
+        checkpoint_state_indices: cute.Tensor,
         out_q: cute.Tensor,
         out_k: cute.Tensor,
         out_v: cute.Tensor,
@@ -1509,6 +1868,7 @@ class KdaCausalConv1dPrefillSm100:
         has_bias: Int32,
         apply_silu: Int32,
         use_has_init: Int32,
+        has_ckpts: Int32,
         pairs: cutlass.Constexpr[int],
     ):
         """Universal path supporting bias, activation=none, DS layout, unaligned qkv, and D%64."""
@@ -1663,6 +2023,117 @@ class KdaCausalConv1dPrefillSm100:
                                 h0[2 * p], h0[2 * p + 1] = _unpack_bf16x2(f0_w[p])
                                 h1[2 * p], h1[2 * p + 1] = _unpack_bf16x2(f1_w[p])
                                 h2[2 * p], h2[2 * p + 1] = _unpack_bf16x2(f2_w[p])
+                    if has_ckpts != Int32(0):
+                        ckpt_off = _load_i32_l2(
+                            ptr_to_i64(checkpoint_offsets.iterator) + Int64(seq) * Int64(4)
+                        )
+                        ckpt_slot = _load_i32_l2(
+                            ptr_to_i64(checkpoint_state_indices.iterator) + Int64(seq) * Int64(4)
+                        )
+                        if ckpt_slot > Int32(0):
+                            if ckpt_off > Int32(0):
+                                if ckpt_off <= seqlen:
+                                    ch0 = cute.make_rmem_tensor((elems,), Float32)
+                                    ch1 = cute.make_rmem_tensor((elems,), Float32)
+                                    ch2 = cute.make_rmem_tensor((elems,), Float32)
+                                    if ckpt_off >= Int32(3):
+                                        c0_w = _load_qkv_general(
+                                            x_seq + Int64(ckpt_off - Int32(3)) * s_qkv_bytes,
+                                            qkv_vec_ok,
+                                            pairs,
+                                        )
+                                        c1_w = _load_qkv_general(
+                                            x_seq + Int64(ckpt_off - Int32(2)) * s_qkv_bytes,
+                                            qkv_vec_ok,
+                                            pairs,
+                                        )
+                                        c2_w = _load_qkv_general(
+                                            x_seq + Int64(ckpt_off - Int32(1)) * s_qkv_bytes,
+                                            qkv_vec_ok,
+                                            pairs,
+                                        )
+                                        for p in cutlass.range_constexpr(pairs):
+                                            ch0[2 * p], ch0[2 * p + 1] = _unpack_bf16x2(c0_w[p])
+                                            ch1[2 * p], ch1[2 * p + 1] = _unpack_bf16x2(c1_w[p])
+                                            ch2[2 * p], ch2[2 * p + 1] = _unpack_bf16x2(c2_w[p])
+                                    else:
+                                        in_slot_c = _load_i32_l2(
+                                            ptr_to_i64(in_state_indices.iterator) + Int64(seq) * Int64(4)
+                                        )
+                                        use_init_c = Int32(0)
+                                        if in_slot_c > Int32(0):
+                                            if use_has_init == Int32(0):
+                                                use_init_c = Int32(1)
+                                            elif _load_u8_l2(
+                                                ptr_to_i64(has_initial_state.iterator) + Int64(seq)
+                                            ) != Uint32(0):
+                                                use_init_c = Int32(1)
+                                        for k in cutlass.range_constexpr(elems):
+                                            ch0[k] = Float32(0.0)
+                                            ch1[k] = Float32(0.0)
+                                            ch2[k] = Float32(0.0)
+                                        cs_in_c = (
+                                            ptr_to_i64(conv_state.iterator)
+                                            + Int64(in_slot_c) * s_slot_bytes
+                                            + Int64(my_col) * s_dim_bytes
+                                        )
+                                        if ckpt_off == Int32(1):
+                                            if use_init_c != Int32(0):
+                                                it1 = _load_conv_state_tap(
+                                                    cs_in_c, s_dim_bytes, s_tap_bytes, cs_vec_sd, pairs, self.is_bf16_state
+                                                )
+                                                it2 = _load_conv_state_tap(
+                                                    cs_in_c,
+                                                    s_dim_bytes,
+                                                    Int64(2) * s_tap_bytes,
+                                                    cs_vec_sd,
+                                                    pairs,
+                                                    self.is_bf16_state,
+                                                )
+                                                for k in cutlass.range_constexpr(elems):
+                                                    ch0[k] = it1[k]
+                                                    ch1[k] = it2[k]
+                                            c2_w = _load_qkv_general(x_seq, qkv_vec_ok, pairs)
+                                            for p in cutlass.range_constexpr(pairs):
+                                                ch2[2 * p], ch2[2 * p + 1] = _unpack_bf16x2(c2_w[p])
+                                        else:
+                                            if use_init_c != Int32(0):
+                                                it2 = _load_conv_state_tap(
+                                                    cs_in_c,
+                                                    s_dim_bytes,
+                                                    Int64(2) * s_tap_bytes,
+                                                    cs_vec_sd,
+                                                    pairs,
+                                                    self.is_bf16_state,
+                                                )
+                                                for k in cutlass.range_constexpr(elems):
+                                                    ch0[k] = it2[k]
+                                            c1_w = _load_qkv_general(x_seq, qkv_vec_ok, pairs)
+                                            c2_w = _load_qkv_general(x_seq + s_qkv_bytes, qkv_vec_ok, pairs)
+                                            for p in cutlass.range_constexpr(pairs):
+                                                ch1[2 * p], ch1[2 * p + 1] = _unpack_bf16x2(c1_w[p])
+                                                ch2[2 * p], ch2[2 * p + 1] = _unpack_bf16x2(c2_w[p])
+                                    cs_ckpt = (
+                                        ptr_to_i64(conv_state.iterator)
+                                        + Int64(ckpt_slot) * s_slot_bytes
+                                        + Int64(my_col) * s_dim_bytes
+                                    )
+                                    _store_conv_state_tap(
+                                        cs_ckpt, s_dim_bytes, Int64(0), cs_vec_sd, ch0, pairs, self.is_bf16_state
+                                    )
+                                    _store_conv_state_tap(
+                                        cs_ckpt, s_dim_bytes, s_tap_bytes, cs_vec_sd, ch1, pairs, self.is_bf16_state
+                                    )
+                                    _store_conv_state_tap(
+                                        cs_ckpt,
+                                        s_dim_bytes,
+                                        Int64(2) * s_tap_bytes,
+                                        cs_vec_sd,
+                                        ch2,
+                                        pairs,
+                                        self.is_bf16_state,
+                                    )
+                    if out_slot > Int32(0):
                         cs_out = (
                             ptr_to_i64(conv_state.iterator)
                             + Int64(out_slot) * s_slot_bytes
@@ -1686,6 +2157,8 @@ class KdaCausalConv1dPrefillSm100:
         in_state_indices: cute.Tensor,
         out_state_indices: cute.Tensor,
         has_initial_state: cute.Tensor,
+        checkpoint_offsets: cute.Tensor,
+        checkpoint_state_indices: cute.Tensor,
         out_q: cute.Tensor,
         out_k: cute.Tensor,
         out_v: cute.Tensor,
@@ -1704,6 +2177,7 @@ class KdaCausalConv1dPrefillSm100:
         has_bias: Int32,
         apply_silu: Int32,
         use_has_init: Int32,
+        has_ckpts: Int32,
     ):
         self._run_general_body(
             qkv,
@@ -1714,6 +2188,8 @@ class KdaCausalConv1dPrefillSm100:
             in_state_indices,
             out_state_indices,
             has_initial_state,
+            checkpoint_offsets,
+            checkpoint_state_indices,
             out_q,
             out_k,
             out_v,
@@ -1732,6 +2208,7 @@ class KdaCausalConv1dPrefillSm100:
             has_bias,
             apply_silu,
             use_has_init,
+            has_ckpts,
             2,
         )
 
@@ -1746,6 +2223,8 @@ class KdaCausalConv1dPrefillSm100:
         in_state_indices: cute.Tensor,
         out_state_indices: cute.Tensor,
         has_initial_state: cute.Tensor,
+        checkpoint_offsets: cute.Tensor,
+        checkpoint_state_indices: cute.Tensor,
         out_q: cute.Tensor,
         out_k: cute.Tensor,
         out_v: cute.Tensor,
@@ -1764,6 +2243,7 @@ class KdaCausalConv1dPrefillSm100:
         has_bias: Int32,
         apply_silu: Int32,
         use_has_init: Int32,
+        has_ckpts: Int32,
     ):
         self._run_general_body(
             qkv,
@@ -1774,6 +2254,8 @@ class KdaCausalConv1dPrefillSm100:
             in_state_indices,
             out_state_indices,
             has_initial_state,
+            checkpoint_offsets,
+            checkpoint_state_indices,
             out_q,
             out_k,
             out_v,
@@ -1792,6 +2274,7 @@ class KdaCausalConv1dPrefillSm100:
             has_bias,
             apply_silu,
             use_has_init,
+            has_ckpts,
             1,
         )
 
@@ -1822,6 +2305,8 @@ def compile_kda_causal_conv1d_prefill_sm100(
     n_in = cute.sym_int32()
     n_out = cute.sym_int32()
     n_has_init = cute.sym_int32()
+    n_ckpt_off = cute.sym_int32()
+    n_ckpt_idx = cute.sym_int32()
 
     cs_dtype = BFloat16 if conv_state_dtype == "bf16" else Float32
     cs_align = 2 if conv_state_dtype == "bf16" else 4
@@ -1843,6 +2328,8 @@ def compile_kda_causal_conv1d_prefill_sm100(
     fake_in_idx = make_fake_compact_tensor(Int32, (n_in,), assumed_align=4)
     fake_out_idx = make_fake_compact_tensor(Int32, (n_out,), assumed_align=4)
     fake_has_init = make_fake_compact_tensor(Uint8, (n_has_init,), assumed_align=1)
+    fake_ckpt_off = make_fake_compact_tensor(Int32, (n_ckpt_off,), assumed_align=4)
+    fake_ckpt_idx = make_fake_compact_tensor(Int32, (n_ckpt_idx,), assumed_align=4)
     fake_out_q = make_fake_compact_tensor(
         BFloat16, (t_tok, d_proj), stride_order=(1, 0), assumed_align=16
     )
@@ -1864,12 +2351,15 @@ def compile_kda_causal_conv1d_prefill_sm100(
         fake_in_idx,
         fake_out_idx,
         fake_has_init,
+        fake_ckpt_off,
+        fake_ckpt_idx,
         fake_out_q,
         fake_out_k,
         fake_out_v,
         Int32(0),
         Int32(1),
         Int32(1),
+        Int32(0),
         fake_stream,
         options=f"--enable-tvm-ffi --gpu-arch {arch_tag}",
     )
@@ -1891,7 +2381,8 @@ def get_kda_conv1d_prefill_aot_specs(*, use_pdl: bool = True) -> list[CuteAotSpe
                 description=(
                     f"Blackwell SM100/SM103 CuTe DSL 1-launch packed QKV varlen causal Conv1D "
                     f"(d_conv=4, conv_state={dt}, SD/DS dynamic strides, radix-32 varlen, "
-                    f"dual-slot COW, runtime bias/silu/has_init, PDL, CUDA Graph safe)"
+                    f"dual-slot COW, prefix checkpoint export, runtime bias/silu/has_init, "
+                    f"PDL, CUDA Graph safe)"
                 ),
             )
         )
