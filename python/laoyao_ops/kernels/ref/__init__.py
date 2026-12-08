@@ -37,6 +37,7 @@ from laoyao_ops.kernels.ref.kda import (
     kda_state_copy_ref,
 )
 from laoyao_ops.kernels.ref.kimi_k3 import attn_residual_ref
+from laoyao_ops.kernels.ref.mla_attn import sparse_mla_fwd_ref
 from laoyao_ops.kernels.ref.mla_dense_merge import (
     dense_mla_fwd_ref,
     merge_attn_states_ref,
@@ -134,5 +135,6 @@ __all__ = [
     "situ_and_mul_ref",
     "skinny_bf16_gemm_ref",
     "sparse_mla_fwd_fp8_ds_ref",
+    "sparse_mla_fwd_ref",
     "unswizzle_ue8m0_32_4_4_ref",
 ]

@@ -53,6 +53,12 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     from laoyao_ops.kernels.sm100.mla_dsa.merge_attn_states import (
         get_merge_attn_states_aot_specs,
     )
+    from laoyao_ops.kernels.sm100.mla_dsa.sparse_mla_bf16 import (
+        get_sparse_mla_bf16_aot_specs,
+    )
+    from laoyao_ops.kernels.sm100.mla_dsa.sparse_mla_fp8 import (
+        get_sparse_mla_fp8_aot_specs,
+    )
     from laoyao_ops.kernels.sm100.mla_dsa.sparse_mla_fp8_ds import (
         get_sparse_mla_fp8_ds_aot_specs,
     )
@@ -107,6 +113,8 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_dsa_prologue_aot_specs())
     specs.extend(get_dsa_mqa_logits_prefill_aot_specs())
     specs.extend(get_dsa_mqa_logits_paged_aot_specs())
+    specs.extend(get_sparse_mla_fp8_aot_specs())
+    specs.extend(get_sparse_mla_bf16_aot_specs())
     specs.extend(get_sparse_mla_fp8_ds_aot_specs())
     specs.extend(get_dense_mla_aot_specs())
     specs.extend(get_merge_attn_states_aot_specs())

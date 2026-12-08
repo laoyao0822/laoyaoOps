@@ -15,6 +15,9 @@ from laoyao_ops.api.attention import (
     mla_output_gate,
     mla_q_concat_quant,
     mla_value_gate,
+    sparse_mla_fwd,
+    sparse_mla_fwd_bf16,
+    sparse_mla_fwd_fp8,
     sparse_mla_fwd_fp8_ds,
 )
 from laoyao_ops.api.dsa import (
@@ -134,6 +137,9 @@ __all__ = [
     "situ_and_mul",
     "situ_and_mul_mxfp8_quant",
     "skinny_bf16_gemm",
+    "sparse_mla_fwd",
+    "sparse_mla_fwd_bf16",
+    "sparse_mla_fwd_fp8",
     "sparse_mla_fwd_fp8_ds",
     "top_k_top_p_sample",
     "top_p_sample",
