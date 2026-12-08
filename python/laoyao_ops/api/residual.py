@@ -1,10 +1,11 @@
 """Public residual connection operator APIs (Kimi-K3 Attention Residual).
 
-All APIs dispatch deterministically to precompiled CuTe DSL AOT `.so` kernels
-with strict Fail-Fast validation and zero silent fallback.
+All APIs dispatch deterministically to precompiled SM100/SM103 CUDA AOT `.so`
+kernels with strict Fail-Fast validation and zero silent fallback.
 Supports ANY dynamic `H > 0, H % 8 == 0`, ANY dynamic `T >= 0`, and ANY
-`0 <= nvb <= min(255, NB)` (the H=7168, nvb<=8 Decode 7-CTA Cluster & Prefill
-1D TMA kernels are selected transparently as specialized fast paths).
+`0 <= nvb <= min(255, NB)` (the H=7168, nvb<=8 Decode adaptive C=7/4
+scatter-reduce cluster and Prefill persistent 1D TMA + TMEM kernels are
+selected transparently as specialized fast paths).
 """
 
 from __future__ import annotations
@@ -19,11 +20,11 @@ from laoyao_ops._core.loader import require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 
 _INT32_MAX = (1 << 31) - 1
-_DECODE_CLUSTER_MAX_TOKENS = _INT32_MAX // 7
+_DECODE_CLUSTER_MAX_TOKENS = _INT32_MAX // 4
 _FAST_HIDDEN_SIZE = 7168
 _FAST_MAX_NVB = 8
 _DYNAMIC_MAX_NVB = 255
-ATTN_RES_DECODE_MAX_TOKENS = 64
+ATTN_RES_DECODE_MAX_TOKENS = 37
 
 _KEY_DYNAMIC: StaticKey = canonicalize_key(dtype="bf16", hidden_size="dynamic")
 _KEY_FAST_DECODE: StaticKey = canonicalize_key(dtype="bf16", hidden_size=_FAST_HIDDEN_SIZE, phase="decode")
@@ -31,7 +32,7 @@ _KEY_FAST_PREFILL: StaticKey = canonicalize_key(dtype="bf16", hidden_size=_FAST_
 
 
 def _normalize_phase(phase: Optional[Union[ExecPhase, str]]) -> Optional[ExecPhase]:
-    if phase is None:
+    if phase is None or phase == "auto":
         return None
     if isinstance(phase, ExecPhase):
         return phase
@@ -39,7 +40,7 @@ def _normalize_phase(phase: Optional[Union[ExecPhase, str]]) -> Optional[ExecPha
         return ExecPhase(phase)
     except ValueError as exc:
         raise ValueError(
-            f"Unsupported phase for attn_residual: {phase!r} (expected 'decode', 'verify', or 'prefill')"
+            f"Unsupported phase for attn_residual: {phase!r} (expected 'auto', 'decode', 'verify', or 'prefill')"
         ) from exc
 
 
@@ -58,7 +59,9 @@ def _select_attn_res_key(
     ):
         return _KEY_DYNAMIC
     if resolved is None:
-        return _KEY_FAST_DECODE if num_tokens <= ATTN_RES_DECODE_MAX_TOKENS else _KEY_FAST_PREFILL
+        if num_tokens <= ATTN_RES_DECODE_MAX_TOKENS or (nvb <= 2 and num_tokens <= 64):
+            return _KEY_FAST_DECODE
+        return _KEY_FAST_PREFILL
     if resolved in (ExecPhase.DECODE, ExecPhase.VERIFY):
         return _KEY_FAST_DECODE
     return _KEY_FAST_PREFILL
