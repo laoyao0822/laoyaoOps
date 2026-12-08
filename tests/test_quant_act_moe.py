@@ -1,11 +1,11 @@
-"""GPU verification suite for Phase 1 Quantization, Activation+FP8, and MoE Routing extensions.
+"""GPU verification suite for Quantization, Activation+FP8, and MoE Routing extensions.
 
 Covers:
-- P1-09: `fp8_static_quant` (BF16/FP32, 0D/1-elem tensor & float scales, strided/N-D, bit-exact)
-- P1-10: `mxfp4_quant` (BF16/FP32, linear uint8 & `pack_scale_int32` UE8M0x4, bit-exact)
-- P1-03: `situ_and_mul_mxfp8_quant` & `silu_and_mul_mxfp8_quant` (`group_size` 32/128,
+- `fp8_static_quant` (BF16/FP32, 0D/1-elem tensor & float scales, strided/N-D, bit-exact)
+- `mxfp4_quant` (BF16/FP32, linear uint8 & `pack_scale_int32` UE8M0x4, bit-exact)
+- `situ_and_mul_mxfp8_quant` & `silu_and_mul_mxfp8_quant` (`group_size` 32/128,
          `scale_layout` in linear/swizzle_32_4_4/deepgemm_packed, `m_indices` O(1) padding skip)
-- P1-04: `moe_topk_routing` with `is_padding` (`bool`/`uint8`/`int32`, K3 fast-path & general)
+- `moe_topk_routing` with `is_padding` (`bool`/`uint8`/`int32`, K3 fast-path & general)
 - Zero-`cutlass` runtime import, strict fail-fast validation, `M=0`, strided 2D, and CUDA Graph
   capture + mutated replays.
 """
@@ -695,7 +695,7 @@ def main() -> None:
     test_moe_topk_routing_is_padding()
     test_fail_fast_and_cuda_graph()
     assert "cutlass" not in sys.modules, "cutlass must not be imported at runtime!"
-    print("[ALL PASS] Phase 1 quant / activation_quant / moe_topk_routing tests passed (zero cutlass runtime)!")
+    print("[ALL PASS] quant / activation_quant / moe_topk_routing tests passed (zero cutlass runtime)!")
 
 
 if __name__ == "__main__":

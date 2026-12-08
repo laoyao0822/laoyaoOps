@@ -1,4 +1,4 @@
-"""GPU E2E verification suite for Phase 2 P2-11b:
+"""GPU E2E verification suite for Dense MLA, FP8 DS-MLA, and Merge Attention States:
 1. `sparse_mla_fwd_fp8_ds`: Sparse MLA over 656B/tok `fp8_ds_mla` paged KV caches
    (native H=96 without 128-head padding, H in {12, 48, 96}, T in {0, 1, 6, 33, 128},
    K_topk in {64, 512, 2048}, valid_counts incl. 0, custom block_stride_bytes, return_lse, CUDA Graph).
@@ -627,12 +627,12 @@ def test_dense_mla_plus_merge_cross_consistency() -> None:
 
 def main() -> None:
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU required for test_phase2_dense_and_ds_mla.py")
+        raise RuntimeError("CUDA GPU required for test_dense_and_ds_mla.py")
     test_sparse_mla_fwd_fp8_ds()
     test_dense_mla_fwd()
     test_merge_attn_states()
     test_dense_mla_plus_merge_cross_consistency()
-    print("ALL PHASE 2 P2-11b DENSE/DS-MLA & MERGE TESTS PASSED!")
+    print("ALL DENSE/DS-MLA & MERGE TESTS PASSED!")
 
 
 if __name__ == "__main__":

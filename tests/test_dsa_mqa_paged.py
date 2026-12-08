@@ -1,4 +1,4 @@
-"""GPU E2E verification suite for Blackwell SM103 AOT `dsa_indexer_mqa_logits_paged` (P2-06).
+"""GPU E2E verification suite for Blackwell SM103 AOT `dsa_indexer_mqa_logits_paged`.
 
 Covers:
 1. Decode `Q=1` and Verify `Q in {2, 3, 4, 5, 6, 8, 10}` for BOTH `KVCacheFormat.MXFP4` (68B)
@@ -752,7 +752,7 @@ def main() -> None:
     test_masking_modes_and_short_bypass()
     test_general_shapes_and_large_batch()
     test_cuda_graph_capture_and_replay()
-    print("\nALL P2-06 dsa_indexer_mqa_logits_paged TESTS PASSED!")
+    print("\nALL dsa_indexer_mqa_logits_paged TESTS PASSED!")
 
 
 if __name__ == "__main__":

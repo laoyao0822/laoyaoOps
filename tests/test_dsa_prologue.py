@@ -1,6 +1,6 @@
-"""GPU E2E verification suite for Phase 2 DSA Prologue & Indexer KV/Q AOT operators.
+"""GPU E2E verification suite for DSA Prologue & Indexer KV/Q AOT operators.
 
-Covers all 4 Phase 2 operators (`P2-01`..`P2-04`) through `laoyao_ops.api._dsa_prologue`:
+Covers all 4 DSA prologue/indexer operators through `laoyao_ops.api._dsa_prologue`:
 1. `dsa_fused_prologue`         (all 6 MLA x Indexer format combos, strided [T, 2272] slices,
    spread-padded & packed pool block_stride_bytes, int32/int64 slots, slot=-1, block-0 sink,
    optional caches/topk, dynamic shapes, T=0)
@@ -147,7 +147,7 @@ def _dequant_index_slot(
 
 
 # ---------------------------------------------------------------------------
-# 1. dsa_fused_prologue (P2-01)
+# 1. dsa_fused_prologue
 # ---------------------------------------------------------------------------
 
 
@@ -428,7 +428,7 @@ def test_dsa_fused_prologue_dynamic_shapes_and_t0() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. dsa_indexer_k_quant_insert (P2-02)
+# 2. dsa_indexer_k_quant_insert
 # ---------------------------------------------------------------------------
 
 
@@ -539,7 +539,7 @@ def test_dsa_indexer_k_quant_insert() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. dsa_indexer_k_gather (P2-03)
+# 3. dsa_indexer_k_gather
 # ---------------------------------------------------------------------------
 
 
@@ -659,7 +659,7 @@ def test_dsa_indexer_k_gather() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. dsa_indexer_q_quant_fold (P2-04)
+# 4. dsa_indexer_q_quant_fold
 # ---------------------------------------------------------------------------
 
 
@@ -957,4 +957,4 @@ if __name__ == "__main__":
     test_dsa_indexer_q_quant_fold()
     test_cuda_graph_capture_replay_all_4_ops()
     test_fail_fast_and_zero_cutlass_import()
-    print("ALL Phase 2 DSA Prologue & Indexer KV/Q tests PASSED!")
+    print("ALL DSA Prologue & Indexer KV/Q tests PASSED!")

@@ -1,4 +1,4 @@
-"""GPU verification suite for Phase 1 P1-12 (RoPE / Index-RoPE) and P1-13 (DSpark Sampling).
+"""GPU verification suite for RoPE / Index-RoPE and DSpark Sampling operators.
 
 Covers:
 - `rotary_embedding` & `index_rope`: NeoX & GPT-J, int32/int64 positions + pos<0 skip,
@@ -828,7 +828,7 @@ def main() -> int:
     test_gumbel_noised_argmax()
     test_dspark_rejection_sample()
     test_cuda_graph_and_zero_cutlass()
-    print("ALL PHASE 1 ROPE & DSPARK SAMPLING AOT TESTS PASSED!")
+    print("ALL ROPE & DSPARK SAMPLING AOT TESTS PASSED!")
     return 0
 
 

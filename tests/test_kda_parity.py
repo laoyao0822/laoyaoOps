@@ -1,7 +1,7 @@
-"""Phase 1 KDA Parity & CUDA Graph E2E Verification Suite (P1-05 & P1-06).
+"""KDA Parity & CUDA Graph E2E Verification Suite.
 
 Covers:
-- P1-05: `kda_causal_conv1d_prefill` prefix-cache checkpoint export (`checkpoint_offsets` &
+- `kda_causal_conv1d_prefill` prefix-cache checkpoint export (`checkpoint_offsets` &
   `checkpoint_state_indices`):
   * `ckpt_off < W-1` (1, 2: blending `initial_conv_state` / zeros + raw `x`),
   * `ckpt_off >= W-1` (3, 16, 48, 64, 80), `ckpt_off == seqlen`,
@@ -10,7 +10,7 @@ Covers:
   * BF16 & FP32 `conv_state`, SD & DS layouts, fast SD path & general (`bias`/`none`/`D%64`) path,
   * full 2-stage prefix-cache split equivalence (single-shot conv1d+chunk_prefill vs split at ckpt),
   * CUDA Graph capture & mutated replay, fail-fast contract checks.
-- P1-06: `kda_recoverssm_verify` fused `token_indx` gather/scatter & trailing padding zero-fill:
+- `kda_recoverssm_verify` fused `token_indx` gather/scatter & trailing padding zero-fill:
   * shuffled/scattered subset rows inside larger `[T_total, H, D]` buffers with untouched rows verified,
   * full-permutation KDA-over-DP mode with trailing padding zero-fill (balanced, unbalanced,
     `empty_all` `real_tokens==0`, and `B==0`),
@@ -83,7 +83,7 @@ def _assert_slot0_nan_untouched(buf: torch.Tensor, label: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# P1-05: kda_causal_conv1d_prefill checkpoint export
+# kda_causal_conv1d_prefill checkpoint export
 # ---------------------------------------------------------------------------
 
 
@@ -409,7 +409,7 @@ def test_conv1d_prefill_checkpoint_cuda_graph() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P1-06: kda_recoverssm_verify fused token_indx gather/scatter
+# kda_recoverssm_verify fused token_indx gather/scatter
 # ---------------------------------------------------------------------------
 
 
@@ -791,7 +791,7 @@ def main() -> None:
     test_recoverssm_verify_token_indx_dp_trailing_zero_fill()
     test_recoverssm_verify_token_indx_cuda_graph_and_fail_fast()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
-    print("ALL PHASE 1 KDA PARITY TESTS PASSED!")
+    print("ALL KDA PARITY TESTS PASSED!")
 
 
 if __name__ == "__main__":

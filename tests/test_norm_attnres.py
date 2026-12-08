@@ -1,12 +1,12 @@
-"""GPU verification suite for Phase 1 normalization & AttnRes operators.
+"""GPU verification suite for normalization & AttnRes operators.
 
 Covers:
-  - P1-01: `attn_residual` (`delta` in-place, `nvb=0`, `out_norm_w=None`, `out_norm_eps`,
+  - `attn_residual` (`delta` in-place, `nvb=0`, `out_norm_w=None`, `out_norm_eps`,
            `block_write_idx`, `aux_out`, strided `bank`, Decode/Prefill/Dynamic)
-  - P1-02: `rmsnorm` row-strided 2D input/output & grouped 2D-weight 3D `[L, T, H]`
-  - P1-07: `fused_q_kv_rmsnorm` (row-strided `qkv_lora.split`, in-place & out-of-place,
+  - `rmsnorm` row-strided 2D input/output & grouped 2D-weight 3D `[L, T, H]`
+  - `fused_q_kv_rmsnorm` (row-strided `qkv_lora.split`, in-place & out-of-place,
            256b/128b single-pass & universal dynamic)
-  - P1-08: `fused_mtp_input` (`int32`/`int64` positions, `pos==0` masking, H=7168 fast path,
+  - `fused_mtp_input` (`int32`/`int64` positions, `pos==0` masking, H=7168 fast path,
            row-strided & dynamic H)
   - Unified CUDA Graph capture & mutated replays + zero-`cutlass` runtime verification.
 """
@@ -47,7 +47,7 @@ def _assert_raises(exc_type: type[BaseException], fn, label: str) -> None:
     raise AssertionError(f"{label}: expected {exc_type.__name__} (fail-fast, zero silent fallback)")
 
 
-def test_attn_residual_phase1() -> None:
+def test_attn_residual_extended() -> None:
     torch.manual_seed(1100)
     dev = torch.device("cuda")
 
@@ -149,7 +149,7 @@ def test_attn_residual_phase1() -> None:
     _assert_raises(ValueError, lambda: attn_residual(p, b, cw, ow, nvb=2, block_write_idx=-2), "bwi < -1")
     _assert_raises(ValueError, lambda: attn_residual(p, b, cw, ow, nvb=2, out_norm_eps=-1e-5), "neg out_norm_eps")
     _assert_raises(ValueError, lambda: attn_residual(p, b, cw, ow, nvb=2, aux_out=p), "aux_out aliases prefix")
-    print("[PASS] P1-01 attn_residual (delta, nvb=0, NB=0, out_norm_w=None, out_norm_eps, block_write_idx, aux_out)")
+    print("[PASS] attn_residual (delta, nvb=0, NB=0, out_norm_w=None, out_norm_eps, block_write_idx, aux_out)")
 
 
 def test_rmsnorm_strided_and_grouped() -> None:
@@ -235,7 +235,7 @@ def test_rmsnorm_strided_and_grouped() -> None:
     _assert_raises(ValueError, lambda: rmsnorm(torch.randn((4, 16), dtype=torch.bfloat16, device=dev), w16, out=bcast_o), "bcast out")
     x3_bad = torch.randn((5, 4, 64), dtype=torch.bfloat16, device=dev)
     _assert_raises(ValueError, lambda: rmsnorm(x3_bad, torch.ones((4, 64), dtype=torch.bfloat16, device=dev)), "grouped L mismatch")
-    print("[PASS] P1-02 rmsnorm (row-strided 2D + grouped 2D-weight 3D + DSpark permute + fail-fast)")
+    print("[PASS] rmsnorm (row-strided 2D + grouped 2D-weight 3D + DSpark permute + fail-fast)")
 
 
 def test_fused_q_kv_rmsnorm() -> None:
@@ -295,7 +295,7 @@ def test_fused_q_kv_rmsnorm() -> None:
     _assert_raises(ValueError, lambda: fused_q_kv_rmsnorm(q4, kv4[:3], w128, w128), "T mismatch")
     _assert_raises(ValueError, lambda: fused_q_kv_rmsnorm(q4, kv4, w128, w128, out_q=kv4), "out_q aliases kv")
     _assert_raises(ValueError, lambda: fused_q_kv_rmsnorm(q4, kv4, w128, w128, out_q=q4, out_kv=q4), "out_q aliases out_kv")
-    print("[PASS] P1-07 fused_q_kv_rmsnorm (K3 split in-place/out-of-place + v8/v4/dynamic + fail-fast)")
+    print("[PASS] fused_q_kv_rmsnorm (K3 split in-place/out-of-place + v8/v4/dynamic + fail-fast)")
 
 
 def test_fused_mtp_input() -> None:
@@ -361,10 +361,10 @@ def test_fused_mtp_input() -> None:
     _assert_raises(ValueError, lambda: fused_mtp_input(p_f32, x4, x4, w128, w128), "float32 positions")
     p_i64 = torch.zeros((3,), dtype=torch.int64, device=dev)
     _assert_raises(ValueError, lambda: fused_mtp_input(p_i64, x4, x4, w128, w128), "positions length mismatch")
-    print("[PASS] P1-08 fused_mtp_input (int32/int64, pos==0 zeroing, H=7168 v8 + small + dynamic + fail-fast)")
+    print("[PASS] fused_mtp_input (int32/int64, pos==0 zeroing, H=7168 v8 + small + dynamic + fail-fast)")
 
 
-def test_phase1_cuda_graph() -> None:
+def test_norm_attnres_cuda_graph() -> None:
     torch.manual_seed(1500)
     dev = torch.device("cuda")
     bs = 16
@@ -468,7 +468,7 @@ def test_phase1_cuda_graph() -> None:
         _assert_close(mtp_o64, mtp_ref, atol=1.5e-2, rtol=1.5e-2, label=f"cg mtp64 {step}")
 
     assert "cutlass" not in sys.modules, "Runtime AOT execution must NOT import cutlass!"
-    print("[PASS] Phase 1 CUDA Graph capture & 2 mutated replays (zero cutlass)")
+    print("[PASS] Norm/AttnRes CUDA Graph capture & 2 mutated replays (zero cutlass)")
 
 
 def main() -> int:
@@ -477,12 +477,12 @@ def main() -> int:
     status = ops.aot_status()
     assert status["loaded"], f"Expected precompiled AOT bundle: {status}"
     assert "cutlass" not in sys.modules
-    test_attn_residual_phase1()
+    test_attn_residual_extended()
     test_rmsnorm_strided_and_grouped()
     test_fused_q_kv_rmsnorm()
     test_fused_mtp_input()
-    test_phase1_cuda_graph()
-    print("ALL PHASE 1 NORM & ATTNRES TESTS PASSED!")
+    test_norm_attnres_cuda_graph()
+    print("ALL NORM & ATTNRES TESTS PASSED!")
     return 0
 
 

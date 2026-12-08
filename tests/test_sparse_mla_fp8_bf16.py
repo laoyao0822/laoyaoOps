@@ -1,4 +1,4 @@
-"""GPU E2E verification suite for Phase 2 P2-11a: Sparse MLA Forward Core (Plain FP8 576B & BF16 1152B).
+"""GPU E2E verification suite for Sparse MLA Forward Core (Plain FP8 576B & BF16 1152B).
 
 Covers:
 1. Plain FP8 (`576B`, `sparse_mla_fwd_fp8`) and BF16 (`1152B`, `sparse_mla_fwd_bf16`) across:
@@ -597,7 +597,7 @@ def main() -> None:
     test_cuda_graphs()
     test_fail_fast_contracts()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
-    print("ALL PHASE 2 SPARSE MLA (FP8 & BF16) TESTS PASSED!")
+    print("ALL SPARSE MLA (FP8 & BF16) TESTS PASSED!")
 
 
 if __name__ == "__main__":

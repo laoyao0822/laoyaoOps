@@ -1,7 +1,7 @@
-"""GPU E2E verification suite for Phase 2 DSA Top-K Selection, Fused MQA+Top-K Prefill, and Sparse MLA Index Remap.
+"""GPU E2E verification suite for DSA Top-K Selection, Fused MQA+Top-K Prefill, and Sparse MLA Index Remap.
 
 Covers:
-1. `dsa_topk_select` (P2-07a):
+1. `dsa_topk_select`:
    - FP32 & BF16 logits (including row-strided slices)
    - K in {64, 512, 1024, 2048} and non-power-of-2 K
    - Short-context bypass (L == 0, L < K, L == K)
@@ -11,14 +11,14 @@ Covers:
    - Exact deterministic smallest-index tie breaking (all-equal, constant, K-boundary ties)
    - Prefill [row_starts, row_ends) with non-zero starts & OOB clamping
    - Empty T == 0 batch, fail-fast contract checks, CUDA Graph capture + mutated replay
-2. `dsa_fused_mqa_topk_prefill` (P2-07b):
+2. `dsa_fused_mqa_topk_prefill`:
    - FP8 (UE8M0x4 k_scales with optional q_scales, and FP32 k_scales)
    - MXFP4 (packed E2M1FN uint8 + UE8M0x4 q_scales & k_scales)
    - K in {512, 1024, 2048}, short context (<= K) and long context (4096..65536)
    - Ragged multi-sequence causal/windowed [cu_seqlen_ks, cu_seqlen_ke)
    - Adversarial constant / all-ties inputs forcing Pass 3 streaming exact recovery
    - Empty M == 0 / N == 0, fail-fast checks, CUDA Graph capture + replay + workspace UAF check
-3. `sparse_mla_index_remap` (P2-08):
+3. `sparse_mla_index_remap`:
    - compact_to_front=True and False
    - Scattered -1s, OOB logical indices, negative/OOB req_ids
    - idx_mapping indirection, custom block_stride_rows, non-power-of-2 block_size
@@ -214,7 +214,7 @@ def _make_mxfp4_inputs(m: int, n: int, dev: torch.device, *, seed: int, constant
 
 
 # ---------------------------------------------------------------------------
-# 1. dsa_topk_select Tests (P2-07a)
+# 1. dsa_topk_select Tests
 # ---------------------------------------------------------------------------
 
 
@@ -347,7 +347,7 @@ def test_dsa_topk_select() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. dsa_fused_mqa_topk_prefill Tests (P2-07b)
+# 2. dsa_fused_mqa_topk_prefill Tests
 # ---------------------------------------------------------------------------
 
 
@@ -590,7 +590,7 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. sparse_mla_index_remap Tests (P2-08)
+# 3. sparse_mla_index_remap Tests
 # ---------------------------------------------------------------------------
 
 
@@ -737,13 +737,13 @@ def main() -> None:
         "sparse_mla_index_remap",
     }
     assert status["loaded"] and expected.issubset(set(status["kernels"])), (
-        f"Missing Phase 2 DSA Top-K / Remap AOT kernels: {expected - set(status['kernels'])}"
+        f"Missing DSA Top-K / Remap AOT kernels: {expected - set(status['kernels'])}"
     )
     test_dsa_topk_select()
     test_dsa_fused_mqa_topk_prefill()
     test_sparse_mla_index_remap()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
-    print("ALL PHASE 2 DSA TOPK & INDEX REMAP TESTS PASSED!")
+    print("ALL DSA TOPK & INDEX REMAP TESTS PASSED!")
 
 
 if __name__ == "__main__":

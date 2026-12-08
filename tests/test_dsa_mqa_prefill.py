@@ -1,4 +1,4 @@
-"""GPU & Reference verification suite for SM103 AOT `dsa_indexer_mqa_logits_prefill` (P2-05).
+"""GPU & Reference verification suite for SM103 AOT `dsa_indexer_mqa_logits_prefill`.
 
 Covers:
 - FP8 (`KVCacheFormat.FP8_E4M3`) with BOTH `float32` per-key scales AND `int32` UE8M0x4 scales
@@ -619,7 +619,7 @@ def main() -> None:
     test_cuda_graph_capture_and_replay()
     test_loader_cache_and_zero_cutlass_import()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
-    print("ALL PHASE 2 DSA INDEXER MQA PREFILL TESTS PASSED!")
+    print("ALL DSA INDEXER MQA PREFILL TESTS PASSED!")
 
 
 if __name__ == "__main__":

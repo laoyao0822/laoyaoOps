@@ -1,4 +1,4 @@
-"""GPU E2E verification suite for Phase 2 MLA helper AOT operators (P2-09 & P2-10).
+"""GPU E2E verification suite for MLA helper AOT operators.
 
 Covers all 4 operators:
 1. `mla_kv_cache_insert` (BF16, FP8_E4M3, FP8_DS_MLA; single-layer & grouped multi-layer;
@@ -620,7 +620,7 @@ def main() -> None:
     test_mla_q_concat_quant()
     test_mla_value_gate()
     test_cuda_graph_capture_replay()
-    print("ALL Phase 2 MLA helper tests (P2-09 & P2-10) PASSED!")
+    print("ALL MLA helper tests PASSED!")
 
 
 if __name__ == "__main__":

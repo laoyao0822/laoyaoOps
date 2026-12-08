@@ -1,4 +1,4 @@
-"""GPU verification suite for Phase 1 P1-11 low-latency dense BF16 skinny GEMM (`skinny_bf16_gemm`).
+"""GPU verification suite for low-latency dense BF16 skinny GEMM (`skinny_bf16_gemm`).
 
 Covers:
 - All Kimi K3.1 Pro projection shapes across M in [1, 2, 3, 4, 5, 6, 8, 12, 16, 33, 64]
@@ -382,7 +382,7 @@ def main() -> int:
     test_inplace_strided_nd_and_empty()
     test_cuda_graph_capture_replay()
     test_fail_fast_contracts()
-    print("ALL PHASE 1 SKINNY BF16 GEMM TESTS PASSED!")
+    print("ALL SKINNY BF16 GEMM TESTS PASSED!")
     return 0
 
 
