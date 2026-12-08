@@ -8,6 +8,20 @@ import torch
 
 from laoyao_ops._core.loader import require_aot_kernel
 from laoyao_ops._core.registry import canonicalize_key
+from laoyao_ops.api._mla_helpers import (
+    mla_kv_cache_insert,
+    mla_kv_gather_upconvert,
+    mla_q_concat_quant,
+    mla_value_gate,
+)
+
+__all__ = [
+    "mla_kv_cache_insert",
+    "mla_kv_gather_upconvert",
+    "mla_output_gate",
+    "mla_q_concat_quant",
+    "mla_value_gate",
+]
 
 _INT32_MAX = (1 << 31) - 1
 _MLA_GATE_MAX_NUMEL = _INT32_MAX * 256 * 8

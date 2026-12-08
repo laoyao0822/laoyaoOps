@@ -37,6 +37,8 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
         get_kda_recoverssm_verify_aot_specs,
     )
     from laoyao_ops.kernels.sm100.kimi_k3.attn_res import get_attn_res_aot_specs
+    from laoyao_ops.kernels.sm100.mla_dsa.cache.mla_kv_cache import get_mla_kv_cache_aot_specs
+    from laoyao_ops.kernels.sm100.mla_dsa.cache.mla_q_value import get_mla_q_value_aot_specs
     from laoyao_ops.kernels.sm100.moe.combine import get_moe_combine_aot_specs
     from laoyao_ops.kernels.sm100.moe.decode.mxfp4_moe_decode import get_mxfp4_moe_decode_aot_specs
     from laoyao_ops.kernels.sm100.moe.permute import get_moe_permute_aot_specs
@@ -80,4 +82,6 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_kda_recoverssm_verify_aot_specs())
     specs.extend(get_kda_recoverssm_commit_aot_specs())
     specs.extend(get_kda_state_copy_aot_specs())
+    specs.extend(get_mla_kv_cache_aot_specs())
+    specs.extend(get_mla_q_value_aot_specs())
     return specs

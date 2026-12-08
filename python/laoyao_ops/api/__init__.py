@@ -6,7 +6,13 @@ from laoyao_ops.api.activation import (
     situ_and_mul,
     situ_and_mul_mxfp8_quant,
 )
-from laoyao_ops.api.attention import mla_output_gate
+from laoyao_ops.api.attention import (
+    mla_kv_cache_insert,
+    mla_kv_gather_upconvert,
+    mla_output_gate,
+    mla_q_concat_quant,
+    mla_value_gate,
+)
 from laoyao_ops.api.gemm import skinny_bf16_gemm
 from laoyao_ops.api.kda import (
     KdaRecoverSsmCommitTable,
@@ -63,7 +69,11 @@ __all__ = [
     "kda_recoverssm_verify",
     "kda_state_copy",
     "layernorm_fp32",
+    "mla_kv_cache_insert",
+    "mla_kv_gather_upconvert",
     "mla_output_gate",
+    "mla_q_concat_quant",
+    "mla_value_gate",
     "moe_align_permute_mxfp8",
     "moe_max_padded_tokens",
     "moe_router_gemm",

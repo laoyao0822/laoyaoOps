@@ -24,6 +24,12 @@ from laoyao_ops.kernels.ref.kda import (
     kda_state_copy_ref,
 )
 from laoyao_ops.kernels.ref.kimi_k3 import attn_residual_ref
+from laoyao_ops.kernels.ref.mla_helpers import (
+    mla_kv_cache_insert_ref,
+    mla_kv_gather_upconvert_ref,
+    mla_q_concat_quant_ref,
+    mla_value_gate_ref,
+)
 from laoyao_ops.kernels.ref.norm_extra import (
     fused_mtp_input_ref,
     fused_q_kv_rmsnorm_ref,
@@ -62,7 +68,11 @@ __all__ = [
     "kda_state_copy_ref",
     "latent_moe_routed_ref",
     "layernorm_fp32_ref",
+    "mla_kv_cache_insert_ref",
+    "mla_kv_gather_upconvert_ref",
     "mla_output_gate_ref",
+    "mla_q_concat_quant_ref",
+    "mla_value_gate_ref",
     "moe_align_permute_mxfp8_ref",
     "moe_max_padded_tokens",
     "moe_router_gemm_ref",
