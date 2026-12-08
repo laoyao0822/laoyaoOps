@@ -31,6 +31,8 @@ _ROUTER_GEMM_KEYS: dict[torch.dtype, StaticKey] = {
     torch.bfloat16: canonicalize_key(dtype="bf16", weight_dtype="bf16"),
     torch.float32: canonicalize_key(dtype="bf16", weight_dtype="fp32"),
 }
+_ROUTER_GEMM_TCGEN05_KEY: StaticKey = canonicalize_key(dtype="bf16", variant="tcgen05")
+_ROUTER_GEMM_SM_COUNTS: dict[int, int] = {}
 
 _DTYPE_TAGS: dict[Optional[torch.dtype], str] = {
     None: "none",
@@ -297,31 +299,65 @@ def moe_router_gemm(
         inputs = [x, weight] if weight_bf16x2 is None else [x, weight, weight_bf16x2]
         _check_non_overlapping("moe_router_gemm", [out], inputs)
 
-    x_cublas_ok = m <= 1 or x.stride(0) >= k
-    w_cublas_ok = n <= 1 or weight.stride(0) >= k
+    x_tma_ok = m <= 1 or x.stride(0) >= k
+    w_tma_ok = n <= 1 or weight.stride(0) >= k
 
-    if weight.dtype == torch.bfloat16 and m > 32 and n > 0 and k > 0 and x_cublas_ok and w_cublas_ok:
-        torch.mm(x, weight.t(), out_dtype=torch.float32, out=out)
-        return out
-
-    if (
-        weight.dtype == torch.float32
-        and m > 16
-        and weight_bf16x2 is not None
-        and n > 0
-        and k > 0
-        and x_cublas_ok
-    ):
-        tmp = torch.mm(x, weight_bf16x2.t(), out_dtype=torch.float32)
-        torch.add(tmp[:, :n], tmp[:, n:], out=out)
-        return out
-
-    fn = require_aot_kernel("moe_router_gemm", _ROUTER_GEMM_KEYS[weight.dtype], device_index=x.device.index)
     if m == 0 or n == 0:
+        require_aot_kernel("moe_router_gemm", _ROUTER_GEMM_KEYS[weight.dtype], device_index=x.device.index)
         return out
     if k == 0:
+        require_aot_kernel("moe_router_gemm", _ROUTER_GEMM_KEYS[weight.dtype], device_index=x.device.index)
         out.zero_()
         return out
+
+    def _run_tcgen05(w_arg: torch.Tensor, mode: int) -> torch.Tensor:
+        dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
+        sm_count = _ROUTER_GEMM_SM_COUNTS.get(dev_idx)
+        if sm_count is None:
+            sm_count = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
+            _ROUTER_GEMM_SM_COUNTS[dev_idx] = sm_count
+        k_tiles = (k + 63) // 64
+
+        # Tight upper bound on [split_k, M, N] FP32 partials (0 when split_k == 1).
+        max_sk = min(56, k_tiles // 2) if k_tiles >= 4 else 1
+        if mode == 2:
+            min_base = ((n + 127) // 128) * (1 if m <= 128 else (m + 159) // 160)
+        elif m <= 64:
+            min_base = (n + 63) // 64
+        elif m <= 128:
+            min_base = ((n + 127) // 128) * 2
+        else:
+            min_base = min(
+                ((n + 127) // 128) * 2 * ((m + 159) // 160),
+                ((m + 255) // 256) * 2 * ((n + 255) // 256),
+            )
+
+        fn_tc = require_aot_kernel("moe_router_gemm", _ROUTER_GEMM_TCGEN05_KEY, device_index=dev_idx)
+        sk_upper = min(max_sk, sm_count // min_base) if (max_sk >= 2 and min_base * 2 <= sm_count) else 1
+        if sk_upper >= 2:
+            partials = get_typed_workspace(
+                "moe_router_gemm_partials", sk_upper * m * n, torch.float32, x.device
+            )
+            fn_tc(x, w_arg, out, partials, mode)
+        else:
+            fn_tc(x, w_arg, out, out, mode)
+        return out
+
+    if x_tma_ok:
+        if weight.dtype == torch.bfloat16 and w_tma_ok:
+            if m > 32:
+                require_aot_kernel("moe_router_gemm", _ROUTER_GEMM_TCGEN05_KEY, device_index=x.device.index)
+                torch.mm(x, weight.t(), out_dtype=torch.float32, out=out)
+                return out
+            if m > 16:
+                return _run_tcgen05(weight, 0)
+        if weight.dtype == torch.float32 and m > 16:
+            if weight_bf16x2 is not None:
+                return _run_tcgen05(weight_bf16x2, 1)
+            if w_tma_ok:
+                return _run_tcgen05(weight, 2)
+
+    fn = require_aot_kernel("moe_router_gemm", _ROUTER_GEMM_KEYS[weight.dtype], device_index=x.device.index)
     fn(x, weight, out)
     return out
 

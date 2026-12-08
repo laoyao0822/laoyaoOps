@@ -34,6 +34,7 @@ AOT exports only 2 TVM-FFI symbols (`weight_dtype` in `{"bf16", "fp32"}`), with
 from __future__ import annotations
 
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import cuda.bindings.driver as cuda
@@ -45,7 +46,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import dsl_user_op
 
-from laoyao_ops._core.registry import CuteAotSpec, canonicalize_key
+from laoyao_ops._core.registry import AotSpec, CudaAotSpec, CuteAotSpec, canonicalize_key
 from laoyao_ops.kernels.sm100._utils.ptx import pairwise_sum, ptr_to_i64, warp_reduce_sum
 
 _SmemAllocator = (
@@ -1416,11 +1417,11 @@ class MoeRouterGemmSm100:
     ):
         if cutlass.const_expr(self.weight_dtype == "bf16"):
             _dmma_bf16_body(
-                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 8, 28, True, self.use_pdl
+                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 8, 28, False, self.use_pdl
             )
         else:
             _dmma_fp32_body(
-                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 8, 28, True, self.use_pdl
+                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 8, 28, False, self.use_pdl
             )
 
     @cute.kernel
@@ -1438,11 +1439,11 @@ class MoeRouterGemmSm100:
     ):
         if cutlass.const_expr(self.weight_dtype == "bf16"):
             _dmma_bf16_body(
-                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 16, 28, True, self.use_pdl
+                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 16, 28, False, self.use_pdl
             )
         else:
             _dmma_fp32_body(
-                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 16, 28, True, self.use_pdl
+                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 16, 28, False, self.use_pdl
             )
 
     @cute.kernel
@@ -1460,11 +1461,11 @@ class MoeRouterGemmSm100:
     ):
         if cutlass.const_expr(self.weight_dtype == "bf16"):
             _dmma_bf16_body(
-                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 32, 28, True, self.use_pdl
+                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 32, 28, False, self.use_pdl
             )
         else:
             _dmma_fp32_body(
-                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 32, 24, True, self.use_pdl
+                x_ptr, sx_bytes, w_ptr, sw_bytes, o_ptr, so_bytes, M, N, K, 32, 24, False, self.use_pdl
             )
 
     @cute.kernel
@@ -1563,9 +1564,9 @@ def _compile_router_gemm_spec(arch_tag: str, *, weight_dtype: str, use_pdl: bool
     return compile_moe_router_gemm_sm100(arch_tag, weight_dtype=weight_dtype, use_pdl=use_pdl)
 
 
-def get_moe_router_gemm_aot_specs(*, use_pdl: bool = True) -> list[CuteAotSpec]:
-    """Return the 2 `CuteAotSpec` entries (`bf16` and `fp32` weights) for `moe_router_gemm`."""
-    specs: list[CuteAotSpec] = []
+def get_moe_router_gemm_aot_specs(*, use_pdl: bool = True) -> list[AotSpec]:
+    """Return CuTe DSL (low-M / strided) + CUDA `tcgen05` AOT specs for `moe_router_gemm`."""
+    specs: list[AotSpec] = []
     for weight_dtype in WEIGHT_DTYPES:
         specs.append(
             CuteAotSpec(
@@ -1583,6 +1584,18 @@ def get_moe_router_gemm_aot_specs(*, use_pdl: bool = True) -> list[CuteAotSpec]:
                 ),
             )
         )
+    specs.append(
+        CudaAotSpec(
+            op_name="moe_router_gemm",
+            static_key=canonicalize_key(dtype="bf16", variant="tcgen05"),
+            source_path=str(Path(__file__).resolve().with_name("router_gemm_tcgen05.cu")),
+            description=(
+                "Blackwell SM100/SM103 CUDA AOT tcgen05 MoE Router GEMM "
+                "(pure BF16 SS, fused BF16x2 SS, exact 24-bit FP32 3xBF16 TS, "
+                "2-CTA W-as-M & X-as-M, vectorized PDL Split-K)"
+            ),
+        )
+    )
     return specs
 
 
