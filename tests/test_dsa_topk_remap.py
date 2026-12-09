@@ -533,6 +533,11 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
         (10, 12288, 2560, KVCacheFormat.FP8_E4M3, "fp32", False, "shortn_tk2560_nostage"),
         (512, 16384, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_k", False, "balanced_brows3_4_fp8"),
         (1024, 16384, 2048, KVCacheFormat.MXFP4, "mxfp4", False, "balanced_brows6_1_mxfp4"),
+        # Multi-wave + balanced tail wave `b_rows in {2, 3}` (regression for cross-WG slab aliasing)
+        (1184, 32768, 2048, KVCacheFormat.FP8_E4M3, "fp32", False, "multiwave_tail2_fp8"),
+        (1332, 32768, 2048, KVCacheFormat.MXFP4, "mxfp4", False, "multiwave_tail3_mxfp4"),
+        (2048, 32768, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_k", False, "multiwave_2048_tail2_fp8"),
+        (4096, 32768, 2048, KVCacheFormat.FP8_E4M3, "fp32", False, "multiwave_4096_tail3_fp8"),
     ]
     for ci, (m, n, top_k, fmt, smode, constant, label) in enumerate(opt_cases):
         if fmt is KVCacheFormat.MXFP4:
@@ -551,7 +556,17 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
         got = dsa_fused_mqa_topk_prefill(
             q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=fmt, top_k=top_k
         )
-        check_rows = sorted(set(r for r in (0, 1, 2, 5, 6, m // 3, m // 2, m - 2, m - 1) if 0 <= r < m))
+        check_rows = sorted(
+            set(
+                r
+                for r in (
+                    0, 1, 2, 5, 6, m // 3, m // 2,
+                    2946, 2947, 2948, 2949,  # last full wave rows on tail-3 CTA at M=4096 (sm=148)
+                    m - 10, m - 5, m - 2, m - 1,
+                )
+                if 0 <= r < m
+            )
+        )
         idx_t = torch.tensor(check_rows, dtype=torch.long, device=dev)
         qs_sub = q_scales[idx_t].contiguous() if q_scales is not None else None
         row_scores = dsa_mqa_scores_ref(

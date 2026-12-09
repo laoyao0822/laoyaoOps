@@ -2452,8 +2452,12 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
       } else if (rlen0 == 0u || rlen1 == 0u) {
         const bool use_r1 = (rlen0 == 0u);
         const uint32_t r_loc = use_r1 ? r1_loc : r0_loc;
+        // When `slab_rows_per_cta >= kMaxQBlk` (multi-wave / Split-N), keep each WG strictly on
+        // its own disjoint slab pair `{wg*2, wg*2+1}` so a tail `single_mode` wave (`b_rows <= 3`)
+        // cannot clobber a prior full wave's `select_cand_128` still reading another WG's slab.
+        const uint32_t slab_r = (p.slab_rows_per_cta >= kMaxQBlk) ? (wg * 2u + (use_r1 ? 1u : 0u)) : r_loc;
         uint2* const w_c1 =
-            p.slab + (uint64_t(blockIdx.x) * p.slab_rows_per_cta + r_loc) * kRowCandCap + warp_in_wg * kWarpCandCap;
+            p.slab + (uint64_t(blockIdx.x) * p.slab_rows_per_cta + slab_r) * kRowCandCap + warp_in_wg * kWarpCandCap;
         uint32_t cnt = 0u;
         uint32_t vmask = 0u;
 
@@ -2796,9 +2800,10 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
 
       if (sm.sel[wg].meta[4] != 0u && (sm.sel[wg].meta[8] & 1u) != 0u) {
         const uint32_t r0 = (sm.sel[wg].meta[1] <= 3u) ? wg : (wg * 2u);
+        const uint32_t slab_r0 = (p.slab_rows_per_cta >= kMaxQBlk) ? (wg * 2u) : r0;
         const uint32_t c_my = sm.sel[wg].warp_cnt[0][warp_in_wg];
         uint2* const wc0 =
-            p.slab + (uint64_t(blockIdx.x) * p.slab_rows_per_cta + r0) * kRowCandCap + warp_in_wg * kWarpCandCap;
+            p.slab + (uint64_t(blockIdx.x) * p.slab_rows_per_cta + slab_r0) * kRowCandCap + warp_in_wg * kWarpCandCap;
         if (p.kv_splits > 1u) {
           const uint64_t sslot = uint64_t(sm.sel[wg].meta[0] + r0) * p.kv_splits + sm.sel[wg].meta[13];
           select_cand_128<true>(
