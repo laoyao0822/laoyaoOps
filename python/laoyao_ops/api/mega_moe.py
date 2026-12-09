@@ -1,14 +1,14 @@
-"""Public Blackwell SM100/SM103 Fused EP NVLink MegaMoE API (`mxfp4_mega_moe`).
+"""Public Blackwell SM100/SM103 Unified Fused EP MegaMoE API (`mxfp4_mega_moe`).
 
-Covers BOTH Decode (`T_local = 1..256`) and Prefill (`T_local = 512..4096+`) across `EP in [1..8]`:
-- Decode (`kBlockN <= 32`): single-launch persistent kernel fusing MXFP8 input quantization,
-  NVSwitch Multicast / P2P Dispatch, local routing, Swap-AB `tcgen05` MXFP4xMXFP8 FC1 + SiTU/SiLU
-  + online MXFP8 requantization, FC2 with overlapped NVLink P2P FP32-v4 atomic combine, and
-  L2-hot BF16 output (+ optional residual).
-- Large Batch & Prefill (`kBlockN >= 64`): 8-CTA/SM high-occupancy NVSwitch Multicast Dispatch,
-  16-CTA partitioned routing, PDL-overlapped `tcgen05` MXFP4xMXFP8 compute (`out_slots`),
-  6.15 TB/s local gather-reduce, and Blackwell NVSwitch SHARP `multimem.ld_reduce` (or direct
-  P2P when multicast is disabled) ReduceScatter.
+Covers BOTH Decode (`T_local = 1..256`) and Prefill (`T_local = 256..4096+`) across `EP in [1..8]`:
+- Small/Mid Decode (`kBlockN in {16, 32}`): single-launch persistent 1-SM kernel fusing
+  512B/warp coalesced MXFP8 input quantization + NVSwitch Multicast / P2P Dispatch,
+  partitioned local routing, direct TMA `gather4` Swap-AB `tcgen05` MXFP4xMXFP8 FC1 +
+  SiTU/SiLU + online MXFP8 requantization, dynamic-N FC2 with 100% overlapped NVLink P2P
+  FP32-v4 atomic combine into L2-hot `combine_buf`, and 128-bit vectorized BF16 output.
+- Large Decode & Prefill (`kBlockN in {64, 128, 192}`): 4-kernel PDL-chained 2-SM Cluster
+  Cooperative (`cta_group::2`, M=256, 8-warp epilogue) pipeline with 100% overlapped
+  256B-coalesced `red.v4.bf16x2` NVLink combine, in-kernel EP Barrier #2, and BF16 output.
 
 100% CUDA Graph capture/replay safe (zero CPU sync) and shares the exact unified non-interleaved
 `[gate; up]` MXFP4 weight + `SWIZZLE_32_4_4` scale layout with `mxfp4_moe_decode` and

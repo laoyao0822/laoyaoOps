@@ -3,9 +3,9 @@
 Covers:
 1. Single-GPU (`EP=1`, pytest-runnable):
    - Numerical parity against `mxfp4_moe_decode` and `latent_moe_routed_ref` across
-     `kBlockN` in `{16, 32, 64, 96, 112}`, `SiTU` (with/without `linear_beta`) & `SiLU`,
-     `int32`/`int64` `topk_ids`, `fp32`/`bf16` `topk_weights`, `is_padding`, `residual`,
-     `routed_scaling_factor`, `T=0`, all-miss, and multi-layer ping-pong reuse.
+     `kBlockN` in `{16, 32, 64, 128, 192}` (1-SM Decode & 2-SM Prefill), `SiTU` (with/without
+     `linear_beta`) & `SiLU`, `int32`/`int64` `topk_ids`, `fp32`/`bf16` `topk_weights`,
+     `is_padding`, `residual`, `routed_scaling_factor`, `T=0`, all-miss, and multi-layer reuse.
    - CUDA Graph capture + multi-replay with mutated inputs (GPU-resident generation).
    - Fail-fast contract checks and zero `cutlass` runtime import.
 2. Multi-GPU NVLink EP2/EP4/EP8 (`torchrun --nproc_per_node=8 tests/test_mxfp4_mega_moe.py --distributed`):
@@ -58,7 +58,7 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
     dev = torch.device("cuda")
     e_local, h, inter, top_k = 16, 512, 256, 4
     w13_q, w13_sf, w2_q, w2_sf = _make_weights(e_local, h, inter, dev, seed=101)
-    # Test all kBlockN regimes (16, 32, 64, 96, 112) + SiTU (with/without linear_beta) & SiLU + 16-CTA partitioned routing
+    # Test all kBlockN regimes (1-SM: 16, 32; 2-SM: 64, 128, 192) + SiTU/SiLU + 16-CTA partitioned routing
     symm_buf = ops.create_mxfp4_mega_moe_buffer(
         None,
         max_num_tokens=2200,
@@ -74,8 +74,11 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
         (12, "situ", 4.0, 25.0, torch.int64, torch.bfloat16, 16, True, True, 2.446),
         (48, "situ", 4.0, None, torch.int32, torch.float32, 32, True, False, 1.5),
         (96, "silu", 4.0, None, torch.int64, torch.float32, 64, False, True, 1.0),
-        (160, "situ", 4.0, 25.0, torch.int32, torch.bfloat16, 96, True, True, 0.75),
-        (2176, "situ", 4.0, 25.0, torch.int32, torch.float32, 112, True, True, 1.25),
+        (160, "situ", 4.0, 25.0, torch.int32, torch.bfloat16, 64, True, True, 0.75),
+        (512, "situ", 4.0, 25.0, torch.int32, torch.float32, 128, True, True, 1.0),
+        (680, "silu", 4.0, None, torch.int64, torch.bfloat16, 128, False, True, 0.85),
+        (720, "situ", 4.0, 25.0, torch.int32, torch.float32, 192, True, True, 1.25),
+        (2176, "situ", 4.0, 25.0, torch.int32, torch.float32, 192, True, True, 1.25),
     ]
     for t, act, beta, lb, id_dt, w_dt, bn, use_pad, use_res, scale in cases:
         x = torch.randn((t, h), dtype=torch.bfloat16, device=dev) * 0.5
@@ -178,6 +181,22 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
     )
     assert torch.equal(out_miss, res_miss), "All-miss with residual must equal residual exactly"
 
+    # Non-512-multiple H (tests fallback 128B dispatch & 1-stage SF gather)
+    h_small = 384
+    w13_q_s, w13_sf_s, w2_q_s, w2_sf_s = _make_weights(4, h_small, 128, dev, seed=303)
+    symm_s = ops.create_mxfp4_mega_moe_buffer(
+        None, max_num_tokens=64, hidden_size=h_small, intermediate_size=128, num_local_experts=4, top_k=2, device=dev
+    )
+    xs = torch.randn((32, h_small), dtype=torch.bfloat16, device=dev) * 0.5
+    ids_s = torch.randint(0, 4, (32, 2), dtype=torch.int32, device=dev)
+    w_s = torch.full((32, 2), 0.5, dtype=torch.float32, device=dev)
+    for bn_s in (16, 64):
+        out_s = ops.mxfp4_mega_moe(xs, ids_s, w_s, w13_q_s, w13_sf_s, w2_q_s, w2_sf_s, symm_s, block_n_override=bn_s)
+        dec_s = ops.mxfp4_moe_decode(
+            xs, ids_s, w13_q_s, w13_sf_s, w2_q_s, w2_sf_s, topk_weights=w_s, expert_offset=0, activation="situ", combine=True
+        )
+        assert _cos_sim(out_s, dec_s) > 0.9999 and _rel_l2(out_s, dec_s) < 8e-3, f"H=384 bn={bn_s} parity failed"
+
     # Duplicate expert IDs in a single token (tests cnt > 1 within same expert/v-block!)
     x_dup = torch.randn((4, h), dtype=torch.bfloat16, device=dev) * 0.5
     ids_dup = torch.tensor([[3, 3, 3, 5], [0, 1, 0, 1], [7, 7, 7, 7], [2, -1, 2, -1]], dtype=torch.int32, device=dev)
@@ -270,7 +289,7 @@ def _run_distributed_parity() -> None:
     for use_mc in (True, False):
         symm_buf = ops.create_mxfp4_mega_moe_buffer(
             dist.group.WORLD,
-            max_num_tokens=288,
+            max_num_tokens=640,
             hidden_size=h,
             intermediate_size=inter,
             num_local_experts=e_local,
@@ -279,16 +298,17 @@ def _run_distributed_parity() -> None:
             use_multicast=use_mc,
         )
 
-        # Covers sk2>1 (T=1), Decode (T=4,24,48), Prefill + 16-CTA partitioned routing (T=288, T_recv*K=9216>8192),
-        # and all kBlockN in {16, 32, 64, 96, 112}.
+        # Covers sk2>1 (T=1), 1-SM Decode (16/32), and 2-SM Prefill (64/128/192) + 16-CTA partitioned routing.
         for t_local, act, lb, bn in (
             (1, "situ", 25.0, 16),
             (4, "situ", 25.0, 16),
             (24, "situ", 25.0, 32),
             (48, "silu", None, 32),
             (64, "situ", None, 64),
-            (128, "situ", 25.0, 96),
-            (288, "situ", 25.0, 112),
+            (128, "situ", 25.0, 64),
+            (288, "situ", 25.0, 128),
+            (512, "silu", None, 192),
+            (640, "situ", 25.0, 192),
         ):
             torch.manual_seed(1000 + t_local * 17 + rank)
             x = torch.randn((t_local, h), dtype=torch.bfloat16, device=dev) * 0.5
@@ -496,6 +516,10 @@ def _run_ep8_cold_l2_benchmark() -> None:
     bench_one("v48 medium (actE=60/r)", 48, 480, 0)
     bench_one("v48 random (actE=112/r)", 48, 896, 0)
     bench_one("B=104 (T_loc=78, actE=112/r)", 78, 896, 0)
+    bench_one("B=128 (T_loc=96, hot_448)", 96, 448, 0)
+    bench_one("B=128 (T_loc=96, actE=112/r)", 96, 896, 0)
+    bench_one("B=160 (T_loc=120, actE=112/r)", 120, 896, 0)
+    bench_one("B=256 (T_loc=192, hot_448)", 192, 448, 0)
     bench_one("B=256 (T_loc=192, actE=112/r)", 192, 896, 0)
     # Prefill regimes
     bench_one("Prefill T_loc=256  (T_recv=2048)", 256, 896, 0)

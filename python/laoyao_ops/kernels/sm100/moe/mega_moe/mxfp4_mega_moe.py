@@ -3,9 +3,9 @@
 Provides:
 - `mxfp4_mega_moe_symm_bytes(...)`: exact required byte size of the double-buffered
   NVLink symmetric buffer (`dispatch_x`, `dispatch_sf`, `dispatch_ids`, `dispatch_w`,
-  `combine_buf`, `recv_valid`, `signals`), matching `SymmLayout` in `mxfp4_mega_moe.cu`.
+  `combine_buf`, `signals`), matching `SymmLayout` in `mxfp4_mega_moe.cu`.
 - `mxfp4_mega_moe_workspace_bytes(...)`: exact required byte size of the local
-  scratch `workspace_u8` across `kBlockN` in `{16, 32, 64, 96, 112}`.
+  scratch `workspace_u8` across `kBlockN` in `{16, 32, 64, 128, 192}`.
 - `get_mxfp4_mega_moe_aot_specs()`: returns the 2 `CudaAotSpec` build units
   (`activation="situ"` and `activation="silu"`).
 """
@@ -20,7 +20,7 @@ _CU_PATH = Path(__file__).resolve().with_name("mxfp4_mega_moe.cu")
 _ATOM_BYTES = 512
 _ROUTE_FAST_MAX_E = 1024
 _ROUTE_PART_CTAS = 16
-_ROUTE_PART_THRESH = 8192
+_ROUTE_PART_THRESH = 4096
 _SPLIT_K_MAX_SK = 6
 _SPLIT_K_MAX_W1 = 128
 _SPLIT_K_MAX_TASKS1 = 256
@@ -55,14 +55,13 @@ def mxfp4_mega_moe_symm_bytes(
 
     slot_tokens = ep_size * max_num_tokens
     two_st = 2 * slot_tokens
-    comb_bytes = max(two_st * hidden_size * 2, 2 * max_num_tokens * hidden_size * 4)
+    comb_bytes = 2 * max_num_tokens * hidden_size * 4
     off = 0
     off = _align_up_1024(off + two_st * hidden_size)          # dispatch_x
     off = _align_up_1024(off + two_st * (hidden_size // 32))  # dispatch_sf
     off = _align_up_1024(off + two_st * top_k * 4)            # dispatch_ids
     off = _align_up_1024(off + two_st * top_k * 4)            # dispatch_w
-    off = _align_up_1024(off + comb_bytes)                    # combine_buf (combine_acc fp32 OR recv_bf16)
-    off = _align_up_1024(off + two_st)                        # recv_valid ([2, ep, max_T] uint8)
+    off = _align_up_1024(off + comb_bytes)                    # combine_buf (FP32 Decode / BF16 2-SM Prefill)
     off = _align_up_1024(off + 16 * 8)                        # signals (uint64[16])
     return off
 
@@ -81,6 +80,7 @@ def _workspace_bytes_for_block_n(
         return 1024
     max_v = min(slots, num_local_experts) + (slots // block_n)
     act_sf_atoms = inter_size // 128
+    sfb_atoms = 2 if block_n > 128 else 1
     fc1_tiles = (inter_size // 64) if fused64 else act_sf_atoms
     h_tiles = hidden_size // 128
     act_rows = slots + block_n
@@ -101,12 +101,9 @@ def _workspace_bytes_for_block_n(
     off = _align_up_256(off + counter_words * 4)
     off = _align_up_256(off + max_v * 8)
     off = _align_up_256(off + (slots + 4) * 4)  # row_tokens
-    if block_n < 64:
-        off = _align_up_256(off + (slots + 4) * 4)  # row_dst
-        off = _align_up_256(off + (slots + 4) * 4)  # row_weight
-    else:
-        off = _align_up_256(off + (slots + 4) * 4)  # out_token_map
-    off = _align_up_256(off + max_v * act_sf_atoms * _ATOM_BYTES)
+    off = _align_up_256(off + (slots + 4) * 4)  # row_dst
+    off = _align_up_256(off + (slots + 4) * 4)  # row_weight
+    off = _align_up_256(off + max_v * act_sf_atoms * sfb_atoms * _ATOM_BYTES)
     off = _align_up_256(off + act_rows * inter_size)
     if max_sk1_slots > 0:
         off = _align_up_256(off + max_sk1_slots * block_n * 128 * 4)
@@ -119,8 +116,7 @@ def _workspace_bytes_for_block_n(
     if block_n >= 64:
         off = _align_up_1024(off)
         off = _align_up_256(off + act_rows * hidden_size)
-        off = _align_up_256(off + max_v * h_tiles * _ATOM_BYTES)
-        off = _align_up_256(off + slots * hidden_size * 2)  # out_slots bf16
+        off = _align_up_256(off + max_v * h_tiles * sfb_atoms * _ATOM_BYTES)
     return off + 1024
 
 
@@ -139,8 +135,8 @@ def mxfp4_mega_moe_workspace_bytes(
         _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 16, fused64),
         _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 32, False),
         _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 64, False),
-        _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 96, False),
-        _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 112, False),
+        _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 128, False),
+        _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 192, False),
     )
 
 
@@ -155,7 +151,7 @@ def get_mxfp4_mega_moe_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_MOE_ACTIVATION_SITU=1",),
             description=(
                 "Blackwell SM100/SM103 fused NVLink EP + Swap-AB tcgen05 MXFP4xMXFP8 MegaMoE "
-                "(Decode single-launch + Prefill 8-CTA/SM NVSwitch SHARP multimem.ld_reduce, SiTU)"
+                "(1-SM single-launch Decode + 2-SM cta_group::2 PDL Prefill with overlapped red.v4.bf16x2, SiTU)"
             ),
         ),
         CudaAotSpec(
@@ -165,7 +161,7 @@ def get_mxfp4_mega_moe_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_MOE_ACTIVATION_SITU=0",),
             description=(
                 "Blackwell SM100/SM103 fused NVLink EP + Swap-AB tcgen05 MXFP4xMXFP8 MegaMoE "
-                "(Decode single-launch + Prefill 8-CTA/SM NVSwitch SHARP multimem.ld_reduce, SiLU)"
+                "(1-SM single-launch Decode + 2-SM cta_group::2 PDL Prefill with overlapped red.v4.bf16x2, SiLU)"
             ),
         ),
     ]
