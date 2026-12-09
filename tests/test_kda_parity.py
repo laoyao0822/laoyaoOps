@@ -20,6 +20,14 @@ Covers:
   * `Q in {2, 4, 5, 6, 8}`, slot-0 padding sink (NaN untouched, active slot-0 output rows zeroed),
   * exact parity with `index_select -> unindexed verify -> index_copy_`,
   * CUDA Graph capture & mutated replay, fail-fast contract checks.
+- `kda_chunk_prefill` on-chip fused `f_b_proj` (`raw_g=None, f_a, f_b_weight`):
+  * exact parity vs unfused `F.linear(f_a, f_b_weight) -> kda_chunk_prefill` AND PyTorch `kda_chunk_prefill_ref`,
+  * single-seq (both direct & long segmented-scan path `T=1400 > 18*64`), varlen packed `cu_seqlens`
+    with non-multiple-of-64 lengths,
+  * contiguous 16B-aligned TMA `f_a` and unaligned row-strided `f_a`,
+  * bounded (`-5.0`) and unbounded (`None`) gates, FP32 and BF16 `ssm_state`,
+  * with/without `initial_state`, COW, slot-0 NaN sink, mid-chunk & boundary prefix checkpoints,
+  * CUDA Graph capture & mutated replay (both direct and segmented-scan paths).
 """
 
 from __future__ import annotations
@@ -782,6 +790,178 @@ def test_recoverssm_verify_token_indx_cuda_graph_and_fail_fast() -> None:
     print("[PASS] test_recoverssm_verify_token_indx_cuda_graph_and_fail_fast")
 
 
+# ---------------------------------------------------------------------------
+# kda_chunk_prefill fused on-chip f_b_proj parity & CUDA Graph
+# ---------------------------------------------------------------------------
+
+
+def test_chunk_prefill_fused_fb_proj_parity() -> None:
+    """Verify fused on-chip `f_b_proj` parity vs unfused `f_b_proj -> kda_chunk_prefill` and PyTorch ref."""
+    torch.manual_seed(1070)
+    dev = torch.device("cuda")
+    h = 12
+
+    cases = [
+        # (seqlens, state_dtype, lower_bound, unaligned_fa, use_init, use_ckpt)
+        ([193], torch.float32, -5.0, False, False, True),                                  # single-seq non-mul64 cold
+        ([193], torch.bfloat16, None, True, True, True),                                   # single-seq unbounded unaligned
+        ([1400], torch.float32, -5.0, False, True, True),                                  # single-seq long segmented-scan!
+        ([1400], torch.bfloat16, -5.0, True, False, True),                                 # segmented-scan BF16 unaligned!
+        ([0, 1, 13, 31, 63, 64, 65, 127, 128, 129, 257], torch.float32, -5.0, False, True, True),   # varlen aligned
+        ([0, 1, 13, 31, 63, 64, 65, 127, 128, 129, 257], torch.float32, None, True, True, True),    # varlen unbounded unaligned
+        ([0, 1, 13, 31, 63, 64, 65, 127, 128, 129, 257], torch.bfloat16, -5.0, True, True, False),  # varlen BF16 no ckpt
+    ]
+
+    for seqlens, state_dtype, lb, unaligned_fa, use_init, use_ckpt in cases:
+        cu = torch.tensor([0] + [sum(seqlens[: i + 1]) for i in range(len(seqlens))], dtype=torch.int32, device=dev)
+        t_total = int(cu[-1].item())
+        n_seqs = len(seqlens)
+
+        q = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev) * 0.5
+        k = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev) * 0.5
+        v = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev) * 0.5
+        if unaligned_fa:
+            fa_buf = torch.randn((t_total, 128 + 13), dtype=torch.bfloat16, device=dev) * 0.4
+            f_a = fa_buf[:, 3:131]  # odd offset AND odd row stride -> non-TMA path
+        else:
+            f_a = torch.randn((t_total, 128), dtype=torch.bfloat16, device=dev) * 0.4
+        f_b_w = torch.randn((h * 128, 128), dtype=torch.bfloat16, device=dev) * (128 ** -0.5)
+        raw_g = torch.nn.functional.linear(f_a, f_b_w).view(t_total, h, 128).contiguous()
+        raw_beta = torch.randn((t_total, h), dtype=torch.bfloat16, device=dev)
+        a_log = torch.randn((h,), dtype=torch.float32, device=dev) * 0.5 - 1.0
+        dt_bias = torch.randn((h, 128), dtype=torch.float32, device=dev) * 0.2
+
+        num_slots = 3 * n_seqs + 4
+        ssm_f = _make_ssm_state(num_slots, h, state_dtype, dev)
+        ssm_u = ssm_f.clone()
+        ssm_r = ssm_f.clone()
+
+        in_idx = torch.arange(1, n_seqs + 1, dtype=torch.int32, device=dev) if use_init else torch.zeros((n_seqs,), dtype=torch.int32, device=dev)
+        out_idx = torch.arange(n_seqs + 1, 2 * n_seqs + 1, dtype=torch.int32, device=dev)
+        has_init = torch.ones((n_seqs,), dtype=torch.bool, device=dev)
+        if n_seqs >= 4:
+            out_idx[2] = 0        # slot-0 sink (no output state write)
+            if use_init:
+                in_idx[1] = 0     # cold start
+                has_init[3] = False
+        cow_snaps = {int(s.item()): ssm_f[int(s.item())].clone() for s in in_idx if int(s.item()) > 0}
+
+        ckpt_off = None
+        ckpt_idx = None
+        if use_ckpt:
+            offs = []
+            for sl in seqlens:
+                if sl >= 160:
+                    offs.append(80)   # mid-chunk checkpoint in chunk 1
+                elif sl >= 64:
+                    offs.append(64)   # exact chunk boundary
+                elif sl >= 16:
+                    offs.append(16)   # mid-chunk checkpoint in chunk 0
+                else:
+                    offs.append(0)
+            ckpt_off = torch.tensor(offs, dtype=torch.int32, device=dev)
+            ckpt_idx = torch.arange(2 * n_seqs + 1, 3 * n_seqs + 1, dtype=torch.int32, device=dev)
+
+        o_fused = ops.kda_chunk_prefill(
+            q, k, v, None, raw_beta, a_log, dt_bias, ssm_f, cu, out_idx,
+            f_a=f_a, f_b_weight=f_b_w,
+            in_state_indices=in_idx, has_initial_state=has_init, lower_bound=lb,
+            checkpoint_offsets=ckpt_off, checkpoint_state_indices=ckpt_idx,
+        )
+        o_unfused = ops.kda_chunk_prefill(
+            q, k, v, raw_g, raw_beta, a_log, dt_bias, ssm_u, cu, out_idx,
+            in_state_indices=in_idx, has_initial_state=has_init, lower_bound=lb,
+            checkpoint_offsets=ckpt_off, checkpoint_state_indices=ckpt_idx,
+        )
+        o_ref = kda_chunk_prefill_ref(
+            q, k, v, None, raw_beta, a_log, dt_bias, ssm_r, cu, out_idx,
+            f_a=f_a, f_b_weight=f_b_w,
+            in_state_indices=in_idx, has_initial_state=has_init, lower_bound=lb,
+            checkpoint_offsets=ckpt_off, checkpoint_state_indices=ckpt_idx,
+        )
+
+        tag = f"prefill_fb(N={n_seqs},T={t_total},{state_dtype},lb={lb},unal={unaligned_fa},init={use_init},ckpt={use_ckpt})"
+        tol_ref = 1.5e-2 if state_dtype == torch.float32 else 3.0e-2
+        assert _cos_sim(o_fused, o_unfused) > 0.9998, f"{tag}: fused vs unfused cos={_cos_sim(o_fused, o_unfused)}"
+        assert _rel_l2(o_fused, o_unfused) < 8e-3, f"{tag}: fused vs unfused rel_l2={_rel_l2(o_fused, o_unfused)}"
+        assert _cos_sim(o_fused, o_ref) > 0.9995, f"{tag}: fused vs ref cos={_cos_sim(o_fused, o_ref)}"
+        assert _rel_l2(o_fused, o_ref) < tol_ref, f"{tag}: fused vs ref rel_l2={_rel_l2(o_fused, o_ref)}"
+        assert _rel_l2(ssm_f[1:], ssm_u[1:]) < 5e-3, f"{tag}: ssm fused vs unfused rel_l2={_rel_l2(ssm_f[1:], ssm_u[1:])}"
+        assert _rel_l2(ssm_f[1:], ssm_r[1:]) < tol_ref, f"{tag}: ssm fused vs ref rel_l2={_rel_l2(ssm_f[1:], ssm_r[1:])}"
+        _assert_slot0_nan_untouched(ssm_f, tag)
+        for slot, snap in cow_snaps.items():
+            assert torch.equal(ssm_f[slot], snap), f"{tag}: COW source slot {slot} mutated!"
+
+    print("[PASS] test_chunk_prefill_fused_fb_proj_parity")
+
+
+def test_chunk_prefill_fused_fb_proj_cuda_graph() -> None:
+    """CUDA Graph capture + mutated replay of fused `f_b_proj` `kda_chunk_prefill` (direct & segmented-scan)."""
+    torch.manual_seed(1071)
+    dev = torch.device("cuda")
+    h = 12
+
+    for t_total, seqlens, state_dtype, unaligned_fa in (
+        (195, [65, 130], torch.float32, False),       # direct path, varlen non-mul64, FP32, aligned TMA
+        (1280, [1280], torch.bfloat16, True),         # segmented-scan path (20 chunks >= 18), BF16, unaligned strided f_a
+    ):
+        cu = torch.tensor([0] + [sum(seqlens[: i + 1]) for i in range(len(seqlens))], dtype=torch.int32, device=dev)
+        n_seqs = len(seqlens)
+        q = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev) * 0.4
+        k = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev) * 0.4
+        v = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev) * 0.4
+        if unaligned_fa:
+            fa_buf = torch.randn((t_total, 128 + 11), dtype=torch.bfloat16, device=dev) * 0.4
+            f_a = fa_buf[:, 5:133]
+        else:
+            f_a = torch.randn((t_total, 128), dtype=torch.bfloat16, device=dev) * 0.4
+        f_b_w = torch.randn((h * 128, 128), dtype=torch.bfloat16, device=dev) * (128 ** -0.5)
+        raw_beta = torch.randn((t_total, h), dtype=torch.bfloat16, device=dev)
+        a_log = torch.randn((h,), dtype=torch.float32, device=dev) * 0.5 - 1.0
+        dt_bias = torch.randn((h, 128), dtype=torch.float32, device=dev) * 0.2
+        in_idx = torch.arange(1, n_seqs + 1, dtype=torch.int32, device=dev)
+        out_idx = torch.arange(n_seqs + 1, 2 * n_seqs + 1, dtype=torch.int32, device=dev)
+        ckpt_off = torch.full((n_seqs,), 48, dtype=torch.int32, device=dev)
+        ckpt_idx = torch.arange(2 * n_seqs + 1, 3 * n_seqs + 1, dtype=torch.int32, device=dev)
+        ssm = _make_ssm_state(3 * n_seqs + 4, h, state_dtype, dev)
+        out = torch.empty((t_total, h, 128), dtype=torch.bfloat16, device=dev)
+
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            ops.kda_chunk_prefill(
+                q, k, v, None, raw_beta, a_log, dt_bias, ssm, cu, out_idx,
+                f_a=f_a, f_b_weight=f_b_w, in_state_indices=in_idx,
+                checkpoint_offsets=ckpt_off, checkpoint_state_indices=ckpt_idx, out=out,
+            )
+        torch.cuda.current_stream().wait_stream(s)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            ops.kda_chunk_prefill(
+                q, k, v, None, raw_beta, a_log, dt_bias, ssm, cu, out_idx,
+                f_a=f_a, f_b_weight=f_b_w, in_state_indices=in_idx,
+                checkpoint_offsets=ckpt_off, checkpoint_state_indices=ckpt_idx, out=out,
+            )
+
+        q.copy_(torch.randn_like(q) * 0.4)
+        f_a.copy_(torch.randn_like(f_a) * 0.4)
+        ssm_eager = ssm.clone()
+        g.replay()
+        torch.cuda.synchronize()
+
+        out_eager = ops.kda_chunk_prefill(
+            q, k, v, None, raw_beta, a_log, dt_bias, ssm_eager, cu, out_idx,
+            f_a=f_a, f_b_weight=f_b_w, in_state_indices=in_idx,
+            checkpoint_offsets=ckpt_off, checkpoint_state_indices=ckpt_idx,
+        )
+        assert torch.equal(out, out_eager), f"fused prefill graph out mismatch (T={t_total},{state_dtype})"
+        assert torch.equal(ssm[1:], ssm_eager[1:]), f"fused prefill graph ssm mismatch (T={t_total},{state_dtype})"
+        _assert_slot0_nan_untouched(ssm, f"fused prefill graph T={t_total}")
+
+    print("[PASS] test_chunk_prefill_fused_fb_proj_cuda_graph")
+
+
 def main() -> None:
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported at runtime"
     test_conv1d_prefill_checkpoint_boundaries()
@@ -790,6 +970,8 @@ def main() -> None:
     test_recoverssm_verify_token_indx_scattered_subset()
     test_recoverssm_verify_token_indx_dp_trailing_zero_fill()
     test_recoverssm_verify_token_indx_cuda_graph_and_fail_fast()
+    test_chunk_prefill_fused_fb_proj_parity()
+    test_chunk_prefill_fused_fb_proj_cuda_graph()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
     print("ALL KDA PARITY TESTS PASSED!")
 

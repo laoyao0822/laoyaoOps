@@ -177,7 +177,7 @@ def kda_chunk_prefill_ref(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    raw_g: torch.Tensor,
+    raw_g: Optional[torch.Tensor],
     raw_beta: torch.Tensor,
     a_log: torch.Tensor,
     dt_bias: torch.Tensor,
@@ -185,6 +185,8 @@ def kda_chunk_prefill_ref(
     cu_seqlens: torch.Tensor,
     out_state_indices: torch.Tensor,
     *,
+    f_a: Optional[torch.Tensor] = None,
+    f_b_weight: Optional[torch.Tensor] = None,
     in_state_indices: Optional[torch.Tensor] = None,
     has_initial_state: Optional[torch.Tensor] = None,
     lower_bound: Optional[float] = -5.0,
@@ -195,12 +197,14 @@ def kda_chunk_prefill_ref(
     """Reference exact FP32 step-by-step KDA prefill recurrence (ground truth for Chunkwise WY).
 
     Args:
-        q, k, v, raw_g: `[T, H, 128]` BF16 (raw pre-L2norm `q, k` and raw pre-gate `raw_g`).
+        q, k, v: `[T, H, 128]` BF16 (raw pre-L2norm `q, k`).
+        raw_g: Optional `[T, H, 128]` BF16 raw pre-gate input (mutually exclusive with `f_a` + `f_b_weight`).
         raw_beta: `[T, H]` BF16 (raw pre-sigmoid logits).
         a_log: `[H]` FP32; `dt_bias`: `[H, 128]` (or `[H*128]`) FP32.
         ssm_state: `[num_slots, H, 128, 128]` (`V=128, K=128`), FP32 or BF16.
         cu_seqlens: `[N + 1]` int32.
         out_state_indices: `[N]` int32 (`<= 0` skips final state write).
+        f_a: Optional `[T, 128]` BF16; `f_b_weight`: Optional `[H * 128, 128]` BF16.
         in_state_indices: Optional `[N]` int32 (defaults to `out_state_indices`; `<= 0` -> zero init).
         has_initial_state: Optional `[N]` bool mask (`False` -> zero init).
         lower_bound: `-5.0` (bounded K3 gate) or `None` (unbounded softplus).
@@ -213,11 +217,21 @@ def kda_chunk_prefill_ref(
     """
     t_total, h, d = q.shape
     assert d == KDA_HEAD_DIM
+    has_raw_g = raw_g is not None
+    has_fb = (f_a is not None) or (f_b_weight is not None)
+    if has_raw_g == has_fb:
+        raise ValueError("kda_chunk_prefill_ref: specify exactly one of `raw_g` OR `(f_a, f_b_weight)`")
+    if raw_g is None:
+        if f_a is None or f_b_weight is None:
+            raise ValueError("kda_chunk_prefill_ref: both f_a and f_b_weight are required when raw_g is None")
+        g_in = (f_a.float() @ f_b_weight.float().t()).to(torch.bfloat16).view(t_total, h, d)
+    else:
+        g_in = raw_g
     sc = (d ** -0.5) if scale is None else float(scale)
     out = torch.zeros((t_total, h, d), dtype=q.dtype, device=q.device)
     n_seqs = cu_seqlens.numel() - 1
 
-    g_all = kda_gate_ref(raw_g, a_log, dt_bias, lower_bound=lower_bound)  # [T, H, D] fp32
+    g_all = kda_gate_ref(g_in, a_log, dt_bias, lower_bound=lower_bound)  # [T, H, D] fp32
     beta_all = torch.sigmoid(raw_beta.float())  # [T, H] fp32
 
     for i in range(n_seqs):

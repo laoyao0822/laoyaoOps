@@ -216,11 +216,61 @@ def test_kda_chunk_prefill() -> None:
                 err = _rel_l2(ssm[slot], ssm_ref[slot])
                 assert err < tol, f"chunk_prefill {state_dtype}/{lb} slot {slot} rel_l2={err}"
 
-    # T == 0 zero-length COW & cold-start state maintenance
+            # Fused on-chip f_b_proj mode (raw_g=None, f_a + f_b_weight) vs unfused & ref
+            f_a = torch.randn((t_total, 128), dtype=torch.bfloat16, device=dev) * 0.4
+            f_b_w = torch.randn((h * 128, 128), dtype=torch.bfloat16, device=dev) * (128 ** -0.5)
+            raw_g_fb = torch.nn.functional.linear(f_a, f_b_w).view(t_total, h, 128).contiguous()
+            ssm_fb = _make_ssm_state(30, h, state_dtype, dev)
+            ssm_fb_unfused = ssm_fb.clone()
+            ssm_fb_ref = ssm_fb.clone()
+            cow_snap_fb = ssm_fb[4].clone()
+
+            out_fb = ops.kda_chunk_prefill(
+                q, k, v, None, raw_beta, a_log, dt_arg, ssm_fb, cu, out_idx,
+                f_a=f_a,
+                f_b_weight=f_b_w,
+                in_state_indices=in_idx,
+                has_initial_state=has_init,
+                lower_bound=lb,
+                checkpoint_offsets=ckpt_off,
+                checkpoint_state_indices=ckpt_idx,
+            )
+            out_fb_unfused = ops.kda_chunk_prefill(
+                q, k, v, raw_g_fb, raw_beta, a_log, dt_arg, ssm_fb_unfused, cu, out_idx,
+                in_state_indices=in_idx,
+                has_initial_state=has_init,
+                lower_bound=lb,
+                checkpoint_offsets=ckpt_off,
+                checkpoint_state_indices=ckpt_idx,
+            )
+            ref_fb = kda_chunk_prefill_ref(
+                q, k, v, None, raw_beta, a_log, dt_bias, ssm_fb_ref, cu, out_idx,
+                f_a=f_a,
+                f_b_weight=f_b_w,
+                in_state_indices=in_idx,
+                has_initial_state=has_init,
+                lower_bound=lb,
+                checkpoint_offsets=ckpt_off,
+                checkpoint_state_indices=ckpt_idx,
+            )
+            assert _cos_sim(out_fb, out_fb_unfused) > 0.9998, f"fused vs unfused {state_dtype}/{lb} cos={_cos_sim(out_fb, out_fb_unfused)}"
+            assert _rel_l2(out_fb, out_fb_unfused) < 8e-3, f"fused vs unfused {state_dtype}/{lb} rel_l2={_rel_l2(out_fb, out_fb_unfused)}"
+            assert _cos_sim(out_fb, ref_fb) > 0.9995, f"fused vs ref {state_dtype}/{lb} cos={_cos_sim(out_fb, ref_fb)}"
+            assert _rel_l2(out_fb, ref_fb) < tol, f"fused vs ref {state_dtype}/{lb} rel_l2={_rel_l2(out_fb, ref_fb)}"
+            assert torch.equal(ssm_fb[4], cow_snap_fb), "fused chunk_prefill mutated read-only COW source"
+            _assert_slot0_nan_untouched(ssm_fb, f"fused chunk_prefill {state_dtype}/{lb}")
+            for slot in (9, 10, 11, 12, 5, 13, 14, 15, 20, 21, 22, 23, 24, 25):
+                assert _rel_l2(ssm_fb[slot], ssm_fb_unfused[slot]) < 5e-3
+                assert _rel_l2(ssm_fb[slot], ssm_fb_ref[slot]) < tol
+
+    # T == 0 zero-length COW & cold-start state maintenance (both raw_g & fused f_b_proj)
     ssm0 = _make_ssm_state(8, 4, torch.float32, dev)
     ssm0_ref = ssm0.clone()
+    ssm0_fb = ssm0.clone()
     q0 = torch.empty((0, 4, 128), dtype=torch.bfloat16, device=dev)
     b0 = torch.empty((0, 4), dtype=torch.bfloat16, device=dev)
+    fa0 = torch.empty((0, 128), dtype=torch.bfloat16, device=dev)
+    fbw0 = torch.randn((4 * 128, 128), dtype=torch.bfloat16, device=dev)
     cu0 = torch.zeros((4,), dtype=torch.int32, device=dev)
     in0 = torch.tensor([1, 2, 0], dtype=torch.int32, device=dev)
     out0 = torch.tensor([3, 0, 4], dtype=torch.int32, device=dev)
@@ -229,10 +279,15 @@ def test_kda_chunk_prefill() -> None:
         q0, q0, q0, q0, b0, torch.zeros((4,), device=dev), torch.zeros((4, 128), device=dev),
         ssm0, cu0, out0, in_state_indices=in0, has_initial_state=has0,
     )
-    assert o0.shape == (0, 4, 128)
-    assert torch.equal(ssm0[3], ssm0_ref[1])
-    assert (ssm0[4] == 0).all()
+    o0_fb = ops.kda_chunk_prefill(
+        q0, q0, q0, None, b0, torch.zeros((4,), device=dev), torch.zeros((4, 128), device=dev),
+        ssm0_fb, cu0, out0, f_a=fa0, f_b_weight=fbw0, in_state_indices=in0, has_initial_state=has0,
+    )
+    assert o0.shape == (0, 4, 128) and o0_fb.shape == (0, 4, 128)
+    assert torch.equal(ssm0[3], ssm0_ref[1]) and torch.equal(ssm0_fb[3], ssm0_ref[1])
+    assert (ssm0[4] == 0).all() and (ssm0_fb[4] == 0).all()
     _assert_slot0_nan_untouched(ssm0, "chunk_prefill T=0")
+    _assert_slot0_nan_untouched(ssm0_fb, "chunk_prefill T=0 fused")
 
     # H == 1 with padded dim-1 stride on ssm_state (regression for P1-1)
     ssm_h1 = torch.zeros((4, 2, 128, 128), dtype=torch.float32, device=dev)[:, :1, :, :]
@@ -264,6 +319,62 @@ def test_kda_chunk_prefill() -> None:
             ssm0, cu0, out0, lower_bound=1.0,
         ),
         "positive lower_bound",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: ops.kda_chunk_prefill(
+            q0, q0, q0, q0, b0, torch.zeros((4,), device=dev), torch.zeros((4, 128), device=dev),
+            ssm0, cu0, out0, f_a=fa0, f_b_weight=fbw0,
+        ),
+        "both raw_g and (f_a, f_b_weight)",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: ops.kda_chunk_prefill(
+            q0, q0, q0, None, b0, torch.zeros((4,), device=dev), torch.zeros((4, 128), device=dev),
+            ssm0, cu0, out0,
+        ),
+        "neither raw_g nor (f_a, f_b_weight)",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: ops.kda_chunk_prefill(
+            q0, q0, q0, None, b0, torch.zeros((4,), device=dev), torch.zeros((4, 128), device=dev),
+            ssm0, cu0, out0, f_a=fa0,
+        ),
+        "only f_a without f_b_weight",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: ops.kda_chunk_prefill(
+            q0, q0, q0, None, b0, torch.zeros((4,), device=dev), torch.zeros((4, 128), device=dev),
+            ssm0, cu0, out0, f_b_weight=fbw0,
+        ),
+        "only f_b_weight without f_a",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: ops.kda_chunk_prefill(
+            q0, q0, q0, None, b0, torch.zeros((4,), device=dev), torch.zeros((4, 128), device=dev),
+            ssm0, cu0, out0, f_a=torch.empty((0, 64), dtype=torch.bfloat16, device=dev), f_b_weight=fbw0,
+        ),
+        "mismatched f_a shape",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: ops.kda_chunk_prefill(
+            q0, q0, q0, None, b0, torch.zeros((4,), device=dev), torch.zeros((4, 128), device=dev),
+            ssm0, cu0, out0, f_a=fa0, f_b_weight=torch.randn((2 * 128, 128), dtype=torch.bfloat16, device=dev),
+        ),
+        "mismatched f_b_weight shape",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: ops.kda_chunk_prefill(
+            q0, q0, q0, None, b0, torch.zeros((4,), device=dev), torch.zeros((4, 128), device=dev),
+            ssm0, cu0, out0, f_a=fa0.float(), f_b_weight=fbw0,
+        ),
+        "wrong f_a dtype",
     )
     print("[PASS] test_kda_chunk_prefill")
 
@@ -877,6 +988,30 @@ def test_kda_cuda_graphs() -> None:
     eq, ek, ev = ops.kda_causal_conv1d_prefill(qkv_p, w_conv, cs_ref, cu_p, out_p, in_state_indices=in_p)
     e_pre = ops.kda_chunk_prefill(eq.view(t_pre, h, 128), ek.view(t_pre, h, 128), ev.view(t_pre, h, 128), rg_p, rb_p, a_log, dt_bias, ss_ref, cu_p, out_p, in_state_indices=in_p)
     assert torch.equal(out_pre, e_pre) and torch.equal(ss_p[3:5], ss_ref[3:5])
+
+    # --- Graph 1b: Fused f_b_proj Prefill CUDA Graph capture + mutated replay ---
+    fa_p = torch.randn((t_pre, 128), dtype=torch.bfloat16, device=dev) * 0.4
+    out_pre_fb = torch.empty((t_pre, h, 128), dtype=torch.bfloat16, device=dev)
+    with torch.cuda.stream(s):
+        ops.kda_causal_conv1d_prefill(qkv_p, w_conv, cs_p, cu_p, out_p, in_state_indices=in_p, out_q=oq_p, out_k=ok_p, out_v=ov_p)
+        ops.kda_chunk_prefill(oq_p.view(t_pre, h, 128), ok_p.view(t_pre, h, 128), ov_p.view(t_pre, h, 128), None, rb_p, a_log, dt_bias, ss_p, cu_p, out_p, f_a=fa_p, f_b_weight=f_b_w, in_state_indices=in_p, out=out_pre_fb)
+    torch.cuda.current_stream().wait_stream(s)
+
+    g_pre_fb = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_pre_fb, stream=s):
+        ops.kda_causal_conv1d_prefill(qkv_p, w_conv, cs_p, cu_p, out_p, in_state_indices=in_p, out_q=oq_p, out_k=ok_p, out_v=ov_p)
+        ops.kda_chunk_prefill(oq_p.view(t_pre, h, 128), ok_p.view(t_pre, h, 128), ov_p.view(t_pre, h, 128), None, rb_p, a_log, dt_bias, ss_p, cu_p, out_p, f_a=fa_p, f_b_weight=f_b_w, in_state_indices=in_p, out=out_pre_fb)
+
+    clear_workspaces()
+    torch.cuda.empty_cache()
+    qkv_p.copy_(torch.randn_like(qkv_p) * 0.4)
+    fa_p.copy_(torch.randn_like(fa_p) * 0.4)
+    cs_ref_fb, ss_ref_fb = cs_p.clone(), ss_p.clone()
+    g_pre_fb.replay()
+    torch.cuda.synchronize()
+    eq_fb, ek_fb, ev_fb = ops.kda_causal_conv1d_prefill(qkv_p, w_conv, cs_ref_fb, cu_p, out_p, in_state_indices=in_p)
+    e_pre_fb = ops.kda_chunk_prefill(eq_fb.view(t_pre, h, 128), ek_fb.view(t_pre, h, 128), ev_fb.view(t_pre, h, 128), None, rb_p, a_log, dt_bias, ss_ref_fb, cu_p, out_p, f_a=fa_p, f_b_weight=f_b_w, in_state_indices=in_p)
+    assert torch.equal(out_pre_fb, e_pre_fb) and torch.equal(ss_p[3:5], ss_ref_fb[3:5])
 
     # --- Graph 2: Decode + RecoverSSM Verify (Deferred) + Commit(table) + StateCopy(table) ---
     b_g = 4

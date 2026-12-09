@@ -73,7 +73,8 @@ def get_kda_chunk_prefill_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_KDA_STATE_BF16=0",),
             description=(
                 "Blackwell SM100/SM103 fused KDA chunkwise prefill (BT=64, BC=16, K=V=128; "
-                "fused L2Norm+gate+cumsum+intra+block-inv + persistent tcgen05 TMEM state; fp32 state)"
+                "optional on-chip f_b_proj + fused L2Norm+gate+cumsum+intra+block-inv + "
+                "persistent tcgen05 TMEM state; fp32 state)"
             ),
         ),
         CudaAotSpec(
@@ -83,7 +84,8 @@ def get_kda_chunk_prefill_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_KDA_STATE_BF16=1",),
             description=(
                 "Blackwell SM100/SM103 fused KDA chunkwise prefill (BT=64, BC=16, K=V=128; "
-                "fused L2Norm+gate+cumsum+intra+block-inv + persistent tcgen05 TMEM state; bf16 state)"
+                "optional on-chip f_b_proj + fused L2Norm+gate+cumsum+intra+block-inv + "
+                "persistent tcgen05 TMEM state; bf16 state)"
             ),
         ),
     ]

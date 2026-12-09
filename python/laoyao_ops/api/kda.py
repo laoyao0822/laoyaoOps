@@ -544,7 +544,7 @@ def kda_chunk_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    raw_g: torch.Tensor,
+    raw_g: Optional[torch.Tensor],
     raw_beta: torch.Tensor,
     a_log: torch.Tensor,
     dt_bias: torch.Tensor,
@@ -552,6 +552,8 @@ def kda_chunk_prefill(
     cu_seqlens: torch.Tensor,
     out_state_indices: torch.Tensor,
     *,
+    f_a: Optional[torch.Tensor] = None,
+    f_b_weight: Optional[torch.Tensor] = None,
     in_state_indices: Optional[torch.Tensor] = None,
     has_initial_state: Optional[torch.Tensor] = None,
     lower_bound: Optional[float] = -5.0,
@@ -562,9 +564,10 @@ def kda_chunk_prefill(
 ) -> torch.Tensor:
     """Fused Blackwell SM103 `tcgen05` Chunkwise WY KDA prefill (`BT=64, BC=16, K=V=128`).
 
-    Fuses Q/K L2Norm, beta sigmoid, KDA gate activation, intra-chunk `A_qk`/`A_kk` + 64x64
-    block inversion, persistent TMEM FP32 state recurrence, dual-slot zero-copy COW, and
-    optional 16-token-aligned prefix checkpoint export.
+    Fuses optional on-chip `f_b_proj` (`raw_g=None` with `f_a` + `f_b_weight`), Q/K L2Norm,
+    beta sigmoid, KDA gate activation, intra-chunk `A_qk`/`A_kk` + 64x64 block inversion,
+    persistent TMEM FP32 state recurrence, dual-slot zero-copy COW, and optional
+    16-token-aligned prefix checkpoint export.
     """
     op = "kda_chunk_prefill"
     if q.ndim != 3 or q.dtype != torch.bfloat16 or not q.is_contiguous() or q.size(2) != _KDA_HEAD_DIM:
@@ -575,9 +578,34 @@ def kda_chunk_prefill(
     t_total, num_heads, _ = q.shape
     if num_heads < 1:
         raise ValueError(f"{op}: num_heads must be >= 1, got {num_heads}")
-    for name, t in (("k", k), ("v", v), ("raw_g", raw_g)):
+    for name, t in (("k", k), ("v", v)):
         if t.shape != (t_total, num_heads, _KDA_HEAD_DIM) or t.dtype != torch.bfloat16 or not t.is_contiguous():
             raise ValueError(f"{op}: {name} must be contiguous bfloat16 ({t_total}, {num_heads}, 128)")
+
+    dev = q.device
+    has_raw_g = raw_g is not None
+    has_fb = (f_a is not None) or (f_b_weight is not None)
+    if has_raw_g == has_fb:
+        raise ValueError(f"{op}: specify exactly one of `raw_g` OR `(f_a, f_b_weight)`")
+    if raw_g is not None:
+        if raw_g.shape != (t_total, num_heads, _KDA_HEAD_DIM) or raw_g.dtype != torch.bfloat16 or not raw_g.is_contiguous():
+            raise ValueError(f"{op}: raw_g must be contiguous bfloat16 ({t_total}, {num_heads}, 128)")
+        raw_g_or_fa, fb_w_arg, fuse_fb = raw_g, _dummy(torch.bfloat16, (1, 1), dev), 0
+    else:
+        if f_a is None or f_b_weight is None:
+            raise ValueError(f"{op}: both f_a and f_b_weight are required when raw_g is None")
+        d_proj = num_heads * _KDA_HEAD_DIM
+        if f_a.ndim != 2 or f_a.shape != (t_total, _KDA_HEAD_DIM) or f_a.dtype != torch.bfloat16 or f_a.stride(1) != 1:
+            raise ValueError(f"{op}: f_a must be bfloat16 ({t_total}, 128) with stride(1)==1")
+        if (
+            f_b_weight.shape != (d_proj, _KDA_HEAD_DIM)
+            or f_b_weight.dtype != torch.bfloat16
+            or not f_b_weight.is_contiguous()
+        ):
+            raise ValueError(f"{op}: f_b_weight must be contiguous bfloat16 ({d_proj}, 128)")
+        _check_align16(op, "f_b_weight", f_b_weight)
+        raw_g_or_fa, fb_w_arg, fuse_fb = f_a, f_b_weight, 1
+
     if raw_beta.shape != (t_total, num_heads) or raw_beta.dtype != torch.bfloat16:
         raise ValueError(f"{op}: raw_beta must be bfloat16 ({t_total}, {num_heads})")
     if a_log.shape != (num_heads,) or a_log.dtype != torch.float32 or not a_log.is_contiguous():
@@ -591,20 +619,20 @@ def kda_chunk_prefill(
     if num_seqs < 1:
         raise ValueError(f"{op}: cu_seqlens must have length >= 2 (N >= 1), got {cu_seqlens.size(0)}")
 
-    dev = q.device
     in_idx = out_state_indices if in_state_indices is None else in_state_indices
     _check_index_1d(op, "out_state_indices", out_state_indices, num_seqs)
     if in_idx is not out_state_indices:
         _check_index_1d(op, "in_state_indices", in_idx, num_seqs)
     _check_same_cuda(
-        op, dev, k, v, raw_g, raw_beta, a_log, dt_bias, ssm_state, cu_seqlens, in_idx, out_state_indices
+        op, dev, k, v, raw_g_or_fa, fb_w_arg, raw_beta, a_log, dt_bias, ssm_state, cu_seqlens, in_idx, out_state_indices
     )
     _check_align16(op, "dt_bias", dt_bias)
     if t_total > 0:
         _check_align16(op, "q", q)
         _check_align16(op, "k", k)
         _check_align16(op, "v", v)
-        _check_align16(op, "raw_g", raw_g)
+        if fuse_fb == 0:
+            _check_align16(op, "raw_g", raw_g_or_fa)
 
     has_init_arg, use_has_init = _check_has_init(op, has_initial_state, num_seqs, dev)
     use_lb, lb_val = _check_lower_bound(op, lower_bound)
@@ -633,7 +661,10 @@ def kda_chunk_prefill(
         if out.device != dev:
             raise ValueError(f"{op}: out must be on {dev}, got {out.device}")
         _check_align16(op, "out", out)
-        _check_non_overlapping(op, [out], [q, k, v, raw_g, raw_beta, ssm_state])
+        inps = [q, k, v, raw_g_or_fa, raw_beta, ssm_state]
+        if fuse_fb != 0:
+            inps.append(fb_w_arg)
+        _check_non_overlapping(op, [out], inps)
         out_t = out
 
     fn = _get_fn(op, state_key, dev)
@@ -644,7 +675,8 @@ def kda_chunk_prefill(
         q,
         k,
         v,
-        raw_g,
+        raw_g_or_fa,
+        fb_w_arg,
         raw_beta,
         a_log,
         dt_bias,
@@ -660,6 +692,7 @@ def kda_chunk_prefill(
         sc,
         lb_val,
         use_lb,
+        fuse_fb,
         use_has_init,
         has_ckpts,
     )
