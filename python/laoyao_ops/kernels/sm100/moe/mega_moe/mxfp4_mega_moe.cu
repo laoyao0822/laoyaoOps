@@ -5,12 +5,12 @@
 //       Phase 1: Partitioned local routing + pre-packed (dst_rank << 24 | dst_tok)
 //       Phase 2: Direct TMA gather4 + dynamic-N tcgen05 FC1 + SiTU/SiLU/MXFP8 -> FC2 with overlapped P2P FP32 combine
 //       Phase 3: fast_sys_barrier #2 + 128-bit vectorized L2-hot FP32 -> BF16 (+ optional residual) output
-//   - Large Decode & Prefill (kBlockN in {64, 128, 192}): 4-kernel PDL-chained 2-SM cooperative pipeline:
-//       1. 4-CTA/SM 512B/warp coalesced OCP MXFP8 quant + NVSwitch Multicast/P2P dispatch + BF16 combine_buf zero
+//   - Large Decode & Prefill (kBlockN in {64, 128, 192, 240}): 4-kernel PDL-chained 2-SM cooperative pipeline:
+//       1. High-occupancy 512B/warp coalesced OCP MXFP8 quant + NVSwitch Multicast/P2P dispatch
 //       2. EP Barrier #1 + 1024-thread/CTA partitioned routing -> vinfo, row_tokens, row_dst, row_weight (PDL -> #3)
-//       3. 4-CTA/SM cached gather -> contiguous x_perm + 16B-coalesced SWIZZLE_32_4_4 x_sf_perm (PDL -> #4 init)
+//       3. High-occupancy 7x-MLP cached gather -> contiguous x_perm + 16B-coalesced SWIZZLE_32_4_4 x_sf_perm (PDL -> #4 init)
 //       4. Persistent 2-SM Cluster (`cta_group::2`, M=256, 8-warp epilogue) FC1/FC2 + overlapped 256B-coalesced
-//          `red.v4.bf16x2` NVLink combine + in-kernel Bar #2 + 128-bit vectorized BF16 output (`mxfp4_mega_moe_2sm.cuh`)
+//          `red.v4.bf16x2` NVLink combine + in-kernel Bar #2 + 4x-MLP BF16 output & zero-on-read combine_buf (`mxfp4_mega_moe_2sm.cuh`)
 //
 // Unified non-interleaved [gate; up] weight layout (100% shared with mxfp4_moe_decode & mxfp4_moe_prefill):
 //   w13_q  : [E_local, 2 * I_local, H / 2]   uint8 packed E2M1FN
@@ -436,14 +436,6 @@ __device__ __forceinline__ uint4 ld_cg_u4(const uint4* addr) {
   uint4 v;
   asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(addr));
-  return v;
-}
-
-__device__ __forceinline__ float4 ld_cg_f4(const float* addr) {
-  float4 v;
-  asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
-               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
                : "l"(addr));
   return v;
 }
@@ -1217,7 +1209,6 @@ enum WarpRole : uint32_t {
 
 #if LAOYAO_SM100_SPECIFIC_ARCH
 
-template <bool kBf16Comb, bool kZeroComb = true>
 __device__ __forceinline__ void exec_phase0_dispatch(
     const MegaMoeParams& p,
     uint32_t slot,
@@ -1413,16 +1404,6 @@ __device__ __forceinline__ void exec_phase0_dispatch(
   }
   for (uint32_t i = (n_zero_v4 << 2) + gtid; i < p.zero_words; i += gstride) {
     p.counters[i] = 0u;
-  }
-  if constexpr (kZeroComb) {
-    constexpr uint64_t kCombElemBytes = kBf16Comb ? 2ull : 4ull;
-    const uint64_t comb_slot_off =
-        p.combine_buf_off + uint64_t(slot) * uint64_t(p.max_T_local) * uint64_t(H) * kCombElemBytes;
-    uint4* comb4 = reinterpret_cast<uint4*>(p.peer_bases[rank] + comb_slot_off);
-    const uint32_t total_comb_v4 = (T_local * H) >> (kBf16Comb ? 3u : 2u);
-    for (uint32_t i = gtid; i < total_comb_v4; i += gstride) {
-      comb4[i] = make_uint4(0u, 0u, 0u, 0u);
-    }
   }
 }
 
@@ -1669,8 +1650,7 @@ __device__ __forceinline__ void exec_phase1_routing(
 // High-Occupancy Pre-Gather Kernels for kBlockN >= 64 (enables 2D TMA x_perm + bulk x_sf_perm!)
 // ---------------------------------------------------------------------------
 
-template <bool kZeroComb>
-__global__ void __launch_bounds__(kNumThreads, 4) mega_dispatch_kernel(const __grid_constant__ MegaMoeParams p) {
+__global__ void __launch_bounds__(kNumThreads, 6) mega_dispatch_kernel(const __grid_constant__ MegaMoeParams p) {
 #if LAOYAO_SM100_SPECIFIC_ARCH
   const uint32_t tid = threadIdx.x;
   const uint32_t gwarp = (blockIdx.x * kNumThreads + tid) >> 5;
@@ -1678,7 +1658,7 @@ __global__ void __launch_bounds__(kNumThreads, 4) mega_dispatch_kernel(const __g
   const uint32_t gtid = blockIdx.x * kNumThreads + tid;
   const uint32_t gstride = gridDim.x * kNumThreads;
   const uint32_t slot = (p.local_state[2] + 1u) & 1u;
-  exec_phase0_dispatch<true, kZeroComb>(p, slot, gwarp, total_warps, gtid, gstride, get_lane_id());
+  exec_phase0_dispatch(p, slot, gwarp, total_warps, gtid, gstride, get_lane_id());
 #else
   (void)p;
   __trap();
@@ -1745,25 +1725,47 @@ __global__ void __launch_bounds__(kNumThreads, 4) mega_gather_x_kernel(const __g
   const uint32_t total_rows = p.counters[p.zero_words + 1u];
   if (total_rows == 0u) return;
 
-  // Cached 16B copy with 4x MLP unrolling: mega_bar1_route_kernel already finished after EP Barrier #1!
+  // 7x/4x-MLP cached 16B copy: H=3584 (224 uint4s = 7x32) finishes an entire row in one 7-load wave!
   const uint32_t vec_cols = H >> 4;
-  for (uint32_t row = gwarp; row < total_rows; row += total_warps) {
-    const uint32_t tok = static_cast<uint32_t>(p.row_tokens[row]);
-    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(disp_x_base + size_t(tok) * H);
-    uint4* __restrict__ dst = reinterpret_cast<uint4*>(p.x_perm + size_t(row) * H);
-    uint32_t c = lane_id;
-    for (; c + 96u < vec_cols; c += 128u) {
-      const uint4 v0 = src[c];
-      const uint4 v1 = src[c + 32u];
-      const uint4 v2 = src[c + 64u];
-      const uint4 v3 = src[c + 96u];
-      dst[c] = v0;
-      dst[c + 32u] = v1;
-      dst[c + 64u] = v2;
-      dst[c + 96u] = v3;
+  if (vec_cols == 224u) {
+    for (uint32_t row = gwarp; row < total_rows; row += total_warps) {
+      const uint32_t tok = static_cast<uint32_t>(p.row_tokens[row]);
+      const uint4* __restrict__ src = reinterpret_cast<const uint4*>(disp_x_base + size_t(tok) * 3584ull);
+      uint4* __restrict__ dst = reinterpret_cast<uint4*>(p.x_perm + size_t(row) * 3584ull);
+      const uint4 v0 = src[lane_id];
+      const uint4 v1 = src[lane_id + 32u];
+      const uint4 v2 = src[lane_id + 64u];
+      const uint4 v3 = src[lane_id + 96u];
+      const uint4 v4 = src[lane_id + 128u];
+      const uint4 v5 = src[lane_id + 160u];
+      const uint4 v6 = src[lane_id + 192u];
+      dst[lane_id] = v0;
+      dst[lane_id + 32u] = v1;
+      dst[lane_id + 64u] = v2;
+      dst[lane_id + 96u] = v3;
+      dst[lane_id + 128u] = v4;
+      dst[lane_id + 160u] = v5;
+      dst[lane_id + 192u] = v6;
     }
-    for (; c < vec_cols; c += 32u) {
-      dst[c] = src[c];
+  } else {
+    for (uint32_t row = gwarp; row < total_rows; row += total_warps) {
+      const uint32_t tok = static_cast<uint32_t>(p.row_tokens[row]);
+      const uint4* __restrict__ src = reinterpret_cast<const uint4*>(disp_x_base + size_t(tok) * H);
+      uint4* __restrict__ dst = reinterpret_cast<uint4*>(p.x_perm + size_t(row) * H);
+      uint32_t c = lane_id;
+      for (; c + 96u < vec_cols; c += 128u) {
+        const uint4 v0 = src[c];
+        const uint4 v1 = src[c + 32u];
+        const uint4 v2 = src[c + 64u];
+        const uint4 v3 = src[c + 96u];
+        dst[c] = v0;
+        dst[c + 32u] = v1;
+        dst[c + 64u] = v2;
+        dst[c + 96u] = v3;
+      }
+      for (; c < vec_cols; c += 32u) {
+        dst[c] = src[c];
+      }
     }
   }
 
@@ -1773,7 +1775,6 @@ __global__ void __launch_bounds__(kNumThreads, 4) mega_gather_x_kernel(const __g
   const uint32_t num_k128 = H >> 7;
   const uint32_t sf_row_stride = H >> 5;
   if ((num_k128 & 3u) == 0u) {
-    // Parallelize across (v, 4-stage group) with coalesced 16B uint4 disp_sf loads!
     const uint32_t num_st4 = num_k128 >> 2;
     const uint32_t total_sf_warps = num_v * num_st4;
     for (uint32_t wi = gwarp; wi < total_sf_warps; wi += total_warps) {
@@ -1782,35 +1783,32 @@ __global__ void __launch_bounds__(kNumThreads, 4) mega_gather_x_kernel(const __g
       const VInfo vi = p.vinfo[v];
       const uint32_t n_tok = vi.count();
       const uint32_t rb = vi.row_base;
-      uint4 qv[kSfbAtoms * 4u];
+      uint8_t* const dst_v =
+          p.x_sf_perm + (size_t(v) * size_t(num_k128) + size_t(st0)) * kSfbStageBytes + lane_id * 16u;
 #pragma unroll
-      for (uint32_t qq = 0u; qq < kSfbAtoms * 4u; ++qq) {
-        if (qq < kQuads) {
-          const uint32_t r = qq * 32u + lane_id;
-          if (r < n_tok) {
-            const uint32_t tok = static_cast<uint32_t>(p.row_tokens[size_t(rb) + r]);
-            qv[qq] = *reinterpret_cast<const uint4*>(disp_sf_base + size_t(tok) * sf_row_stride + size_t(st0) * 4u);
+      for (uint32_t atom = 0u; atom < kSfbAtoms; ++atom) {
+        if (atom == 1u && n_tok <= 128u) break;
+        uint4 qv[4];
+#pragma unroll
+        for (uint32_t lq = 0u; lq < 4u; ++lq) {
+          const uint32_t qq = atom * 4u + lq;
+          if (qq < kQuads) {
+            const uint32_t r = qq * 32u + lane_id;
+            if (r < n_tok) {
+              const uint32_t tok = static_cast<uint32_t>(p.row_tokens[size_t(rb) + r]);
+              qv[lq] = *reinterpret_cast<const uint4*>(disp_sf_base + size_t(tok) * sf_row_stride + size_t(st0) * 4u);
+            } else {
+              qv[lq] = make_uint4(0u, 0u, 0u, 0u);
+            }
           } else {
-            qv[qq] = make_uint4(0u, 0u, 0u, 0u);
+            qv[lq] = make_uint4(0u, 0u, 0u, 0u);
           }
-        } else {
-          qv[qq] = make_uint4(0u, 0u, 0u, 0u);
         }
-      }
-      uint8_t* dst_v = p.x_sf_perm + (size_t(v) * size_t(num_k128) + size_t(st0)) * kSfbStageBytes + lane_id * 16u;
-      *reinterpret_cast<uint4*>(dst_v + size_t(0) * kSfbStageBytes) = make_uint4(qv[0].x, qv[1].x, qv[2].x, qv[3].x);
-      *reinterpret_cast<uint4*>(dst_v + size_t(1) * kSfbStageBytes) = make_uint4(qv[0].y, qv[1].y, qv[2].y, qv[3].y);
-      *reinterpret_cast<uint4*>(dst_v + size_t(2) * kSfbStageBytes) = make_uint4(qv[0].z, qv[1].z, qv[2].z, qv[3].z);
-      *reinterpret_cast<uint4*>(dst_v + size_t(3) * kSfbStageBytes) = make_uint4(qv[0].w, qv[1].w, qv[2].w, qv[3].w);
-      if constexpr (kSfbAtoms == 2u) {
-        *reinterpret_cast<uint4*>(dst_v + size_t(0) * kSfbStageBytes + kAtomBytes) =
-            make_uint4(qv[4].x, qv[5].x, qv[6].x, qv[7].x);
-        *reinterpret_cast<uint4*>(dst_v + size_t(1) * kSfbStageBytes + kAtomBytes) =
-            make_uint4(qv[4].y, qv[5].y, qv[6].y, qv[7].y);
-        *reinterpret_cast<uint4*>(dst_v + size_t(2) * kSfbStageBytes + kAtomBytes) =
-            make_uint4(qv[4].z, qv[5].z, qv[6].z, qv[7].z);
-        *reinterpret_cast<uint4*>(dst_v + size_t(3) * kSfbStageBytes + kAtomBytes) =
-            make_uint4(qv[4].w, qv[5].w, qv[6].w, qv[7].w);
+        uint8_t* const dst_a = dst_v + size_t(atom) * kAtomBytes;
+        *reinterpret_cast<uint4*>(dst_a + size_t(0) * kSfbStageBytes) = make_uint4(qv[0].x, qv[1].x, qv[2].x, qv[3].x);
+        *reinterpret_cast<uint4*>(dst_a + size_t(1) * kSfbStageBytes) = make_uint4(qv[0].y, qv[1].y, qv[2].y, qv[3].y);
+        *reinterpret_cast<uint4*>(dst_a + size_t(2) * kSfbStageBytes) = make_uint4(qv[0].z, qv[1].z, qv[2].z, qv[3].z);
+        *reinterpret_cast<uint4*>(dst_a + size_t(3) * kSfbStageBytes) = make_uint4(qv[0].w, qv[1].w, qv[2].w, qv[3].w);
       }
     }
   } else {
@@ -1818,44 +1816,28 @@ __global__ void __launch_bounds__(kNumThreads, 4) mega_gather_x_kernel(const __g
       const VInfo vi = p.vinfo[v];
       const uint32_t n_tok = vi.count();
       const uint32_t rb = vi.row_base;
-      bool valid_q[kQuads];
-      const uint32_t* sf_src_q[kQuads];
+      uint8_t* const dst_v = p.x_sf_perm + size_t(v) * size_t(num_k128) * kSfbStageBytes + lane_id * 16u;
 #pragma unroll
-      for (uint32_t qq = 0u; qq < kQuads; ++qq) {
-        const uint32_t r = qq * 32u + lane_id;
-        valid_q[qq] = (r < n_tok);
-        const uint32_t tok = valid_q[qq] ? static_cast<uint32_t>(p.row_tokens[size_t(rb) + r]) : 0u;
-        sf_src_q[qq] = reinterpret_cast<const uint32_t*>(disp_sf_base + size_t(tok) * sf_row_stride);
-      }
-      uint8_t* dst_v = p.x_sf_perm + size_t(v) * size_t(num_k128) * kSfbStageBytes + lane_id * 16u;
-      for (uint32_t st = 0u; st < num_k128; ++st) {
-        uint4 sfb_vec0 = make_uint4(0u, 0u, 0u, 0u);
-        if (valid_q[0]) sfb_vec0.x = sf_src_q[0][st];
-        if constexpr (kQuads >= 2u) {
-          if (valid_q[1]) sfb_vec0.y = sf_src_q[1][st];
+      for (uint32_t atom = 0u; atom < kSfbAtoms; ++atom) {
+        if (atom == 1u && n_tok <= 128u) break;
+        bool valid_q[4];
+        const uint32_t* sf_src_q[4];
+#pragma unroll
+        for (uint32_t lq = 0u; lq < 4u; ++lq) {
+          const uint32_t qq = atom * 4u + lq;
+          const uint32_t r = qq * 32u + lane_id;
+          valid_q[lq] = (qq < kQuads) && (r < n_tok);
+          const uint32_t tok = valid_q[lq] ? static_cast<uint32_t>(p.row_tokens[size_t(rb) + r]) : 0u;
+          sf_src_q[lq] = reinterpret_cast<const uint32_t*>(disp_sf_base + size_t(tok) * sf_row_stride);
         }
-        if constexpr (kQuads >= 3u) {
-          if (valid_q[2]) sfb_vec0.z = sf_src_q[2][st];
-        }
-        if constexpr (kQuads >= 4u) {
-          if (valid_q[3]) sfb_vec0.w = sf_src_q[3][st];
-        }
-        *reinterpret_cast<uint4*>(dst_v + size_t(st) * kSfbStageBytes) = sfb_vec0;
-        if constexpr (kSfbAtoms == 2u) {
-          uint4 sfb_vec1 = make_uint4(0u, 0u, 0u, 0u);
-          if constexpr (kQuads >= 5u) {
-            if (valid_q[4]) sfb_vec1.x = sf_src_q[4][st];
-          }
-          if constexpr (kQuads >= 6u) {
-            if (valid_q[5]) sfb_vec1.y = sf_src_q[5][st];
-          }
-          if constexpr (kQuads >= 7u) {
-            if (valid_q[6]) sfb_vec1.z = sf_src_q[6][st];
-          }
-          if constexpr (kQuads >= 8u) {
-            if (valid_q[7]) sfb_vec1.w = sf_src_q[7][st];
-          }
-          *reinterpret_cast<uint4*>(dst_v + size_t(st) * kSfbStageBytes + kAtomBytes) = sfb_vec1;
+        uint8_t* const dst_a = dst_v + size_t(atom) * kAtomBytes;
+        for (uint32_t st = 0u; st < num_k128; ++st) {
+          uint4 sfb_vec = make_uint4(0u, 0u, 0u, 0u);
+          if (valid_q[0]) sfb_vec.x = sf_src_q[0][st];
+          if (valid_q[1]) sfb_vec.y = sf_src_q[1][st];
+          if (valid_q[2]) sfb_vec.z = sf_src_q[2][st];
+          if (valid_q[3]) sfb_vec.w = sf_src_q[3][st];
+          *reinterpret_cast<uint4*>(dst_a + size_t(st) * kSfbStageBytes) = sfb_vec;
         }
       }
     }
@@ -1913,7 +1895,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) mxfp4_mega_moe_kernel(
     const uint32_t warps_per_cta = kNumThreads >> 5;
     const uint32_t gwarp = blockIdx.x * warps_per_cta + warp_id;
     const uint32_t total_warps = gridDim.x * warps_per_cta;
-    exec_phase0_dispatch<false>(p, slot, gwarp, total_warps, gtid, gstride, lane_id);
+    exec_phase0_dispatch(p, slot, gwarp, total_warps, gtid, gstride, lane_id);
 
     ++bar_seq;
     fast_sys_barrier(
@@ -2945,13 +2927,15 @@ __global__ void __launch_bounds__(kNumThreads, 1) mxfp4_mega_moe_kernel(
   const uint32_t total_v8 = p.T_local * h_v8;
   const uint64_t comb_slot_off =
       p.combine_buf_off + uint64_t(slot) * uint64_t(p.max_T_local) * uint64_t(H) * 4ull;
-  const float* const comb_f32 = reinterpret_cast<const float*>(p.peer_bases[p.ep_rank] + comb_slot_off);
+  float4* const comb_f4 = reinterpret_cast<float4*>(p.peer_bases[p.ep_rank] + comb_slot_off);
+  const float4 zero_f4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   for (uint32_t i = gtid; i < total_v8; i += gstride) {
     const uint32_t t = i / h_v8;
     const uint32_t c8 = i - t * h_v8;
     const uint32_t col = c8 << 3;
-    const float4 v0 = ld_cg_f4(comb_f32 + size_t(t) * size_t(H) + col);
-    const float4 v1 = ld_cg_f4(comb_f32 + size_t(t) * size_t(H) + col + 4u);
+    const size_t f4_idx = size_t(i) * 2ull;
+    const float4 v0 = comb_f4[f4_idx];
+    const float4 v1 = comb_f4[f4_idx + 1ull];
     float2 a01 = make_float2(v0.x, v0.y);
     float2 a23 = make_float2(v0.z, v0.w);
     float2 a45 = make_float2(v1.x, v1.y);
@@ -2961,6 +2945,8 @@ __global__ void __launch_bounds__(kNumThreads, 1) mxfp4_mega_moe_kernel(
                  a01, a23, a45, a67);
     }
     *reinterpret_cast<uint4*>(p.out + size_t(t) * p.out_row_stride + col) = pack_bf16x8(a01, a23, a45, a67);
+    comb_f4[f4_idx] = zero_f4;
+    comb_f4[f4_idx + 1ull] = zero_f4;
   }
   if (blockIdx.x == 0u && tid == 0u) {
     p.local_state[2] = gen;
@@ -3222,13 +3208,13 @@ inline void launch_mega_moe_2sm_impl(
   pdl_attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
   pdl_attr.val.programmaticStreamSerializationAllowed = 1;
 
-  // 1. Dispatch (Quant + NVSwitch Multicast / P2P + zero BF16 combine_buf)
+  // 1. Dispatch (Quant + NVSwitch Multicast / P2P; combine_buf is zeroed on read at output copy)
   cudaLaunchConfig_t hi_cfg{};
-  hi_cfg.gridDim = dim3(grid_sms * 4u, 1u, 1u);
+  hi_cfg.gridDim = dim3(grid_sms * 6u, 1u, 1u);
   hi_cfg.blockDim = dim3(kNumThreads, 1u, 1u);
   hi_cfg.dynamicSmemBytes = 0;
   hi_cfg.stream = stream;
-  TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&hi_cfg, mega_dispatch_kernel<true>, mp));
+  TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&hi_cfg, mega_dispatch_kernel, mp));
 
   // 2. EP Barrier #1 + 1024-thread/CTA partitioned routing -> vinfo, row_tokens, row_dst, row_weight
   cudaLaunchConfig_t rt_cfg{};
@@ -3238,8 +3224,12 @@ inline void launch_mega_moe_2sm_impl(
   rt_cfg.stream = stream;
   TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&rt_cfg, mega_bar1_route_kernel<kBlockN>, mp));
 
-  // 3. Cached gather -> x_perm + 2-atom SWIZZLE_32_4_4 x_sf_perm (PDL overlaps 2-SM TMEM/mbar init!)
-  cudaLaunchConfig_t pdl_hi_cfg = hi_cfg;
+  // 3. Cached 7x-MLP gather -> x_perm + 2-atom SWIZZLE_32_4_4 x_sf_perm (PDL overlaps 2-SM TMEM/mbar init!)
+  cudaLaunchConfig_t pdl_hi_cfg{};
+  pdl_hi_cfg.gridDim = dim3(grid_sms * 4u, 1u, 1u);
+  pdl_hi_cfg.blockDim = dim3(kNumThreads, 1u, 1u);
+  pdl_hi_cfg.dynamicSmemBytes = 0;
+  pdl_hi_cfg.stream = stream;
   pdl_hi_cfg.attrs = &pdl_attr;
   pdl_hi_cfg.numAttrs = 1;
   TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&pdl_hi_cfg, mega_gather_x_kernel<kBlockN>, mp));
@@ -3434,16 +3424,16 @@ void RunMxfp4MegaMoe(
   tvm::ffi::CUDADeviceGuard guard(dev_id);
   cudaStream_t stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, dev_id));
 
-  // Geometry-based kBlockN selection across Decode (1-SM: 16/32) and Large Decode / Prefill (2-SM: 64/128/192):
+  // Geometry-based kBlockN selection across Decode (1-SM: 16/32) and Large Decode / Prefill (2-SM: 64/128/192/240):
   const uint64_t T_recv64 = uint64_t(mp.ep_size) * uint64_t(mp.T_local);
   const uint64_t total_slots64 = T_recv64 * uint64_t(mp.K);
   const uint64_t e_global64 = uint64_t(mp.ep_size) * uint64_t(mp.E_local);
   const bool can_fused64 = ((mp.H & 255u) == 0u);
   TVM_FFI_ICHECK(
       block_n_override == 0 || block_n_override == 16 || block_n_override == 32 ||
-      block_n_override == 64 || block_n_override == 128 || block_n_override == 192)
+      block_n_override == 64 || block_n_override == 128 || block_n_override == 192 || block_n_override == 240)
       << "Unsupported block_n_override=" << block_n_override
-      << " (expected 0 or one of 16, 32, 64, 128, 192)";
+      << " (expected 0 or one of 16, 32, 64, 128, 192, 240)";
   uint32_t bn = 32u;
   if (block_n_override != 0) {
     bn = static_cast<uint32_t>(block_n_override);
@@ -3455,8 +3445,10 @@ void RunMxfp4MegaMoe(
     bn = 64u;
   } else if (total_slots64 <= e_global64 * 96ull) {
     bn = 128u;
-  } else {
+  } else if (total_slots64 <= e_global64 * 384ull) {
     bn = 192u;
+  } else {
+    bn = 240u;
   }
 
   auto dispatch_1sm = [&](auto bn_tag, auto fused_tag) {
@@ -3492,8 +3484,10 @@ void RunMxfp4MegaMoe(
     dispatch_2sm(std::integral_constant<uint32_t, 64u>{});
   } else if (bn == 128u) {
     dispatch_2sm(std::integral_constant<uint32_t, 128u>{});
-  } else {
+  } else if (bn == 192u) {
     dispatch_2sm(std::integral_constant<uint32_t, 192u>{});
+  } else {
+    dispatch_2sm(std::integral_constant<uint32_t, 240u>{});
   }
 }
 

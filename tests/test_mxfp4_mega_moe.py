@@ -78,7 +78,8 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
         (512, "situ", 4.0, 25.0, torch.int32, torch.float32, 128, True, True, 1.0),
         (680, "silu", 4.0, None, torch.int64, torch.bfloat16, 128, False, True, 0.85),
         (720, "situ", 4.0, 25.0, torch.int32, torch.float32, 192, True, True, 1.25),
-        (2176, "situ", 4.0, 25.0, torch.int32, torch.float32, 192, True, True, 1.25),
+        (1500, "situ", 4.0, 25.0, torch.int32, torch.float32, 240, True, True, 1.25),
+        (2176, "situ", 4.0, 25.0, torch.int32, torch.float32, 240, True, True, 1.25),
     ]
     for t, act, beta, lb, id_dt, w_dt, bn, use_pad, use_res, scale in cases:
         x = torch.randn((t, h), dtype=torch.bfloat16, device=dev) * 0.5
@@ -298,7 +299,7 @@ def _run_distributed_parity() -> None:
             use_multicast=use_mc,
         )
 
-        # Covers sk2>1 (T=1), 1-SM Decode (16/32), and 2-SM Prefill (64/128/192) + 16-CTA partitioned routing.
+        # Covers sk2>1 (T=1), 1-SM Decode (16/32), and 2-SM Prefill (64/128/192/240) + 16-CTA partitioned routing.
         for t_local, act, lb, bn in (
             (1, "situ", 25.0, 16),
             (4, "situ", 25.0, 16),
@@ -308,7 +309,7 @@ def _run_distributed_parity() -> None:
             (128, "situ", 25.0, 64),
             (288, "situ", 25.0, 128),
             (512, "silu", None, 192),
-            (640, "situ", 25.0, 192),
+            (640, "situ", 25.0, 240),
         ):
             torch.manual_seed(1000 + t_local * 17 + rank)
             x = torch.randn((t_local, h), dtype=torch.bfloat16, device=dev) * 0.5
@@ -421,7 +422,7 @@ def _run_ep8_cold_l2_benchmark() -> None:
 
     e_local, h, inter, top_k = 112, 3584, 3072, 16
     e_global = ep * e_local
-    max_t_local = 2048
+    max_t_local = 4096
 
     # 2 independent weight slots (>3.9 GB per rank >> 126.5 MiB L2)
     w_slots = []
@@ -526,6 +527,7 @@ def _run_ep8_cold_l2_benchmark() -> None:
     bench_one("Prefill T_loc=512  (T_recv=4096)", 512, 896, 0)
     bench_one("Prefill T_loc=1024 (T_recv=8192)", 1024, 896, 0)
     bench_one("Prefill T_loc=2048 (T_recv=16384)", 2048, 896, 0)
+    bench_one("Prefill T_loc=4096 (T_recv=32768)", 4096, 896, 0)
 
     dist.barrier()
     dist.destroy_process_group()

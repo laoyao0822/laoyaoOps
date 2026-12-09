@@ -6,7 +6,7 @@ Covers BOTH Decode (`T_local = 1..256`) and Prefill (`T_local = 256..4096+`) acr
   partitioned local routing, direct TMA `gather4` Swap-AB `tcgen05` MXFP4xMXFP8 FC1 +
   SiTU/SiLU + online MXFP8 requantization, dynamic-N FC2 with 100% overlapped NVLink P2P
   FP32-v4 atomic combine into L2-hot `combine_buf`, and 128-bit vectorized BF16 output.
-- Large Decode & Prefill (`kBlockN in {64, 128, 192}`): 4-kernel PDL-chained 2-SM Cluster
+- Large Decode & Prefill (`kBlockN in {64, 128, 192, 240}`): 4-kernel PDL-chained 2-SM Cluster
   Cooperative (`cta_group::2`, M=256, 8-warp epilogue) pipeline with 100% overlapped
   256B-coalesced `red.v4.bf16x2` NVLink combine, in-kernel EP Barrier #2, and BF16 output.
 

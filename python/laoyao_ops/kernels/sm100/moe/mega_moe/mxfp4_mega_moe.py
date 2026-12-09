@@ -5,7 +5,7 @@ Provides:
   NVLink symmetric buffer (`dispatch_x`, `dispatch_sf`, `dispatch_ids`, `dispatch_w`,
   `combine_buf`, `signals`), matching `SymmLayout` in `mxfp4_mega_moe.cu`.
 - `mxfp4_mega_moe_workspace_bytes(...)`: exact required byte size of the local
-  scratch `workspace_u8` across `kBlockN` in `{16, 32, 64, 128, 192}`.
+  scratch `workspace_u8` across `kBlockN` in `{16, 32, 64, 128, 192, 240}`.
 - `get_mxfp4_mega_moe_aot_specs()`: returns the 2 `CudaAotSpec` build units
   (`activation="situ"` and `activation="silu"`).
 """
@@ -137,6 +137,7 @@ def mxfp4_mega_moe_workspace_bytes(
         _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 64, False),
         _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 128, False),
         _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 192, False),
+        _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 240, False),
     )
 
 
