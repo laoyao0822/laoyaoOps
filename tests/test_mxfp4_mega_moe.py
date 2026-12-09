@@ -28,6 +28,7 @@ import torch.distributed as dist
 
 import laoyao_ops as ops
 from laoyao_ops.kernels.ref import latent_moe_routed_ref
+from laoyao_ops.kernels.sm100.moe.mega_moe.mxfp4_mega_moe import mxfp4_mega_moe_workspace_bytes
 
 
 def _cos_sim(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -291,6 +292,11 @@ def test_mxfp4_mega_moe_ep1_cuda_graph_and_multilayer() -> None:
 
 
 def test_mxfp4_mega_moe_fail_fast_and_zero_cutlass() -> None:
+    # Verify workspace budget stays tightly bounded at large Prefill max_num_tokens (no 1-SM bn=16/32 over-alloc)
+    ws_ep8_4096 = mxfp4_mega_moe_workspace_bytes(8, 4096, 16, 112, 3584, 3072)
+    assert ws_ep8_4096 < 128 * 1024 * 1024, (
+        f"EP=8 max_T=4096 workspace unexpectedly large: {ws_ep8_4096 / (1024 * 1024):.2f} MiB"
+    )
     dev = torch.device("cuda")
     symm_buf = ops.create_mxfp4_mega_moe_buffer(
         None, max_num_tokens=16, hidden_size=256, intermediate_size=128, num_local_experts=4, top_k=2, device=dev
@@ -308,6 +314,55 @@ def test_mxfp4_mega_moe_fail_fast_and_zero_cutlass() -> None:
             symm_buf,
         )
     assert "cutlass" not in sys.modules, "cutlass must NEVER be imported at runtime!"
+
+
+def test_mxfp4_mega_moe_ep1_concurrent_stream_no_deadlock() -> None:
+    """Verify cooperative 1-SM & 2-SM kernels never deadlock under concurrent aux-stream heavy GEMMs."""
+    torch.manual_seed(909)
+    dev = torch.device("cuda")
+    e_local, h, inter, top_k = 16, 512, 256, 4
+    w13_q, w13_sf, w2_q, w2_sf = _make_weights(e_local, h, inter, dev, seed=909)
+    symm_buf = ops.create_mxfp4_mega_moe_buffer(
+        None,
+        max_num_tokens=1500,
+        hidden_size=h,
+        intermediate_size=inter,
+        num_local_experts=e_local,
+        top_k=top_k,
+        device=dev,
+    )
+    aux_stream = torch.cuda.Stream(device=dev)
+    ga = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+    gb = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+    gc = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
+
+    for t, bn in ((16, 16), (512, 128), (1500, 240)):
+        x = torch.randn((t, h), dtype=torch.bfloat16, device=dev) * 0.4
+        ids = torch.randint(0, e_local, (t, top_k), dtype=torch.int32, device=dev)
+        ws = torch.softmax(torch.randn((t, top_k), dtype=torch.float32, device=dev), dim=-1)
+        out = torch.empty_like(x)
+        ref = ops.mxfp4_mega_moe(x, ids, ws, w13_q, w13_sf, w2_q, w2_sf, symm_buf, block_n_override=bn).clone()
+        torch.cuda.synchronize()
+
+        # Eager concurrent stress (20 iterations)
+        for _ in range(20):
+            with torch.cuda.stream(aux_stream):
+                torch.mm(ga, gb, out=gc)
+            ops.mxfp4_mega_moe(x, ids, ws, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=out, block_n_override=bn)
+        torch.cuda.synchronize()
+        assert _cos_sim(out, ref) > 0.99999, f"EP1 eager concurrent bn={bn} cos={_cos_sim(out, ref):.6f}"
+
+        # CUDA Graph concurrent stress (20 iterations)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            ops.mxfp4_mega_moe(x, ids, ws, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=out, block_n_override=bn)
+        torch.cuda.synchronize()
+        for _ in range(20):
+            with torch.cuda.stream(aux_stream):
+                torch.mm(ga, gb, out=gc)
+            g.replay()
+        torch.cuda.synchronize()
+        assert _cos_sim(out, ref) > 0.99999, f"EP1 graph concurrent bn={bn} cos={_cos_sim(out, ref):.6f}"
 
 
 def _run_distributed_parity() -> None:
@@ -439,12 +494,62 @@ def _run_distributed_parity() -> None:
             ops.mxfp4_mega_moe(xg, idsg, wg, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=yg)
             ops.mxfp4_mega_moe(yg, idsg, wg, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=yg)
             torch.cuda.synchronize()
-            assert _cos_sim(g_out, yg) > 0.99999 and torch.allclose(g_out, yg, atol=2e-2, rtol=2e-2), (
-                f"EP={ep} rank={rank} mc={use_mc} CUDA Graph rep={rep} mismatch"
+            assert _cos_sim(g_out, yg) > 0.99999 and _rel_l2(g_out, yg) < 5e-3, (
+                f"EP={ep} rank={rank} mc={use_mc} CUDA Graph rep={rep} mismatch: "
+                f"cos={_cos_sim(g_out, yg):.7f} rel_l2={_rel_l2(g_out, yg):.6f}"
             )
 
+        # Distributed concurrent auxiliary-stream deadlock stress test (1-SM Decode + 2-SM Prefill, Eager & Graph)
+        if use_mc:
+            aux_stream = torch.cuda.Stream(device=dev)
+            ga = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+            gb = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+            gc = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
+            for t_s, bn_s in ((8, 16), (640, 240)):
+                xs = torch.randn((t_s, h), dtype=torch.bfloat16, device=dev) * 0.4
+                idss = torch.randint(0, e_global, (t_s, top_k), dtype=torch.int32, device=dev)
+                ws_s = torch.softmax(torch.randn((t_s, top_k), dtype=torch.float32, device=dev), dim=-1)
+                ys = torch.empty_like(xs)
+                ref_s = ops.mxfp4_mega_moe(
+                    xs, idss, ws_s, w13_q, w13_sf, w2_q, w2_sf, symm_buf, block_n_override=bn_s
+                ).clone()
+                torch.cuda.synchronize()
+                dist.barrier()
+
+                for _ in range(20):
+                    with torch.cuda.stream(aux_stream):
+                        torch.mm(ga, gb, out=gc)
+                    ops.mxfp4_mega_moe(
+                        xs, idss, ws_s, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=ys, block_n_override=bn_s
+                    )
+                torch.cuda.synchronize()
+                dist.barrier()
+                assert _cos_sim(ys, ref_s) > 0.9999, (
+                    f"EP={ep} rank={rank} eager concurrent bn={bn_s} cos={_cos_sim(ys, ref_s):.6f}"
+                )
+
+                gs = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(gs):
+                    ops.mxfp4_mega_moe(
+                        xs, idss, ws_s, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=ys, block_n_override=bn_s
+                    )
+                torch.cuda.synchronize()
+                dist.barrier()
+                for _ in range(20):
+                    with torch.cuda.stream(aux_stream):
+                        torch.mm(ga, gb, out=gc)
+                    gs.replay()
+                torch.cuda.synchronize()
+                dist.barrier()
+                assert _cos_sim(ys, ref_s) > 0.9999, (
+                    f"EP={ep} rank={rank} graph concurrent bn={bn_s} cos={_cos_sim(ys, ref_s):.6f}"
+                )
+
     if rank == 0:
-        print(f"[PASS] Distributed EP={ep} parity (MC=True/False) + 2-layer CUDA Graph x6 replays!")
+        print(
+            f"[PASS] Distributed EP={ep} parity (MC=True/False) + 2-layer CUDA Graph x6 + "
+            f"concurrent-stream 1-SM/2-SM stress x20!"
+        )
     dist.barrier()
     dist.destroy_process_group()
 
@@ -498,7 +603,7 @@ def _run_ep8_cold_l2_benchmark() -> None:
         torch.manual_seed(42 + rank)
         x = torch.randn((t_local, h), dtype=torch.bfloat16, device=dev) * 0.5
         # Construct deterministic routing across `active_global_experts` distributed evenly across all EP ranks
-        per_rank_active = max(1, active_global_experts // ep)
+        per_rank_active = min(e_local, max(1, active_global_experts // ep))
         pool = torch.cat(
             [torch.arange(r * e_local, r * e_local + per_rank_active, dtype=torch.int32, device=dev) for r in range(ep)]
         )
@@ -589,4 +694,5 @@ if __name__ == "__main__":
         test_mxfp4_mega_moe_ep1_parity_and_features()
         test_mxfp4_mega_moe_ep1_cuda_graph_and_multilayer()
         test_mxfp4_mega_moe_fail_fast_and_zero_cutlass()
+        test_mxfp4_mega_moe_ep1_concurrent_stream_no_deadlock()
         print("ALL EP1 MXFP4 MEGA MOE TESTS PASSED!")

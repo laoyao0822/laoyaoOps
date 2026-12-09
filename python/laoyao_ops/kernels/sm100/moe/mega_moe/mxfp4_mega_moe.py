@@ -35,7 +35,7 @@ MAX_EP_SIZE = 8
 def _compute_act_ring_blocks(hidden_size: int, inter_size: int, block_n: int) -> int:
     b1 = inter_size // 128
     b2 = ((hidden_size // 128) + 1) // 2
-    target = 64 if block_n == 64 else 48
+    target = 64 if block_n == 64 else (32 if block_n == 240 else 48)
     warmup_fc1 = (b1 + b2 - 1) // b2 + 1
     min_safe = (96 * (warmup_fc1 + 1) + b1 - 1) // b1 + (_INFO_DEPTH_2SM * 96 + b1 + b2 - 1) // (b1 + b2) + 8
     return target if target >= min_safe else min_safe
@@ -111,13 +111,12 @@ def _workspace_bytes_for_block_n(
         pool_rows = max_v * block_n
         off = 0
         off = _align_up_256(off + counter_words * 4)
-        off = _align_up_256(off + pool_rows * 4)  # row_dst (flat per pool block)
-        off = _align_up_256(off + pool_rows * 4)  # row_weight (flat per pool block)
-        off = _align_up_256(off + act_ring_blocks * act_sf_atoms * sfb_atoms * _ATOM_BYTES)
-        off = _align_up_1024(off)
+        off = _align_up_1024(off + act_ring_blocks * act_sf_atoms * sfb_atoms * _ATOM_BYTES)
         off = _align_up_1024(off + ring_rows * inter_size)  # act ring
         off = _align_up_256(off + ring_rows * hidden_size)  # l1_x ring
         off = _align_up_256(off + act_ring_blocks * h_tiles * sfb_atoms * _ATOM_BYTES)  # l1_sf ring
+        off = _align_up_256(off + pool_rows * 4)  # row_dst (flat per pool block)
+        off = _align_up_256(off + pool_rows * 4)  # row_weight (flat per pool block)
         return off + 1024
 
     fc1_tiles = (inter_size // 64) if fused64 else act_sf_atoms
@@ -164,10 +163,15 @@ def mxfp4_mega_moe_workspace_bytes(
 ) -> int:
     """Return exact required byte size of local `workspace_u8` for `mxfp4_mega_moe`."""
     t_recv = ep_size * max_num_tokens
+    e_glob = ep_size * num_local_experts
     fused64 = (hidden_size % 256) == 0
+    # Match exact auto-dispatch upper bounds in `mxfp4_mega_moe.cu` so 1-SM Decode
+    # (`bn=16`/`bn=32`) does not over-allocate workspace at large Prefill `max_num_tokens`.
+    t_recv_bn16 = min(t_recv, max(64, (2 * e_glob) // top_k))
+    t_recv_bn32 = min(t_recv, 767, (12 * e_glob) // top_k)
     return max(
-        _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 16, fused64),
-        _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 32, False),
+        _workspace_bytes_for_block_n(t_recv_bn16, top_k, num_local_experts, hidden_size, inter_size, 16, fused64),
+        _workspace_bytes_for_block_n(t_recv_bn32, top_k, num_local_experts, hidden_size, inter_size, 32, False),
         _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 64, False),
         _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 128, False),
         _workspace_bytes_for_block_n(t_recv, top_k, num_local_experts, hidden_size, inter_size, 192, False),

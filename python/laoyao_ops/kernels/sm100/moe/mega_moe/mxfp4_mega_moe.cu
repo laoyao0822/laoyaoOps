@@ -5,11 +5,11 @@
 //       Phase 1: Partitioned local routing + pre-packed (dst_rank << 24 | dst_tok)
 //       Phase 2: Direct TMA gather4 + dynamic-N tcgen05 FC1 + SiTU/SiLU/MXFP8 -> FC2 with overlapped P2P FP32 combine
 //       Phase 3: fast_sys_barrier #2 + 128-bit vectorized L2-hot FP32 -> BF16 (+ optional residual) output
-//   - Large Decode & Prefill (kBlockN in {64, 128, 192, 240}): 2-kernel PDL-chained 2-SM cooperative pipeline:
-//       1. Local-only high-occupancy 512B/warp coalesced OCP MXFP8 quant + masked ids/w + counter zero (PDL -> #2)
-//       2. Persistent 16-warp 2-SM Cluster (`cta_group::2`, M=256, setmaxnreg 96/152) fusing overlapped
-//          round-robin NVLink 1D-TMA pull-dispatch into L2-hot `l1_x`/`act` rings, decoupled Weight/Act 2D TMA,
-//          dual-die interleaved FC1/FC2, 256B-coalesced `red.v4.bf16x2` combine, EP Bar #2, and BF16 output (`mxfp4_mega_moe_2sm.cuh`)
+//   - Large Decode & Prefill (kBlockN in {64, 128, 192, 240}): single-launch cooperative 2-SM Cluster
+//     (`cta_group::2`, M=256, 16 warps, setmaxnreg 88/160) fusing Phase 0 local BF16->MXFP8 quant +
+//     overlapped rank-rotated NVLink 1D-TMA pull-dispatch into L2-hot `l1_x`/`act` rings, decoupled
+//     Weight/Act 2D TMA, dual-die interleaved FC1/FC2, 32-row batched bf16x2-amax + 8+8 balanced-tail
+//     FC1 epilogue, 256B-coalesced `red.v4.bf16x2` combine, EP Bar #2, and BF16 output (`mxfp4_mega_moe_2sm.cuh`).
 //
 // DeepGEMM-compatible 8-row interleaved [gate:8, up:8] + UTCCP MN-major int32 SF weight layout
 // (100% bit-exact with `deep_gemm.transform_weights_for_mega_moe_inference` & `pack_mxfp4_moe_weights(..., layout="mega_moe")`):
@@ -183,7 +183,7 @@ struct WorkspaceLayout {
 inline uint32_t compute_act_ring_blocks(uint32_t H, uint32_t I_local, uint32_t block_n) {
   const uint32_t b1 = I_local >> 7;
   const uint32_t b2 = ((H >> 7) + 1u) >> 1;
-  const uint32_t target = (block_n == 64u) ? 64u : 48u;
+  const uint32_t target = (block_n == 64u) ? 64u : ((block_n == 240u) ? 32u : 48u);
   const uint32_t warmup_fc1 = div_ceil_u32(b1, b2) + 1u;
   const uint32_t min_safe =
       div_ceil_u32(96u * (warmup_fc1 + 1u), b1) + div_ceil_u32(kInfoDepth2Sm * 96u, b1 + b2) + 8u;
@@ -209,19 +209,18 @@ inline WorkspaceLayout compute_workspace_layout(
     uint64_t off = 0;
     l.counters_off = off;
     off = align_up_256(off + uint64_t(l.counter_words) * sizeof(uint32_t));
-    l.row_dst_off = off;
-    off = align_up_256(off + pool_rows * sizeof(uint32_t));
-    l.row_weight_off = off;
-    off = align_up_256(off + pool_rows * sizeof(float));
     l.act_sf_off = off;
-    off = align_up_256(off + uint64_t(l.act_ring_blocks) * act_sf_atoms * sfb_atoms * kAtomBytes);
-    off = align_up_1024(off);
+    off = align_up_1024(off + uint64_t(l.act_ring_blocks) * act_sf_atoms * sfb_atoms * kAtomBytes);
     l.act_off = off;
     off = align_up_1024(off + ring_rows * uint64_t(I_local));
     l.x_perm_off = off;
     off = align_up_256(off + ring_rows * uint64_t(H));
     l.x_sf_perm_off = off;
     off = align_up_256(off + uint64_t(l.act_ring_blocks) * h_tiles * sfb_atoms * kAtomBytes);
+    l.row_dst_off = off;
+    off = align_up_256(off + pool_rows * sizeof(uint32_t));
+    l.row_weight_off = off;
+    off = align_up_256(off + pool_rows * sizeof(float));
     l.total_bytes = off;
     return l;
   }
@@ -355,10 +354,6 @@ __device__ __forceinline__ void fence_barrier_init() {
 
 __device__ __forceinline__ void bar_sync(uint32_t id, uint32_t num_threads) {
   asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(num_threads) : "memory");
-}
-
-__device__ __forceinline__ void pdl_trigger_secondary() {
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
 __device__ __forceinline__ void pdl_wait_primary() {
@@ -899,6 +894,16 @@ struct TCGen05 {
         : "memory");
   }
 
+  __device__ __forceinline__ static void ld_32x32b_x8(uint32_t taddr, uint32_t* r) {
+    asm volatile(
+        "tcgen05.ld.sync.aligned.32x32b.x8.b32 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]),
+          "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7])
+        : "r"(taddr)
+        : "memory");
+  }
+
   __device__ __forceinline__ static void ld_32x32b_x16(uint32_t taddr, uint32_t* r) {
     asm volatile(
         "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
@@ -958,7 +963,9 @@ struct TCGen05 {
   template <uint32_t kCols>
   __device__ __forceinline__ static void ld_32x32b(uint32_t taddr, void* dst) {
     uint32_t* r = reinterpret_cast<uint32_t*>(dst);
-    if constexpr (kCols == 16) {
+    if constexpr (kCols == 8) {
+      ld_32x32b_x8(taddr, r);
+    } else if constexpr (kCols == 16) {
       ld_32x32b_x16(taddr, r);
     } else if constexpr (kCols == 32) {
       ld_32x32b_x32(taddr, r);
@@ -1722,26 +1729,6 @@ __device__ __forceinline__ void exec_phase1_routing(
 }
 
 #endif  // LAOYAO_SM100_SPECIFIC_ARCH
-
-// ---------------------------------------------------------------------------
-// Local-Only Quant Prep Kernel for 2-SM Pull-Dispatch (PDL-overlapped with 2-SM init!)
-// ---------------------------------------------------------------------------
-
-__global__ void __launch_bounds__(kNumThreads, 6) mega_prep_x_kernel(const __grid_constant__ MegaMoeParams p) {
-#if LAOYAO_SM100_SPECIFIC_ARCH
-  pdl_trigger_secondary();
-  const uint32_t tid = threadIdx.x;
-  const uint32_t gwarp = (blockIdx.x * kNumThreads + tid) >> 5;
-  const uint32_t total_warps = (gridDim.x * kNumThreads) >> 5;
-  const uint32_t gtid = blockIdx.x * kNumThreads + tid;
-  const uint32_t gstride = gridDim.x * kNumThreads;
-  const uint32_t slot = (p.local_state[2] + 1u) & 1u;
-  exec_phase0_dispatch<true>(p, slot, gwarp, total_warps, gtid, gstride, get_lane_id());
-#else
-  (void)p;
-  __trap();
-#endif
-}
 
 // ---------------------------------------------------------------------------
 // Persistent Single-Launch 1-SM Decode MegaMoE Kernel (kBlockN in {16, 32})
@@ -2906,6 +2893,278 @@ inline void ensure_mega_smem_configured(int dev_id, uint32_t smem_bytes) {
   }
 }
 
+inline uint64_t mix_u64(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ull;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+
+struct WeightTmaKey {
+  uintptr_t w13_q;
+  uintptr_t w2_q;
+  uintptr_t w13_sf;
+  uintptr_t w2_sf;
+  uint32_t E_local;
+  uint32_t H;
+  uint32_t I_local;
+  int dev_id;
+  bool operator==(const WeightTmaKey& o) const {
+    return w13_q == o.w13_q && w2_q == o.w2_q && w13_sf == o.w13_sf && w2_sf == o.w2_sf &&
+           E_local == o.E_local && H == o.H && I_local == o.I_local && dev_id == o.dev_id;
+  }
+};
+
+struct WeightTmaMaps {
+  CUtensorMap w13;
+  CUtensorMap w2;
+  CUtensorMap sf_w13;
+  CUtensorMap sf_w2;
+};
+
+inline const WeightTmaMaps& get_weight_tma_cached(
+    int dev_id,
+    const void* w13_q_ptr,
+    const void* w2_q_ptr,
+    const void* w13_sf_ptr,
+    const void* w2_sf_ptr,
+    uint32_t E_local,
+    uint32_t H,
+    uint32_t I_local) {
+  constexpr uint32_t kNumSets = 64u;
+  constexpr uint32_t kNumWays = 8u;
+  struct Set {
+    WeightTmaKey keys[kNumWays];
+    WeightTmaMaps vals[kNumWays];
+    uint8_t valid[kNumWays];
+    uint8_t next_way;
+  };
+  thread_local Set table[kNumSets]{};
+  const WeightTmaKey key{
+      reinterpret_cast<uintptr_t>(w13_q_ptr),
+      reinterpret_cast<uintptr_t>(w2_q_ptr),
+      reinterpret_cast<uintptr_t>(w13_sf_ptr),
+      reinterpret_cast<uintptr_t>(w2_sf_ptr),
+      E_local,
+      H,
+      I_local,
+      dev_id};
+  const uint64_t h = mix_u64(
+      key.w13_q ^ (key.w2_q * 0x9e3779b97f4a7c15ull) ^ (key.w13_sf >> 4) ^ (key.w2_sf >> 3) ^
+      (uint64_t(uint32_t(dev_id)) << 48) ^ (uint64_t(E_local) << 32) ^ (uint64_t(H) << 16) ^ I_local);
+  Set& set = table[h & (kNumSets - 1u)];
+  for (uint32_t w = 0u; w < kNumWays; ++w) {
+    if (set.valid[w] && set.keys[w] == key) return set.vals[w];
+  }
+  const uint32_t slot = set.next_way;
+  set.next_way = static_cast<uint8_t>((slot + 1u) & (kNumWays - 1u));
+  set.keys[slot] = key;
+  set.vals[slot].w13 = make_tma_2d(
+      w13_q_ptr,
+      CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
+      uint64_t(H),
+      uint64_t(E_local) * 2ull * uint64_t(I_local),
+      uint64_t(H / 2u),
+      128u,
+      128u);
+  set.vals[slot].w2 = make_tma_2d(
+      w2_q_ptr,
+      CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
+      uint64_t(I_local),
+      uint64_t(E_local) * uint64_t(H),
+      uint64_t(I_local / 2u),
+      128u,
+      128u);
+  set.vals[slot].sf_w13 = make_tma_2d(
+      w13_sf_ptr,
+      CU_TENSOR_MAP_DATA_TYPE_INT32,
+      uint64_t(2u * I_local),
+      uint64_t(E_local) * uint64_t(H >> 7),
+      uint64_t(2u * I_local) * 4ull,
+      128u,
+      1u,
+      CU_TENSOR_MAP_SWIZZLE_NONE);
+  set.vals[slot].sf_w2 = make_tma_2d(
+      w2_sf_ptr,
+      CU_TENSOR_MAP_DATA_TYPE_INT32,
+      uint64_t(H),
+      uint64_t(E_local) * uint64_t(I_local >> 7),
+      uint64_t(H) * 4ull,
+      128u,
+      1u,
+      CU_TENSOR_MAP_SWIZZLE_NONE);
+  set.valid[slot] = 1u;
+  return set.vals[slot];
+}
+
+struct Ws1SmTmaKey {
+  uintptr_t local_disp_x;
+  uintptr_t act_ptr;
+  uint64_t act_rows;
+  uint32_t slot_tokens;
+  uint32_t H;
+  uint32_t I_local;
+  int dev_id;
+  bool operator==(const Ws1SmTmaKey& o) const {
+    return local_disp_x == o.local_disp_x && act_ptr == o.act_ptr && act_rows == o.act_rows &&
+           slot_tokens == o.slot_tokens && H == o.H && I_local == o.I_local && dev_id == o.dev_id;
+  }
+};
+
+struct Ws1SmTmaMaps {
+  CUtensorMap tmap_x;
+  CUtensorMap tmap_act;
+};
+
+template <typename Key, typename Val, uint32_t kCap>
+struct SmallRingCache {
+  Key keys[kCap];
+  Val vals[kCap];
+  uint8_t valid[kCap];
+  uint32_t next_slot;
+
+  template <typename BuildFn>
+  inline const Val& get_or_build(const Key& key, BuildFn&& build_fn) {
+    for (uint32_t i = 0u; i < kCap; ++i) {
+      if (valid[i] && keys[i] == key) return vals[i];
+    }
+    const uint32_t slot = next_slot;
+    next_slot = (slot + 1u) & (kCap - 1u);
+    keys[slot] = key;
+    build_fn(vals[slot]);
+    valid[slot] = 1u;
+    return vals[slot];
+  }
+};
+
+template <uint32_t kBlockN>
+inline const Ws1SmTmaMaps& get_ws_1sm_tma_cached(
+    int dev_id,
+    const void* local_disp_x,
+    uint32_t slot_tokens,
+    const void* act_ptr,
+    uint64_t act_rows,
+    uint32_t H,
+    uint32_t I_local) {
+  thread_local SmallRingCache<Ws1SmTmaKey, Ws1SmTmaMaps, 32u> cache{};
+  const Ws1SmTmaKey key{
+      reinterpret_cast<uintptr_t>(local_disp_x),
+      reinterpret_cast<uintptr_t>(act_ptr),
+      act_rows,
+      slot_tokens,
+      H,
+      I_local,
+      dev_id};
+  return cache.get_or_build(key, [&](Ws1SmTmaMaps& dst) {
+    dst.tmap_x = make_tma_2d(
+        local_disp_x,
+        CU_TENSOR_MAP_DATA_TYPE_UINT8,
+        uint64_t(H),
+        2ull * uint64_t(slot_tokens),
+        uint64_t(H),
+        128u,
+        1u);
+    dst.tmap_act = make_tma_2d(
+        act_ptr,
+        CU_TENSOR_MAP_DATA_TYPE_UINT8,
+        uint64_t(I_local),
+        act_rows,
+        uint64_t(I_local),
+        128u,
+        kBlockN);
+  });
+}
+
+struct Ws2SmTmaKey {
+  uintptr_t x_perm;
+  uintptr_t act;
+  uintptr_t x_sf_perm;
+  uintptr_t act_sf;
+  uint32_t act_ring_blocks;
+  uint32_t H;
+  uint32_t I_local;
+  int dev_id;
+  bool operator==(const Ws2SmTmaKey& o) const {
+    return x_perm == o.x_perm && act == o.act && x_sf_perm == o.x_sf_perm && act_sf == o.act_sf &&
+           act_ring_blocks == o.act_ring_blocks && H == o.H && I_local == o.I_local && dev_id == o.dev_id;
+  }
+};
+
+template <uint32_t kBlockN>
+struct Ws2SmTmaMaps {
+  CUtensorMap tmap_x;
+  CUtensorMap tmap_act;
+  CUtensorMap tmap_act_store;
+  PartialTmaMaps<kBlockN> partial_maps;
+  CUtensorMap sf_x;
+  CUtensorMap sf_act;
+};
+
+template <uint32_t kBlockN>
+inline const Ws2SmTmaMaps<kBlockN>& get_ws_2sm_tma_cached(
+    int dev_id,
+    const void* x_perm,
+    const void* act,
+    const void* x_sf_perm,
+    const void* act_sf,
+    uint32_t act_ring_blocks,
+    uint32_t H,
+    uint32_t I_local) {
+  thread_local SmallRingCache<Ws2SmTmaKey, Ws2SmTmaMaps<kBlockN>, 16u> cache{};
+  const Ws2SmTmaKey key{
+      reinterpret_cast<uintptr_t>(x_perm),
+      reinterpret_cast<uintptr_t>(act),
+      reinterpret_cast<uintptr_t>(x_sf_perm),
+      reinterpret_cast<uintptr_t>(act_sf),
+      act_ring_blocks,
+      H,
+      I_local,
+      dev_id};
+  return cache.get_or_build(key, [&](Ws2SmTmaMaps<kBlockN>& dst) {
+    const uint64_t ring_rows = uint64_t(act_ring_blocks) * uint64_t(kBlockN);
+    dst.tmap_x = make_tma_2d(
+        x_perm, CU_TENSOR_MAP_DATA_TYPE_UINT8, uint64_t(H), ring_rows, uint64_t(H), 128u, kBlockN / 2u);
+    dst.tmap_act = make_tma_2d(
+        act, CU_TENSOR_MAP_DATA_TYPE_UINT8, uint64_t(I_local), ring_rows, uint64_t(I_local), 128u, kBlockN / 2u);
+    dst.tmap_act_store = make_tma_2d(
+        act,
+        CU_TENSOR_MAP_DATA_TYPE_UINT8,
+        uint64_t(I_local),
+        ring_rows,
+        uint64_t(I_local),
+        64u,
+        16u,
+        CU_TENSOR_MAP_SWIZZLE_64B);
+    for (uint32_t i = 0u; i < PartialTmaMaps<kBlockN>::kNumPartial; ++i) {
+      const uint32_t box_h = (i + 1u) * 8u;
+      dst.partial_maps.x[i] = make_tma_2d(
+          x_perm, CU_TENSOR_MAP_DATA_TYPE_UINT8, uint64_t(H), ring_rows, uint64_t(H), 128u, box_h);
+      dst.partial_maps.act[i] = make_tma_2d(
+          act, CU_TENSOR_MAP_DATA_TYPE_UINT8, uint64_t(I_local), ring_rows, uint64_t(I_local), 128u, box_h);
+    }
+    constexpr uint32_t kSfbAtoms = (kBlockN > 128u) ? 2u : 1u;
+    dst.sf_x = make_tma_2d(
+        x_sf_perm,
+        CU_TENSOR_MAP_DATA_TYPE_INT32,
+        uint64_t(kSfbAtoms * 128u),
+        uint64_t(act_ring_blocks) * uint64_t(H >> 7),
+        uint64_t(kSfbAtoms * 128u) * 4ull,
+        128u,
+        1u,
+        CU_TENSOR_MAP_SWIZZLE_NONE);
+    dst.sf_act = make_tma_2d(
+        act_sf,
+        CU_TENSOR_MAP_DATA_TYPE_INT32,
+        uint64_t(kSfbAtoms * 128u),
+        uint64_t(act_ring_blocks) * uint64_t(I_local >> 7),
+        uint64_t(kSfbAtoms * 128u) * 4ull,
+        128u,
+        1u,
+        CU_TENSOR_MAP_SWIZZLE_NONE);
+  });
+}
+
 template <uint32_t kBlockN, bool kFused64>
 inline void launch_mega_moe_impl(
     const MegaMoeParams& base_p,
@@ -2953,48 +3212,37 @@ inline void launch_mega_moe_impl(
   static_assert(kSmemBytes <= kSmemBudget, "Dynamic SMEM exceeds Blackwell 227 KiB budget");
   ensure_mega_smem_configured<kBlockN, kFused64>(dev_id, kSmemBytes);
 
-  const CUtensorMap tmap_w13 = make_tma_2d(
-      w13_q_ptr,
-      CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
-      uint64_t(mp.H),
-      uint64_t(mp.E_local) * 2ull * uint64_t(mp.I_local),
-      uint64_t(mp.H / 2u),
-      128u,
-      128u);
-  const CUtensorMap tmap_w2 = make_tma_2d(
-      w2_q_ptr,
-      CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
-      uint64_t(mp.I_local),
-      uint64_t(mp.E_local) * uint64_t(mp.H),
-      uint64_t(mp.I_local / 2u),
-      128u,
-      128u);
+  const WeightTmaMaps& w_tma =
+      get_weight_tma_cached(dev_id, w13_q_ptr, w2_q_ptr, mp.w13_sf, mp.w2_sf, mp.E_local, mp.H, mp.I_local);
   const void* local_disp_x = reinterpret_cast<const void*>(mp.peer_bases[mp.ep_rank] + mp.dispatch_x_off);
-  const CUtensorMap tmap_x = make_tma_2d(
+  const Ws1SmTmaMaps& ws_tma = get_ws_1sm_tma_cached<kBlockN>(
+      dev_id,
       local_disp_x,
-      CU_TENSOR_MAP_DATA_TYPE_UINT8,
-      uint64_t(mp.H),
-      2ull * uint64_t(mp.slot_tokens),
-      uint64_t(mp.H),
-      128u,
-      1u);
-  const CUtensorMap tmap_act = make_tma_2d(
+      mp.slot_tokens,
       mp.act,
-      CU_TENSOR_MAP_DATA_TYPE_UINT8,
-      uint64_t(mp.I_local),
       uint64_t(T_recv) * uint64_t(mp.K) + uint64_t(kBlockN),
-      uint64_t(mp.I_local),
-      128u,
-      kBlockN);
+      mp.H,
+      mp.I_local);
 
   const uint32_t grid_sms = get_sm_count_cached(dev_id);
+  cudaLaunchAttribute coop_attr{};
+  coop_attr.id = cudaLaunchAttributeCooperative;
+  coop_attr.val.cooperative = 1;
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(grid_sms, 1u, 1u);
   cfg.blockDim = dim3(kNumThreads, 1u, 1u);
   cfg.dynamicSmemBytes = kSmemBytes;
   cfg.stream = stream;
+  cfg.attrs = &coop_attr;
+  cfg.numAttrs = 1;
   TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(
-      &cfg, mxfp4_mega_moe_kernel<kBlockN, kFused64, kIsSitu>, tmap_w13, tmap_w2, tmap_x, tmap_act, mp));
+      &cfg,
+      mxfp4_mega_moe_kernel<kBlockN, kFused64, kIsSitu>,
+      w_tma.w13,
+      w_tma.w2,
+      ws_tma.tmap_x,
+      ws_tma.tmap_act,
+      mp));
 }
 
 template <uint32_t kBlockN>
@@ -3048,94 +3296,11 @@ inline void launch_mega_moe_2sm_impl(
   static_assert(kSmemBytes <= kSmemBudget, "2-SM dynamic SMEM exceeds Blackwell 227 KiB budget");
   ensure_mega_2sm_smem_configured<kBlockN>(dev_id, kSmemBytes);
 
-  const uint64_t ring_rows = uint64_t(layout.act_ring_blocks) * uint64_t(kBlockN);
-  const CUtensorMap tmap_w13 = make_tma_2d(
-      w13_q_ptr,
-      CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
-      uint64_t(mp.H),
-      uint64_t(mp.E_local) * 2ull * uint64_t(mp.I_local),
-      uint64_t(mp.H / 2u),
-      128u,
-      128u);
-  const CUtensorMap tmap_w2 = make_tma_2d(
-      w2_q_ptr,
-      CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
-      uint64_t(mp.I_local),
-      uint64_t(mp.E_local) * uint64_t(mp.H),
-      uint64_t(mp.I_local / 2u),
-      128u,
-      128u);
-  const CUtensorMap tmap_x = make_tma_2d(
-      mp.x_perm,
-      CU_TENSOR_MAP_DATA_TYPE_UINT8,
-      uint64_t(mp.H),
-      ring_rows,
-      uint64_t(mp.H),
-      128u,
-      kBlockN / 2u);
-  const CUtensorMap tmap_act = make_tma_2d(
-      mp.act,
-      CU_TENSOR_MAP_DATA_TYPE_UINT8,
-      uint64_t(mp.I_local),
-      ring_rows,
-      uint64_t(mp.I_local),
-      128u,
-      kBlockN / 2u);
-  const CUtensorMap tmap_act_store = make_tma_2d(
-      mp.act,
-      CU_TENSOR_MAP_DATA_TYPE_UINT8,
-      uint64_t(mp.I_local),
-      ring_rows,
-      uint64_t(mp.I_local),
-      64u,
-      16u,
-      CU_TENSOR_MAP_SWIZZLE_64B);
-  PartialTmaMaps<kBlockN> partial_maps{};
-  for (uint32_t i = 0u; i < PartialTmaMaps<kBlockN>::kNumPartial; ++i) {
-    const uint32_t box_h = (i + 1u) * 8u;
-    partial_maps.x[i] = make_tma_2d(
-        mp.x_perm, CU_TENSOR_MAP_DATA_TYPE_UINT8, uint64_t(mp.H), ring_rows, uint64_t(mp.H), 128u, box_h);
-    partial_maps.act[i] = make_tma_2d(
-        mp.act, CU_TENSOR_MAP_DATA_TYPE_UINT8, uint64_t(mp.I_local), ring_rows, uint64_t(mp.I_local), 128u, box_h);
-  }
-  constexpr uint32_t kSfbAtoms = (kBlockN > 128u) ? 2u : 1u;
-  SfTmaMaps sf_maps{};
-  sf_maps.w13 = make_tma_2d(
-      mp.w13_sf,
-      CU_TENSOR_MAP_DATA_TYPE_INT32,
-      uint64_t(2u * mp.I_local),
-      uint64_t(mp.E_local) * uint64_t(mp.H >> 7),
-      uint64_t(2u * mp.I_local) * 4ull,
-      128u,
-      1u,
-      CU_TENSOR_MAP_SWIZZLE_NONE);
-  sf_maps.w2 = make_tma_2d(
-      mp.w2_sf,
-      CU_TENSOR_MAP_DATA_TYPE_INT32,
-      uint64_t(mp.H),
-      uint64_t(mp.E_local) * uint64_t(mp.I_local >> 7),
-      uint64_t(mp.H) * 4ull,
-      128u,
-      1u,
-      CU_TENSOR_MAP_SWIZZLE_NONE);
-  sf_maps.x = make_tma_2d(
-      mp.x_sf_perm,
-      CU_TENSOR_MAP_DATA_TYPE_INT32,
-      uint64_t(kSfbAtoms * 128u),
-      uint64_t(layout.act_ring_blocks) * uint64_t(mp.H >> 7),
-      uint64_t(kSfbAtoms * 128u) * 4ull,
-      128u,
-      1u,
-      CU_TENSOR_MAP_SWIZZLE_NONE);
-  sf_maps.act = make_tma_2d(
-      mp.act_sf,
-      CU_TENSOR_MAP_DATA_TYPE_INT32,
-      uint64_t(kSfbAtoms * 128u),
-      uint64_t(layout.act_ring_blocks) * uint64_t(mp.I_local >> 7),
-      uint64_t(kSfbAtoms * 128u) * 4ull,
-      128u,
-      1u,
-      CU_TENSOR_MAP_SWIZZLE_NONE);
+  const WeightTmaMaps& w_tma =
+      get_weight_tma_cached(dev_id, w13_q_ptr, w2_q_ptr, mp.w13_sf, mp.w2_sf, mp.E_local, mp.H, mp.I_local);
+  const Ws2SmTmaMaps<kBlockN>& ws_tma = get_ws_2sm_tma_cached<kBlockN>(
+      dev_id, mp.x_perm, mp.act, mp.x_sf_perm, mp.act_sf, layout.act_ring_blocks, mp.H, mp.I_local);
+  SfTmaMaps sf_maps{w_tma.sf_w13, w_tma.sf_w2, ws_tma.sf_x, ws_tma.sf_act};
 
   const uint32_t grid_sms = get_sm_count_cached(dev_id);
   const uint32_t grid_2sm = grid_sms & ~1u;
@@ -3145,37 +3310,32 @@ inline void launch_mega_moe_2sm_impl(
   pdl_attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
   pdl_attr.val.programmaticStreamSerializationAllowed = 1;
 
-  // 1. Local-only BF16->MXFP8 quant + masked ids/w + workspace counter zero (PDL-overlapped with 2-SM init!)
-  cudaLaunchConfig_t prep_cfg{};
-  prep_cfg.gridDim = dim3(grid_sms * 6u, 1u, 1u);
-  prep_cfg.blockDim = dim3(kNumThreads, 1u, 1u);
-  prep_cfg.dynamicSmemBytes = 0;
-  prep_cfg.stream = stream;
-  TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&prep_cfg, mega_prep_x_kernel, mp));
-
-  // 2. Single Persistent 2-SM Cluster (`cta_group::2`, 16 warps = 4 Pull-Dispatch + 4 TMA_W/TMA_X/MMA/Sched + 8 Epi):
-  //    overlapped NVLink 1D-TMA pull into L2-hot l1_x ring + decoupled Weight/Act TMA + interleaved FC1/FC2 +
-  //    L2-hot act ring + 100%-overlapped 256B-coalesced `red.v4.bf16x2` combine + in-kernel EP Bar #2 + BF16 out!
-  cudaLaunchAttribute cluster_pdl_attrs[2]{};
-  cluster_pdl_attrs[0].id = cudaLaunchAttributeClusterDimension;
-  cluster_pdl_attrs[0].val.clusterDim = {2u, 1u, 1u};
-  cluster_pdl_attrs[1] = pdl_attr;
+  // Single-Launch Persistent Cooperative 2-SM Cluster (`cta_group::2`, 16 warps):
+  //   fused Phase 0 local BF16->MXFP8 quant + overlapped NVLink 1D-TMA pull into L2-hot l1_x ring +
+  //   decoupled Weight/Act TMA + dual-die interleaved FC1/FC2 + 32/40-row TMA store act ring +
+  //   100%-overlapped 256B-coalesced `red.v4.bf16x2` combine + in-kernel EP Bar #2 + BF16 out!
+  cudaLaunchAttribute cluster_attrs[3]{};
+  cluster_attrs[0].id = cudaLaunchAttributeClusterDimension;
+  cluster_attrs[0].val.clusterDim = {2u, 1u, 1u};
+  cluster_attrs[1].id = cudaLaunchAttributeCooperative;
+  cluster_attrs[1].val.cooperative = 1;
+  cluster_attrs[2] = pdl_attr;
   cudaLaunchConfig_t c2_cfg{};
   c2_cfg.gridDim = dim3(grid_2sm, 1u, 1u);
   c2_cfg.blockDim = dim3(kNumThreads2Sm, 1u, 1u);
   c2_cfg.dynamicSmemBytes = kSmemBytes;
   c2_cfg.stream = stream;
-  c2_cfg.attrs = cluster_pdl_attrs;
-  c2_cfg.numAttrs = 2;
+  c2_cfg.attrs = cluster_attrs;
+  c2_cfg.numAttrs = 3;
   TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(
       &c2_cfg,
       mxfp4_mega_moe_2sm_kernel<kBlockN, kIsSitu>,
-      tmap_w13,
-      tmap_w2,
-      tmap_x,
-      tmap_act,
-      tmap_act_store,
-      partial_maps,
+      w_tma.w13,
+      w_tma.w2,
+      ws_tma.tmap_x,
+      ws_tma.tmap_act,
+      ws_tma.tmap_act_store,
+      ws_tma.partial_maps,
       sf_maps,
       mp));
 }
@@ -3280,9 +3440,15 @@ void RunMxfp4MegaMoe(
     return;
   }
 
+  auto is_utccp_sf = [](const tvm::ffi::TensorView& t, int64_t e, int64_t n, int64_t k_pack) {
+    if (t.ndim() != 3) return false;
+    if (t.IsContiguous() && t.size(0) == e && t.size(1) == k_pack && t.size(2) == n) return true;
+    return t.size(0) == e && t.size(1) == n && t.size(2) == k_pack &&
+           t.stride(1) == 1 && (k_pack == 1 || t.stride(2) == n) && (e == 1 || t.stride(0) == n * k_pack);
+  };
   TVM_FFI_ICHECK(topk_ids.IsContiguous() && topk_weights.IsContiguous());
-  TVM_FFI_ICHECK(w13_q_u8.IsContiguous() && w13_sf_u8.IsContiguous());
-  TVM_FFI_ICHECK(w2_q_u8.IsContiguous() && w2_sf_u8.IsContiguous());
+  TVM_FFI_ICHECK(w13_q_u8.IsContiguous() && is_utccp_sf(w13_sf_u8, E64, two_I64, H64 / 128));
+  TVM_FFI_ICHECK(w2_q_u8.IsContiguous() && is_utccp_sf(w2_sf_u8, E64, H64, I64 / 128));
   TVM_FFI_ICHECK_EQ(x_bf16.stride(1), 1);
   TVM_FFI_ICHECK_EQ(out_bf16.stride(1), 1);
 

@@ -6,10 +6,10 @@ Covers BOTH Decode (`T_local = 1..256`) and Prefill (`T_local = 256..4096+`) acr
   partitioned local routing, direct TMA `gather4` Swap-AB `tcgen05` MXFP4xMXFP8 FC1 +
   SiTU/SiLU + online MXFP8 requantization, dynamic-N FC2 with 100% overlapped NVLink P2P
   FP32-v4 atomic combine into L2-hot `combine_buf`, and 128-bit vectorized BF16 output.
-- Large Decode & Prefill (`kBlockN in {64, 128, 192, 240}`): 2-kernel PDL-chained 2-SM Cluster
-  Cooperative (`cta_group::2`, M=256, 16 warps: 4 pull-dispatch + 4 decoupled TMA/MMA/sched + 8 epi)
-  pipeline fusing overlapped NVLink 1D-TMA pull-dispatch into L2-hot `l1_x`/`act` rings, dual-die
-  interleaved FC1/FC2, 256B-coalesced `red.v4.bf16x2` NVLink combine, EP Barrier #2, and BF16 output.
+- Large Decode & Prefill (`kBlockN in {64, 128, 192, 240}`): single-launch persistent cooperative
+  2-SM Cluster (`cta_group::2`, M=256, 16 warps: 4 pull-dispatch + 4 decoupled TMA/MMA/sched + 8 epi)
+  fusing Phase 0 local quant, overlapped NVLink 1D-TMA pull-dispatch into L2-hot `l1_x`/`act` rings,
+  dual-die interleaved FC1/FC2, 256B-coalesced `red.v4.bf16x2` NVLink combine, EP Barrier #2, and BF16 output.
 
 100% CUDA Graph capture/replay safe (zero CPU sync) and accepts DeepGEMM-compatible
 8-row interleaved `[gate:8, up:8]` MXFP4 weights + UTCCP MN-major `int32` scale factors
@@ -48,6 +48,7 @@ _MEGA_MOE_KEYS: dict[str, StaticKey] = {
     "situ": canonicalize_key(activation="situ"),
     "silu": canonicalize_key(activation="silu"),
 }
+_AOT_FN_CACHE: dict[tuple[str, int], Any] = {}
 _FP4_X2_DTYPE = getattr(torch, "float4_e2m1fn_x2", None)
 _WEIGHT_Q_DTYPES = (torch.uint8, _FP4_X2_DTYPE) if _FP4_X2_DTYPE is not None else (torch.uint8,)
 
@@ -98,7 +99,7 @@ def _validate_mega_moe_weights_and_act(
             not isinstance(sf, torch.Tensor)
             or not sf.is_cuda
             or sf.device != dev
-            or sf.dtype != torch.int32
+            or sf.dtype is not torch.int32
             or sf.ndim != 3
             or sf.shape != (e_local, n_dim, k_pack)
         ):
@@ -106,19 +107,19 @@ def _validate_mega_moe_weights_and_act(
                 f"mxfp4_mega_moe: {name} must be CUDA int32 UTCCP MN-major {(e_local, n_dim, k_pack)}, "
                 f"got {getattr(sf, 'dtype', None)} {getattr(sf, 'shape', type(sf))}"
             )
-        sf_kn = sf.transpose(1, 2)
-        if not sf_kn.is_contiguous():
+        st0, st1, st2 = sf.stride()
+        if st1 != 1 or (k_pack > 1 and st2 != n_dim) or (e_local > 1 and st0 != n_dim * k_pack):
             raise ValueError(
                 f"mxfp4_mega_moe: {name} must have MN-major UTCCP strides "
                 f"({n_dim * k_pack}, 1, {n_dim}), got {sf.stride()}"
             )
-        return sf_kn
+        return sf
 
-    w13_sf_kn = _check_utccp_sf("w13_sf", w13_sf, two_i, h)
-    w2_sf_kn = _check_utccp_sf("w2_sf", w2_sf, h, inter)
-    w13_q_u8 = w13_q.view(torch.uint8)
-    w2_q_u8 = w2_q.view(torch.uint8)
-    return e_local, inter, beta_f, linear_beta_f, w13_q_u8, w13_sf_kn, w2_q_u8, w2_sf_kn
+    w13_sf_checked = _check_utccp_sf("w13_sf", w13_sf, two_i, h)
+    w2_sf_checked = _check_utccp_sf("w2_sf", w2_sf, h, inter)
+    w13_q_u8 = w13_q if w13_q.dtype is torch.uint8 else w13_q.view(torch.uint8)
+    w2_q_u8 = w2_q if w2_q.dtype is torch.uint8 else w2_q.view(torch.uint8)
+    return e_local, inter, beta_f, linear_beta_f, w13_q_u8, w13_sf_checked, w2_q_u8, w2_sf_checked
 
 
 @dataclass
@@ -377,7 +378,11 @@ def mxfp4_mega_moe(
             raise ValueError(f"mxfp4_mega_moe: out shape {tuple(out.shape)} != {(t_local, h)}")
         out_t = out
 
-    fn = require_aot_kernel("mxfp4_mega_moe", _MEGA_MOE_KEYS[activation], device_index=dev.index)
+    fn_key = (activation, dev.index)
+    fn = _AOT_FN_CACHE.get(fn_key)
+    if fn is None:
+        fn = require_aot_kernel("mxfp4_mega_moe", _MEGA_MOE_KEYS[activation], device_index=dev.index)
+        _AOT_FN_CACHE[fn_key] = fn
     if t_local == 0:
         return out_t
 
