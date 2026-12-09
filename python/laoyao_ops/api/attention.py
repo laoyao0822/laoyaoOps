@@ -1,4 +1,4 @@
-"""Public attention-related operator APIs (MLA output gate, KDA, DSA, Sparse MLA)."""
+"""Public attention-related operator APIs (Full/SWA GQA, MLA output gate, KDA, DSA, Sparse MLA)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ from laoyao_ops.api._mla_helpers import (
     mla_q_concat_quant,
     mla_value_gate,
 )
+from laoyao_ops.api._paged_gqa import paged_gqa_fwd
+from laoyao_ops.api._paged_kv_cache import paged_kv_cache_insert
 from laoyao_ops.api._sparse_mla_fp8_bf16 import sparse_mla_fwd_bf16, sparse_mla_fwd_fp8
 
 __all__ = [
@@ -30,6 +32,8 @@ __all__ = [
     "mla_output_gate",
     "mla_q_concat_quant",
     "mla_value_gate",
+    "paged_gqa_fwd",
+    "paged_kv_cache_insert",
     "sparse_mla_fwd",
     "sparse_mla_fwd_bf16",
     "sparse_mla_fwd_fp8",

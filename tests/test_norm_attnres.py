@@ -19,9 +19,9 @@ import torch
 
 import laoyao_ops as ops
 from laoyao_ops._core.dtypes import ExecPhase
-from laoyao_ops.api.norm import fused_mtp_input, fused_q_kv_rmsnorm, rmsnorm
+from laoyao_ops.api.norm import fused_add_rmsnorm, fused_mtp_input, fused_q_kv_rmsnorm, rmsnorm
 from laoyao_ops.api.residual import attn_residual
-from laoyao_ops.kernels.ref.basic import rmsnorm_ref
+from laoyao_ops.kernels.ref.basic import fused_add_rmsnorm_ref, rmsnorm_ref
 from laoyao_ops.kernels.ref.kimi_k3 import attn_residual_ref
 from laoyao_ops.kernels.ref.norm_extra import (
     fused_mtp_input_ref,
@@ -189,7 +189,7 @@ def test_rmsnorm_strided_and_grouped() -> None:
         rmsnorm(xs, w, out=os_)
         _assert_close(os_, rmsnorm_ref(xs, w), atol=1.5e-2, rtol=1.5e-2, label=f"16B strided {(t, h, pad)}")
 
-    # 2. Grouped 2D-weight rmsnorm [L, T, H] x [L, H]
+    # 2. Grouped 2D-weight rmsnorm [L, T, H] x [L, H] (including H=64 & H=128 static fast paths)
     for l, t, h in [
         (0, 8, 512),
         (5, 0, 512),
@@ -198,9 +198,17 @@ def test_rmsnorm_strided_and_grouped() -> None:
         (5, 7, 512),
         (5, 64, 512),
         (5, 257, 512),
+        (5, 0, 64),
+        (5, 2, 64),
+        (5, 14, 64),
+        (5, 112, 64),
+        (5, 448, 64),
+        (5, 1792, 64),
         (3, 17, 8),
         (4, 19, 24),
+        (4, 33, 64),
         (4, 33, 128),
+        (5, 600, 128),
         (3, 50, 1024),
         (4, 11, 1536),
         (2, 9, 3584),
@@ -216,6 +224,16 @@ def test_rmsnorm_strided_and_grouped() -> None:
         x_ip = x.clone()
         rmsnorm(x_ip, w, eps=1e-5, out=x_ip)
         _assert_close(x_ip, ref, atol=1.5e-2, rtol=1.5e-2, label=f"grouped inplace {(l, t, h)}")
+
+    # 16B-only aligned grouped H=64 and H=128 (routes to dynamic subwarp/warp paths)
+    for l, t, h, pad in [(5, 14, 64, 8), (5, 300, 64, 8), (4, 33, 128, 8)]:
+        raw_in = torch.randn((l, t, h + pad), dtype=torch.bfloat16, device=dev)
+        raw_out = torch.empty((l, t, h + pad), dtype=torch.bfloat16, device=dev)
+        xs = raw_in[:, :, 8 : 8 + h]
+        os_ = raw_out[:, :, 8 : 8 + h]
+        w = 0.8 + 0.4 * torch.rand((l, h), dtype=torch.bfloat16, device=dev)
+        rmsnorm(xs, w, eps=1e-5, out=os_)
+        _assert_close(os_, rmsnorm_grouped_ref(xs, w, eps=1e-5), atol=1.5e-2, rtol=1.5e-2, label=f"grouped 16B {(l, t, h)}")
 
     # Permuted + sliced 3D [T, L, 576][..., :512].permute(1, 0, 2) (zero-copy DSpark layout!)
     for t in (1, 17, 129):
@@ -236,6 +254,156 @@ def test_rmsnorm_strided_and_grouped() -> None:
     x3_bad = torch.randn((5, 4, 64), dtype=torch.bfloat16, device=dev)
     _assert_raises(ValueError, lambda: rmsnorm(x3_bad, torch.ones((4, 64), dtype=torch.bfloat16, device=dev)), "grouped L mismatch")
     print("[PASS] rmsnorm (row-strided 2D + grouped 2D-weight 3D + DSpark permute + fail-fast)")
+
+
+def test_rmsnorm_h64_and_strided_3d() -> None:
+    torch.manual_seed(1250)
+    dev = torch.device("cuda")
+
+    # 1. H=64 static fast path for contiguous rmsnorm & fused_add_rmsnorm (Decode & Prefill)
+    w64 = 0.8 + 0.4 * torch.rand((64,), dtype=torch.bfloat16, device=dev)
+    for t in (0, 1, 7, 56, 224, 448, 896, 2049):
+        x = torch.randn((t, 64), dtype=torch.bfloat16, device=dev)
+        got = rmsnorm(x, w64, eps=1e-5)
+        ref = rmsnorm_ref(x, w64, eps=1e-5)
+        _assert_close(got, ref, atol=1.5e-2, rtol=1.5e-2, label=f"rmsnorm H=64 T={t}")
+
+        x_ip = x.clone()
+        rmsnorm(x_ip, w64, eps=1e-5, out=x_ip)
+        _assert_close(x_ip, ref, atol=1.5e-2, rtol=1.5e-2, label=f"rmsnorm H=64 inplace T={t}")
+
+        # FusedAddRMSNorm H=64 (out-of-place and out=x alias)
+        res = torch.randn((t, 64), dtype=torch.bfloat16, device=dev)
+        ref_n, ref_r = fused_add_rmsnorm_ref(x, res, w64, eps=1e-5)
+        res_got = res.clone()
+        got_n, got_r = fused_add_rmsnorm(x, res_got, w64, eps=1e-5)
+        assert got_r.data_ptr() == res_got.data_ptr()
+        _assert_close(got_n, ref_n, atol=1.5e-2, rtol=1.5e-2, label=f"fused_add H=64 normed T={t}")
+        assert torch.equal(got_r, ref_r), f"fused_add H=64 residual bit-exact mismatch T={t}"
+
+        x_alias = x.clone()
+        res_alias = res.clone()
+        got_n2, got_r2 = fused_add_rmsnorm(x_alias, res_alias, w64, eps=1e-5, out=x_alias)
+        assert got_n2.data_ptr() == x_alias.data_ptr()
+        _assert_close(got_n2, ref_n, atol=1.5e-2, rtol=1.5e-2, label=f"fused_add H=64 alias T={t}")
+        assert torch.equal(got_r2, ref_r), f"fused_add H=64 alias residual mismatch T={t}"
+
+    # 2. DSpark qkv_proj.split strided 3D: q_3d [T, 12, 64], k_3d [T, 2, 64], v_3d [T, 2, 64]
+    qw = 0.8 + 0.4 * torch.rand((64,), dtype=torch.bfloat16, device=dev)
+    kw = 0.8 + 0.4 * torch.rand((64,), dtype=torch.bfloat16, device=dev)
+    for t in (0, 1, 7, 56, 224, 448, 896):
+        qkv = torch.randn((t, 16 * 64), dtype=torch.bfloat16, device=dev)
+        q, k, v = qkv.split([12 * 64, 2 * 64, 2 * 64], dim=-1)
+        q_3d = q.view(t, 12, 64)
+        k_3d = k.view(t, 2, 64)
+        v_3d = v.view(t, 2, 64)
+
+        ref_q = rmsnorm_ref(q_3d, qw, eps=1e-5)
+        ref_k = rmsnorm_ref(k_3d, kw, eps=1e-5)
+
+        # Allocated contiguous out
+        got_q = rmsnorm(q_3d, qw, eps=1e-5)
+        got_k = rmsnorm(k_3d, kw, eps=1e-5)
+        assert got_q.is_contiguous() and got_k.is_contiguous()
+        _assert_close(got_q, ref_q, atol=1.5e-2, rtol=1.5e-2, label=f"3d q_norm T={t}")
+        _assert_close(got_k, ref_k, atol=1.5e-2, rtol=1.5e-2, label=f"3d k_norm T={t}")
+
+        # Disjoint strided out inside the SAME qkv buffer (k_3d -> v_3d, q[:6] -> q[6:])
+        q_orig = q_3d.clone()
+        ret_kv = rmsnorm(k_3d, kw, eps=1e-5, out=v_3d)
+        assert ret_kv.data_ptr() == v_3d.data_ptr()
+        _assert_close(v_3d, ref_k, atol=1.5e-2, rtol=1.5e-2, label=f"3d disjoint k->v T={t}")
+        assert torch.equal(q_3d, q_orig), f"disjoint k->v corrupted q_3d T={t}"
+
+        qa = qkv[:, : 6 * 64].view(t, 6, 64)
+        qb = qkv[:, 6 * 64 : 12 * 64].view(t, 6, 64)
+        ref_qa = rmsnorm_ref(qa, qw, eps=1e-5)
+        rmsnorm(qa, qw, eps=1e-5, out=qb)
+        _assert_close(qb, ref_qa, atol=1.5e-2, rtol=1.5e-2, label=f"3d disjoint qa->qb T={t}")
+
+        # In-place directly inside qkv buffer (must not touch v_3d!)
+        qkv_ip = torch.randn((t, 16 * 64), dtype=torch.bfloat16, device=dev)
+        q2, k2, v2 = qkv_ip.split([12 * 64, 2 * 64, 2 * 64], dim=-1)
+        q2_3d, k2_3d, v2_3d = q2.view(t, 12, 64), k2.view(t, 2, 64), v2.view(t, 2, 64)
+        ref_q2 = rmsnorm_ref(q2_3d, qw, eps=1e-5)
+        ref_k2 = rmsnorm_ref(k2_3d, kw, eps=1e-5)
+        v2_orig = v2_3d.clone()
+        ret_q2 = rmsnorm(q2_3d, qw, eps=1e-5, out=q2_3d)
+        ret_k2 = rmsnorm(k2_3d, kw, eps=1e-5, out=k2_3d)
+        assert ret_q2.data_ptr() == q2_3d.data_ptr() and ret_k2.data_ptr() == k2_3d.data_ptr()
+        _assert_close(q2_3d, ref_q2, atol=1.5e-2, rtol=1.5e-2, label=f"3d inplace q T={t}")
+        _assert_close(k2_3d, ref_k2, atol=1.5e-2, rtol=1.5e-2, label=f"3d inplace k T={t}")
+        assert torch.equal(v2_3d, v2_orig), f"in-place q/k corrupted v T={t}"
+
+    # 3. General strided 3D: D=128 static, 16B-only D=64/128, dynamic D in {8, 24, 256, 1536},
+    #    permuted [H, T, D], interleaved [:, 0::2, :] -> [:, 1::2, :], and broadcast dim 0
+    for d0, d1, d, pad_d1, pad_d, off_d in [
+        (9, 8, 128, 4, 0, 0),      # static H=128 decode
+        (160, 8, 128, 4, 0, 0),    # static H=128 prefill
+        (11, 6, 64, 2, 8, 8),      # 16B-only H=64 -> dynamic subwarp
+        (300, 6, 64, 2, 8, 8),     # 16B-only H=64 prefill -> dynamic subwarp
+        (9, 4, 128, 2, 8, 8),      # 16B-only H=128 -> dynamic warp
+        (7, 5, 8, 3, 8, 0),        # dynamic subwarp H=8
+        (13, 7, 24, 1, 8, 8),      # dynamic subwarp H=24
+        (11, 5, 256, 3, 16, 0),    # dynamic warp H=256
+        (5, 4, 1536, 2, 8, 0),     # dynamic block H=1536
+    ]:
+        buf = torch.randn((d0, d1 + pad_d1, d + pad_d), dtype=torch.bfloat16, device=dev)
+        xs = buf[:, :d1, off_d : off_d + d]
+        w = 0.8 + 0.4 * torch.rand((d,), dtype=torch.bfloat16, device=dev)
+        ref = rmsnorm_ref(xs, w, eps=1e-5)
+        got = rmsnorm(xs, w, eps=1e-5)
+        _assert_close(got, ref, atol=1.5e-2, rtol=1.5e-2, label=f"3d gen {(d0, d1, d, off_d)}")
+
+        # In-place strided 3D
+        rmsnorm(xs, w, eps=1e-5, out=xs)
+        _assert_close(xs, ref, atol=1.5e-2, rtol=1.5e-2, label=f"3d gen inplace {(d0, d1, d, off_d)}")
+
+    # Interleaved disjoint views along dim 1 + permuted [H, T, D] + broadcast dim 0
+    buf_i = torch.randn((17, 12, 64), dtype=torch.bfloat16, device=dev)
+    even, odd = buf_i[:, 0::2, :], buf_i[:, 1::2, :]
+    ref_even = rmsnorm_ref(even, qw, eps=1e-5)
+    rmsnorm(even, qw, eps=1e-5, out=odd)
+    _assert_close(odd, ref_even, atol=1.5e-2, rtol=1.5e-2, label="3d interleaved even->odd")
+
+    buf_p = torch.randn((19, 16, 64), dtype=torch.bfloat16, device=dev)
+    kp = buf_p[:, 12:14, :].permute(1, 0, 2)
+    vp = buf_p[:, 14:16, :].permute(1, 0, 2)
+    ref_kp = rmsnorm_ref(kp, kw, eps=1e-5)
+    rmsnorm(kp, kw, eps=1e-5, out=vp)
+    _assert_close(vp, ref_kp, atol=1.5e-2, rtol=1.5e-2, label="3d permuted disjoint kp->vp")
+
+    bcast_x = torch.randn((1, 12, 64), dtype=torch.bfloat16, device=dev).expand(7, 12, 64)
+    got_bc = rmsnorm(bcast_x, qw, eps=1e-5)
+    _assert_close(got_bc, rmsnorm_ref(bcast_x, qw, eps=1e-5), atol=1.5e-2, rtol=1.5e-2, label="3d bcast x")
+
+    # 4. Fail-fast contracts for 3D strided & overlap detection
+    qkv_f = torch.randn((8, 16 * 64), dtype=torch.bfloat16, device=dev)
+    q_ov1 = qkv_f[:, : 8 * 64].view(8, 8, 64)
+    q_ov2 = qkv_f[:, 4 * 64 : 12 * 64].view(8, 8, 64)
+    _assert_raises(ValueError, lambda: rmsnorm(q_ov1, qw, out=q_ov2), "3d partial col overlap")
+
+    q_full = qkv_f[:, : 12 * 64].view(8, 12, 64)
+    _assert_raises(ValueError, lambda: rmsnorm(q_full[:-1], qw, out=q_full[1:]), "3d shifted token overlap")
+
+    sq_buf = torch.randn((6, 6, 64), dtype=torch.bfloat16, device=dev)
+    _assert_raises(ValueError, lambda: rmsnorm(sq_buf, qw, out=sq_buf.transpose(0, 1)), "3d transposed alias")
+
+    bcast_o3 = torch.empty((1, 12, 64), dtype=torch.bfloat16, device=dev).expand(8, 12, 64)
+    _assert_raises(ValueError, lambda: rmsnorm(q_full, qw, out=bcast_o3), "3d self-overlapping out")
+
+    bad_inner = torch.randn((4, 64, 12), dtype=torch.bfloat16, device=dev).transpose(1, 2)
+    _assert_raises(ValueError, lambda: rmsnorm(bad_inner, qw), "3d stride(2) != 1")
+
+    bad_s0 = torch.randn((4, 12 * 64 + 4), dtype=torch.bfloat16, device=dev)[:, : 12 * 64].view(4, 12, 64)
+    _assert_raises(ValueError, lambda: rmsnorm(bad_s0, qw), "3d stride(0) % 8 != 0")
+
+    bad_s1 = torch.randn((4, 12, 68), dtype=torch.bfloat16, device=dev)[:, :, :64]
+    _assert_raises(ValueError, lambda: rmsnorm(bad_s1, qw), "3d stride(1) % 8 != 0")
+
+    bad_4d = torch.randn((2, 3, 4, 128), dtype=torch.bfloat16, device=dev)[..., :64]
+    _assert_raises(ValueError, lambda: rmsnorm(bad_4d, qw), "4d non-contiguous")
+    print("[PASS] rmsnorm H=64 + fused_add H=64 + strided 3D (qkv.split, disjoint, in-place, dynamic, fail-fast)")
 
 
 def test_fused_q_kv_rmsnorm() -> None:
@@ -393,6 +561,23 @@ def test_norm_attnres_cuda_graph() -> None:
     grp_w = torch.ones((5, 512), dtype=torch.bfloat16, device=dev)
     grp_o = torch.empty((5, bs, 512), dtype=torch.bfloat16, device=dev)
 
+    # H=64 contiguous, fused_add_rmsnorm, DSpark strided 3D q_3d/k_3d, and grouped k_norm [5, bs*2, 64]
+    h64_x = torch.randn((bs, 64), dtype=torch.bfloat16, device=dev)
+    h64_res = torch.randn((bs, 64), dtype=torch.bfloat16, device=dev)
+    h64_w = 0.8 + 0.4 * torch.rand((64,), dtype=torch.bfloat16, device=dev)
+    h64_o = torch.empty_like(h64_x)
+    h64_fa_o = torch.empty_like(h64_x)
+
+    ds_qkv = torch.randn((bs, 16 * 64), dtype=torch.bfloat16, device=dev)
+    ds_q, ds_k, _ = ds_qkv.split([12 * 64, 2 * 64, 2 * 64], dim=-1)
+    ds_q3 = ds_q.view(bs, 12, 64)
+    ds_k3 = ds_k.view(bs, 2, 64)
+    ds_ko = torch.empty((bs, 2, 64), dtype=torch.bfloat16, device=dev)
+
+    grp64_x = torch.randn((5, bs * 2, 64), dtype=torch.bfloat16, device=dev)
+    grp64_w = 0.8 + 0.4 * torch.rand((5, 64), dtype=torch.bfloat16, device=dev)
+    grp64_o = torch.empty_like(grp64_x)
+
     # Fused MTP input (int32 & int64)
     mtp_pos32 = torch.arange(bs, dtype=torch.int32, device=dev)
     mtp_pos64 = torch.arange(bs, dtype=torch.int64, device=dev)
@@ -412,6 +597,11 @@ def test_norm_attnres_cuda_graph() -> None:
         attn_residual(ar_p, ar_b, ar_cw, None, nvb=5, eps=1e-5, out=ar_o2)
         rmsnorm(q_sl, qw, eps=1e-5, out=s_o)
         rmsnorm(grp_x, grp_w, eps=1e-5, out=grp_o)
+        rmsnorm(h64_x, h64_w, eps=1e-5, out=h64_o)
+        fused_add_rmsnorm(h64_x, h64_res, h64_w, eps=1e-5, out=h64_fa_o)
+        rmsnorm(ds_q3, h64_w, eps=1e-5, out=ds_q3)
+        rmsnorm(ds_k3, h64_w, eps=1e-5, out=ds_ko)
+        rmsnorm(grp64_x, grp64_w, eps=1e-5, out=grp64_o)
         fused_q_kv_rmsnorm(q_sl, kv_sl, qw, kvw, eps=1e-5, out_q=rq_o, out_kv=rkv_o)
         fused_mtp_input(mtp_pos32, mtp_emb, mtp_prev, mtp_ew, mtp_hw, eps=1e-5, out=mtp_o32)
         fused_mtp_input(mtp_pos64, mtp_emb, mtp_prev, mtp_ew, mtp_hw, eps=1e-5, out=mtp_o64)
@@ -423,6 +613,10 @@ def test_norm_attnres_cuda_graph() -> None:
         nb_ = torch.randn_like(ar_b)
         nqkv = torch.randn_like(qkv)
         ngrp = torch.randn_like(grp_raw)
+        nh64_x = torch.randn_like(h64_x)
+        nh64_r = torch.randn_like(h64_res)
+        nds_qkv = torch.randn_like(ds_qkv)
+        ngrp64 = torch.randn_like(grp64_x)
         nemb = torch.randn_like(mtp_emb)
         nprev = torch.randn_like(mtp_prev)
         npos = torch.randint(0, 3, (bs,), dtype=torch.int64, device=dev)
@@ -433,6 +627,10 @@ def test_norm_attnres_cuda_graph() -> None:
         ar_b.copy_(nb_)
         qkv.copy_(nqkv)
         grp_raw.copy_(ngrp)
+        h64_x.copy_(nh64_x)
+        h64_res.copy_(nh64_r)
+        ds_qkv.copy_(nds_qkv)
+        grp64_x.copy_(ngrp64)
         mtp_emb.copy_(nemb)
         mtp_prev.copy_(nprev)
         mtp_pos32.copy_(npos.to(torch.int32))
@@ -460,6 +658,13 @@ def test_norm_attnres_cuda_graph() -> None:
         )
         _assert_close(s_o, rmsnorm_ref(nqkv[:, :1536], qw, eps=1e-5), atol=1.5e-2, rtol=1.5e-2, label=f"cg rms {step}")
         _assert_close(grp_o, rmsnorm_grouped_ref(ngrp[..., :512].permute(1, 0, 2), grp_w, eps=1e-5), atol=1.5e-2, rtol=1.5e-2, label=f"cg grp {step}")
+        _assert_close(h64_o, rmsnorm_ref(nh64_x, h64_w, eps=1e-5), atol=1.5e-2, rtol=1.5e-2, label=f"cg h64 {step}")
+        ref_fa_n, ref_fa_r = fused_add_rmsnorm_ref(nh64_x, nh64_r, h64_w, eps=1e-5)
+        _assert_close(h64_fa_o, ref_fa_n, atol=1.5e-2, rtol=1.5e-2, label=f"cg h64 fa {step}")
+        assert torch.equal(h64_res, ref_fa_r)
+        _assert_close(ds_q3, rmsnorm_ref(nds_qkv[:, : 12 * 64].view(bs, 12, 64), h64_w, eps=1e-5), atol=1.5e-2, rtol=1.5e-2, label=f"cg ds q3 {step}")
+        _assert_close(ds_ko, rmsnorm_ref(nds_qkv[:, 12 * 64 : 14 * 64].view(bs, 2, 64), h64_w, eps=1e-5), atol=1.5e-2, rtol=1.5e-2, label=f"cg ds k3 {step}")
+        _assert_close(grp64_o, rmsnorm_grouped_ref(ngrp64, grp64_w, eps=1e-5), atol=1.5e-2, rtol=1.5e-2, label=f"cg grp64 {step}")
         _assert_close(rq_o, rq_ref, atol=1.5e-2, rtol=1.5e-2, label=f"cg fqkv q {step}")
         _assert_close(rkv_o, rkv_ref, atol=1.5e-2, rtol=1.5e-2, label=f"cg fqkv kv {step}")
 
@@ -479,6 +684,7 @@ def main() -> int:
     assert "cutlass" not in sys.modules
     test_attn_residual_extended()
     test_rmsnorm_strided_and_grouped()
+    test_rmsnorm_h64_and_strided_3d()
     test_fused_q_kv_rmsnorm()
     test_fused_mtp_input()
     test_norm_attnres_cuda_graph()

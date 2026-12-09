@@ -20,12 +20,15 @@ from laoyao_ops._core.workspace import get_typed_workspace
 
 _INT32_MAX = (1 << 31) - 1
 _MAX_F32 = 3.4028234e38
-_STATIC_FAST_HIDDEN_SIZES: tuple[int, ...] = (128, 512, 1536, 3584, 7168)
+_STATIC_FAST_HIDDEN_SIZES: tuple[int, ...] = (64, 128, 512, 1536, 3584, 7168)
 _STATIC_BF16_KEYS: dict[int, StaticKey] = {
     h: canonicalize_key(dtype="bf16", hidden_size=h) for h in _STATIC_FAST_HIDDEN_SIZES
 }
 _DYNAMIC_BF16_KEY: StaticKey = canonicalize_key(dtype="bf16", hidden_size="dynamic")
-_GROUPED_BF16_KEY: StaticKey = canonicalize_key(dtype="bf16", hidden_size="dynamic")
+_STATIC_3D_FAST_HIDDEN_SIZES: tuple[int, ...] = (64, 128)
+_STATIC_3D_BF16_KEYS: dict[int, StaticKey] = {
+    h: canonicalize_key(dtype="bf16", hidden_size=h) for h in _STATIC_3D_FAST_HIDDEN_SIZES
+}
 _FUSED_Q_KV_BF16_KEY: StaticKey = canonicalize_key(dtype="bf16")
 _FUSED_MTP_INPUT_KEYS: dict[torch.dtype, StaticKey] = {
     torch.int32: canonicalize_key(dtype="bf16", pos_dtype="int32"),
@@ -65,6 +68,12 @@ def _select_norm_key(hidden_size: int, aligned_32b: bool) -> StaticKey:
     return _DYNAMIC_BF16_KEY
 
 
+def _select_3d_norm_key(hidden_size: int, aligned_32b: bool) -> StaticKey:
+    if aligned_32b and hidden_size in _STATIC_3D_BF16_KEYS:
+        return _STATIC_3D_BF16_KEYS[hidden_size]
+    return _DYNAMIC_BF16_KEY
+
+
 def _validate_eps(op_name: str, eps: float) -> float:
     if isinstance(eps, bool) or not isinstance(eps, (int, float)):
         raise ValueError(f"{op_name} requires a real float eps, got {type(eps).__name__}")
@@ -88,11 +97,18 @@ def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a_start < b_end and b_start < a_end
 
 
+def _periodic_disjoint(
+    a_ptr: int, b_ptr: int, period_bytes: int, span_a_bytes: int, span_b_bytes: int
+) -> bool:
+    if period_bytes <= 0 or span_a_bytes + span_b_bytes > period_bytes:
+        return False
+    rem = (b_ptr - a_ptr) % period_bytes
+    return span_a_bytes <= rem <= period_bytes - span_b_bytes
+
+
 def _strided_2d_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Exact overlap check for row-strided 2D slices (handles disjoint split views like qkv_lora)."""
-    if a.numel() == 0 or b.numel() == 0:
-        return False
-    if not _buffers_overlap(a, b):
+    if a.numel() == 0 or b.numel() == 0 or not _buffers_overlap(a, b):
         return False
     if (
         a.ndim == 2
@@ -104,18 +120,127 @@ def _strided_2d_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
         and a.element_size() == b.element_size()
     ):
         es = a.element_size()
-        s_bytes = a.stride(0) * es
-        wa_bytes = a.shape[1] * es
-        wb_bytes = b.shape[1] * es
-        if wa_bytes + wb_bytes <= s_bytes:
-            rem = (b.data_ptr() - a.data_ptr()) % s_bytes
-            if wa_bytes <= rem <= s_bytes - wb_bytes:
+        if _periodic_disjoint(
+            a.data_ptr(), b.data_ptr(), a.stride(0) * es, a.shape[1] * es, b.shape[1] * es
+        ):
+            return False
+    return True
+
+
+def _strided_3d_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Sound overlap check for 3D `[D0, D1, H]` views (allows disjoint slices of a shared buffer)."""
+    if a.numel() == 0 or b.numel() == 0 or not _buffers_overlap(a, b):
+        return False
+    if (
+        a.ndim == 3
+        and b.ndim == 3
+        and a.stride(2) == 1
+        and b.stride(2) == 1
+        and a.stride(0) >= 0
+        and a.stride(1) >= 0
+        and b.stride(0) >= 0
+        and b.stride(1) >= 0
+        and a.element_size() == b.element_size()
+    ):
+        es = a.element_size()
+        sa0, sa1, _ = a.stride()
+        sb0, sb1, _ = b.stride()
+        da0, da1, ha = a.shape
+        db0, db1, hb = b.shape
+        ap, bp = a.data_ptr(), b.data_ptr()
+        if sa0 == sb0 > 0:
+            if _periodic_disjoint(
+                ap, bp, sa0 * es, ((da1 - 1) * sa1 + ha) * es, ((db1 - 1) * sb1 + hb) * es
+            ):
+                return False
+            if (sa1 % sa0) == 0 and (sb1 % sa0) == 0 and _periodic_disjoint(
+                ap, bp, sa0 * es, ha * es, hb * es
+            ):
+                return False
+        if sa1 == sb1 > 0:
+            if _periodic_disjoint(
+                ap, bp, sa1 * es, ((da0 - 1) * sa0 + ha) * es, ((db0 - 1) * sb0 + hb) * es
+            ):
+                return False
+            if (sa0 % sa1) == 0 and (sb0 % sa1) == 0 and _periodic_disjoint(
+                ap, bp, sa1 * es, ha * es, hb * es
+            ):
                 return False
     return True
 
 
 def _same_2d_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a.data_ptr() == b.data_ptr() and a.stride() == b.stride()
+
+
+def _same_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return a.data_ptr() == b.data_ptr() and all(
+        sa == sb for sz, sa, sb in zip(a.shape, a.stride(), b.stride()) if sz > 1
+    )
+
+
+def _validate_3d_rmsnorm_tensors(
+    op_label: str,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out_buf: torch.Tensor,
+) -> tuple[int, bool]:
+    """Validate 3D `[D0, D1, H]` strided x/out layout, aliasing, and alignment."""
+    d0, d1, h = x.shape
+    num_rows = d0 * d1
+    if num_rows > _INT32_MAX:
+        raise ValueError(f"{op_label} supports at most {_INT32_MAX} rows, got {num_rows}")
+    if x.stride(2) != 1 or x.stride(0) < 0 or x.stride(1) < 0:
+        raise ValueError(
+            f"{op_label} requires unit inner stride and non-negative strides for 3D x, got {x.stride()}"
+        )
+    if out_buf.stride(2) != 1 or out_buf.stride(0) < 0 or out_buf.stride(1) < 0:
+        raise ValueError(
+            f"{op_label} requires unit inner stride and non-negative strides for 3D out, got {out_buf.stride()}"
+        )
+    s0, s1 = out_buf.stride(0), out_buf.stride(1)
+    if d0 > 1 and d1 > 1:
+        outer_major_ok = s1 >= h and s0 >= (d1 - 1) * s1 + h
+        inner_major_ok = s0 >= h and s1 >= (d0 - 1) * s0 + h
+        if not (outer_major_ok or inner_major_ok):
+            raise ValueError(f"{op_label} out rows must not overlap, got stride={out_buf.stride()}")
+    elif d0 > 1 and s0 < h:
+        raise ValueError(f"{op_label} out rows must not overlap, got stride={out_buf.stride()}")
+    elif d1 > 1 and s1 < h:
+        raise ValueError(f"{op_label} out rows must not overlap, got stride={out_buf.stride()}")
+
+    if _buffers_overlap(out_buf, weight):
+        raise ValueError("rmsnorm out must not alias weight")
+    if _strided_3d_overlap(out_buf, x) and not _same_layout(out_buf, x):
+        raise ValueError("rmsnorm out may only alias x with identical layout (in-place)")
+
+    if num_rows == 0:
+        return 0, True
+
+    if (
+        (x.data_ptr() & 15) != 0
+        or (weight.data_ptr() & 15) != 0
+        or (out_buf.data_ptr() & 15) != 0
+    ):
+        raise ValueError("rmsnorm requires at least 16-byte aligned x, weight, and out tensors")
+    if d0 > 1 and ((x.stride(0) % 8) != 0 or (out_buf.stride(0) % 8) != 0):
+        raise ValueError(
+            f"{op_label} requires stride(0) divisible by 8, "
+            f"got x.stride(0)={x.stride(0)}, out.stride(0)={out_buf.stride(0)}"
+        )
+    if d1 > 1 and ((x.stride(1) % 8) != 0 or (out_buf.stride(1) % 8) != 0):
+        raise ValueError(
+            f"{op_label} requires stride(1) divisible by 8, "
+            f"got x.stride(1)={x.stride(1)}, out.stride(1)={out_buf.stride(1)}"
+        )
+    aligned_32b = (
+        (x.data_ptr() & 31) == 0
+        and (weight.data_ptr() & 31) == 0
+        and (out_buf.data_ptr() & 31) == 0
+        and (d0 <= 1 or ((x.stride(0) % 16) == 0 and (out_buf.stride(0) % 16) == 0))
+        and (d1 <= 1 or ((x.stride(1) % 16) == 0 and (out_buf.stride(1) % 16) == 0))
+    )
+    return num_rows, aligned_32b
 
 
 def rmsnorm(
@@ -127,8 +252,10 @@ def rmsnorm(
     """RMSNorm over the last dimension of a BF16 CUDA tensor (`H > 0, H % 8 == 0`).
 
     Supports:
-      - Standard 1D weight `[H]` with contiguous `[..., H]` or row-strided 2D `[T, H]`
-        (`stride(1) == 1, stride(0) >= 0, stride(0) % 8 == 0`, 16B aligned) input/output.
+      - Standard 1D weight `[H]` with contiguous `[..., H]`, row-strided 2D `[T, H]`
+        (`stride(1) == 1, stride(0) >= 0, stride(0) % 8 == 0`, 16B aligned), or
+        strided 3D `[D0, D1, H]` (`stride(2) == 1`, non-negative `stride(0)/stride(1)`
+        divisible by 8, 16B aligned; e.g. `qkv.split(...).view(T, H_q, D)`).
       - Grouped 2D weight `[L, H]` (contiguous) with 3D `[L, T, H]` input/output
         (contiguous or `stride(2) == 1`, non-negative `stride(0)/stride(1)` divisible by 8),
         normalizing each layer slice `l` with `weight[l, :]` in a single AOT launch.
@@ -156,73 +283,22 @@ def rmsnorm(
             raise ValueError(
                 f"grouped rmsnorm with 2D weight requires 3D input [L, T, H], got shape {tuple(x.shape)}"
             )
-        num_layers, num_tokens, _ = x.shape
+        num_layers = x.shape[0]
         if weight.shape != (num_layers, h):
             raise ValueError(
                 f"2D weight must have shape ({num_layers}, {h}), got {tuple(weight.shape)}"
-            )
-        if num_layers * num_tokens > _INT32_MAX:
-            raise ValueError(
-                f"rmsnorm grouped supports at most {_INT32_MAX} rows, got {num_layers * num_tokens}"
-            )
-        if x.stride(2) != 1 or x.stride(0) < 0 or x.stride(1) < 0:
-            raise ValueError(
-                f"rmsnorm grouped requires unit inner stride and non-negative strides for 3D x, got {x.stride()}"
             )
         if out is None:
             out_buf = torch.empty(x.shape, dtype=x.dtype, device=dev)
         else:
             if out.shape != x.shape or out.dtype != x.dtype or out.device != dev:
                 raise ValueError("out must match x in shape, dtype, and device")
-            if out.stride(2) != 1 or out.stride(0) < 0 or out.stride(1) < 0:
-                raise ValueError(
-                    f"rmsnorm grouped requires unit inner stride and non-negative strides for 3D out, got {out.stride()}"
-                )
-            s0, s1 = out.stride(0), out.stride(1)
-            if num_layers > 1 and num_tokens > 1:
-                layer_major_ok = s1 >= h and s0 >= num_tokens * s1
-                token_major_ok = s0 >= h and s1 >= num_layers * s0
-                if not (layer_major_ok or token_major_ok):
-                    raise ValueError(
-                        f"rmsnorm grouped out rows must not overlap, got stride={out.stride()}"
-                    )
-            elif num_layers > 1 and s0 < h:
-                raise ValueError(
-                    f"rmsnorm grouped out rows must not overlap, got stride={out.stride()}"
-                )
-            elif num_tokens > 1 and s1 < h:
-                raise ValueError(
-                    f"rmsnorm grouped out rows must not overlap, got stride={out.stride()}"
-                )
             out_buf = out
 
-        if _buffers_overlap(out_buf, weight):
-            raise ValueError("rmsnorm out must not alias weight")
-        if _buffers_overlap(out_buf, x) and not (
-            out_buf.data_ptr() == x.data_ptr() and out_buf.stride() == x.stride()
-        ):
-            raise ValueError("rmsnorm out may only alias x with identical layout (in-place)")
-
-        if num_layers > 0 and num_tokens > 0:
-            if (
-                (x.data_ptr() & 15) != 0
-                or (weight.data_ptr() & 15) != 0
-                or (out_buf.data_ptr() & 15) != 0
-            ):
-                raise ValueError("rmsnorm requires at least 16-byte aligned x, weight, and out tensors")
-            if num_layers > 1 and ((x.stride(0) % 8) != 0 or (out_buf.stride(0) % 8) != 0):
-                raise ValueError(
-                    f"rmsnorm grouped requires stride(0) divisible by 8, "
-                    f"got x.stride(0)={x.stride(0)}, out.stride(0)={out_buf.stride(0)}"
-                )
-            if num_tokens > 1 and ((x.stride(1) % 8) != 0 or (out_buf.stride(1) % 8) != 0):
-                raise ValueError(
-                    f"rmsnorm grouped requires stride(1) divisible by 8, "
-                    f"got x.stride(1)={x.stride(1)}, out.stride(1)={out_buf.stride(1)}"
-                )
-
-        aot_fn = require_aot_kernel("rmsnorm_grouped", _GROUPED_BF16_KEY, device_index=dev.index)
-        if num_layers == 0 or num_tokens == 0:
+        num_rows, aligned_32b = _validate_3d_rmsnorm_tensors("rmsnorm grouped", x, weight, out_buf)
+        key = _select_3d_norm_key(h, aligned_32b)
+        aot_fn = require_aot_kernel("rmsnorm_grouped", key, device_index=dev.index)
+        if num_rows == 0:
             return out_buf
         aot_fn(x, weight, out_buf, float(eps))
         return out_buf
@@ -236,6 +312,15 @@ def rmsnorm(
         if out.shape != x.shape or out.dtype != x.dtype or out.device != dev:
             raise ValueError("out must match x in shape, dtype, and device")
         out_buf = out
+
+    if x.ndim == 3 and not (x.is_contiguous() and out_buf.is_contiguous()):
+        num_rows, aligned_32b = _validate_3d_rmsnorm_tensors("rmsnorm 3D", x, weight, out_buf)
+        key = _select_3d_norm_key(h, aligned_32b)
+        aot_fn = require_aot_kernel("rmsnorm_3d", key, device_index=dev.index)
+        if num_rows == 0:
+            return out_buf
+        aot_fn(x, weight, out_buf, float(eps))
+        return out_buf
 
     if x.ndim == 2:
         if x.stride(1) != 1 or x.stride(0) < 0:
@@ -255,9 +340,9 @@ def rmsnorm(
             raise ValueError("rmsnorm out may only alias x with identical layout (in-place)")
     else:
         if not x.is_contiguous():
-            raise ValueError("rmsnorm requires contiguous x for ndim > 2 with 1D weight")
+            raise ValueError("rmsnorm requires contiguous x for ndim > 3 with 1D weight")
         if not out_buf.is_contiguous():
-            raise ValueError("rmsnorm requires contiguous out for ndim > 2 with 1D weight")
+            raise ValueError("rmsnorm requires contiguous out for ndim > 3 with 1D weight")
         x_2d = x.view(-1, h)
         out_2d = out_buf.view(-1, h)
         num_rows = x_2d.shape[0]

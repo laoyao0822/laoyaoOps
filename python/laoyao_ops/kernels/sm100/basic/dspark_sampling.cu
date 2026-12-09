@@ -356,6 +356,22 @@ __device__ __forceinline__ uint64_t pack_val_idx(float val, int32_t idx) {
   return (static_cast<uint64_t>(ordered) << 32) | static_cast<uint64_t>(inv_idx);
 }
 
+[[maybe_unused]] __device__ __forceinline__ uint64_t pack_fallback_val_idx(float val, int32_t idx) {
+  if (isnan(val)) val = -INFINITY;
+  val = val + 0.0f;
+  const uint32_t u = __float_as_uint(val);
+  const uint32_t sign_mask = 0u - (u >> 31);
+  const uint32_t ordered = u ^ (sign_mask | 0x80000000u);
+  // 3-tier total order in uint64_t high 32 bits:
+  //   [0x00800000 .. 0xFF800000] : valid finite/+inf residual (pack_val_idx)
+  //   [0x00000002 .. 0x00400001] : degenerate surviving target fallback (t_val > -inf, res == -inf)
+  //   0x00000001                 : masked -inf/NaN token
+  //   0x00000000                 : empty split
+  const uint32_t tag = 2u + (ordered >> 10);
+  const uint32_t inv_idx = static_cast<uint32_t>(idx) ^ 0xFFFFFFFFu;
+  return (static_cast<uint64_t>(tag) << 32) | static_cast<uint64_t>(inv_idx);
+}
+
 __device__ __forceinline__ int32_t unpack_idx(uint64_t packed) {
   return static_cast<int32_t>(static_cast<uint32_t>(packed & 0xFFFFFFFFull) ^ 0xFFFFFFFFu);
 }
@@ -1791,6 +1807,9 @@ __device__ __forceinline__ void eval_rej_logits_hit_mask(
     float d_lse,
     float& best_val,
     int32_t& best_idx,
+    float& fb_val,
+    int32_t& fb_idx,
+    int32_t& masked_idx,
     float& thresh,
     float& thresh_lo,
     float& thresh_adj) {
@@ -1799,19 +1818,32 @@ __device__ __forceinline__ void eval_rej_logits_hit_mask(
     hit_mask &= (hit_mask - 1u);
     const int32_t v = base + k;
     const float t_raw = load_elem_f32<kTargetBf16>(t_row, v);
-    if (isnan(t_raw) || t_raw == -INFINITY || (use_res_onehot && v == rej_draft)) {
-      if (best_idx == INT_MAX) best_idx = v;
+    if (isnan(t_raw) || t_raw == -INFINITY) {
+      if (v < masked_idx) masked_idx = v;
       continue;
     }
     float t_val = do_div ? (t_raw / temp) : t_raw;
-    if (isnan(t_val)) t_val = -INFINITY;
+    if (isnan(t_val) || !(t_val > -INFINITY)) {
+      if (v < masked_idx) masked_idx = v;
+      continue;
+    }
+    if (use_res_onehot && v == rej_draft) {
+      if (!(best_val > -INFINITY)) {
+        const uint32_t r = murmur3_finish(h_prefix, static_cast<uint32_t>(v));
+        update_best(t_val + gumbel_noise_from_r_slow(r), v, fb_val, fb_idx);
+      }
+      continue;
+    }
     const float up = use_res_draft ? safe_log_prob(t_val, t_lse) : t_val;
     if (!(up > -INFINITY)) {
-      if (best_idx == INT_MAX) best_idx = v;
+      if (!(best_val > -INFINITY)) {
+        const uint32_t r = murmur3_finish(h_prefix, static_cast<uint32_t>(v));
+        update_best(t_val + gumbel_noise_from_r_slow(r), v, fb_val, fb_idx);
+      }
       continue;
     }
     const uint32_t r = murmur3_finish(h_prefix, static_cast<uint32_t>(v));
-    if (best_idx != INT_MAX && fmaf(static_cast<float>(__clz(r)), kLn2Upper, up) < thresh_adj) {
+    if (thresh_adj > -INFINITY && fmaf(static_cast<float>(__clz(r)), kLn2Upper, up) < thresh_adj) {
       continue;
     }
     float res_logit = up;
@@ -1833,7 +1865,9 @@ __device__ __forceinline__ void eval_rej_logits_hit_mask(
       }
     }
     if (!(res_logit > -INFINITY)) {
-      if (best_idx == INT_MAX) best_idx = v;
+      if (!(best_val > -INFINITY)) {
+        update_best(t_val + gumbel_noise_from_r_slow(r), v, fb_val, fb_idx);
+      }
       continue;
     }
     const float score = res_logit + gumbel_noise_from_r_slow(r);
@@ -1863,28 +1897,54 @@ __device__ __forceinline__ void eval_rej_logits_cand(
     float d_lse,
     float& best_val,
     int32_t& best_idx,
+    float& fb_val,
+    int32_t& fb_idx,
+    int32_t& masked_idx,
     float& thresh,
     float& thresh_lo,
     float& thresh_adj) {
-  if (isnan(t_raw) || t_raw == -INFINITY || (use_res_onehot && v == rej_draft)) {
-    if (best_idx == INT_MAX) best_idx = v;
+  if (isnan(t_raw) || t_raw == -INFINITY) {
+    if (v < masked_idx) masked_idx = v;
     return;
   }
   const float t_est = do_div ? (use_fast_inv ? (t_raw * inv_temp) : (t_raw / temp)) : t_raw;
-  const float upper_logit = use_res_draft ? safe_log_prob(t_est, t_lse) : t_est;
-  if (!(upper_logit > -INFINITY)) {
-    if (best_idx == INT_MAX) best_idx = v;
+  if (isnan(t_est) || !(t_est > -INFINITY)) {
+    if (v < masked_idx) masked_idx = v;
     return;
   }
-  if (best_idx != INT_MAX && upper_logit + kGumbelMaxBound < thresh_lo) {
+  if (use_res_onehot && v == rej_draft) {
+    if (!(best_val > -INFINITY)) {
+      float t_val = do_div ? (t_raw / temp) : t_raw;
+      if (t_val > -INFINITY) {
+        const uint32_t r = murmur3_finish(h_prefix, static_cast<uint32_t>(v));
+        update_best(t_val + gumbel_noise_from_r_slow(r), v, fb_val, fb_idx);
+      }
+    }
+    return;
+  }
+  const float upper_logit = use_res_draft ? safe_log_prob(t_est, t_lse) : t_est;
+  if (!(upper_logit > -INFINITY)) {
+    if (!(best_val > -INFINITY)) {
+      float t_val = do_div ? (t_raw / temp) : t_raw;
+      if (t_val > -INFINITY) {
+        const uint32_t r = murmur3_finish(h_prefix, static_cast<uint32_t>(v));
+        update_best(t_val + gumbel_noise_from_r_slow(r), v, fb_val, fb_idx);
+      }
+    }
+    return;
+  }
+  if (thresh_lo > -INFINITY && upper_logit + kGumbelMaxBound < thresh_lo) {
     return;
   }
   const uint32_t r = murmur3_finish(h_prefix, static_cast<uint32_t>(v));
-  if (best_idx != INT_MAX && fmaf(static_cast<float>(__clz(r)), kLn2Upper, upper_logit) < thresh_adj) {
+  if (thresh_adj > -INFINITY && fmaf(static_cast<float>(__clz(r)), kLn2Upper, upper_logit) < thresh_adj) {
     return;
   }
   float t_val = do_div ? (t_raw / temp) : t_raw;
-  if (isnan(t_val)) t_val = -INFINITY;
+  if (isnan(t_val) || !(t_val > -INFINITY)) {
+    if (v < masked_idx) masked_idx = v;
+    return;
+  }
   float res_logit = t_val;
   if (use_res_draft) {
     const float log_p = safe_log_prob(t_val, t_lse);
@@ -1911,7 +1971,9 @@ __device__ __forceinline__ void eval_rej_logits_cand(
     }
   }
   if (!(res_logit > -INFINITY)) {
-    if (best_idx == INT_MAX) best_idx = v;
+    if (!(best_val > -INFINITY)) {
+      update_best(t_val + gumbel_noise_from_r_slow(r), v, fb_val, fb_idx);
+    }
     return;
   }
   const float score = res_logit + gumbel_noise_from_r_slow(r);
@@ -2034,6 +2096,9 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
 
     float best_val = -INFINITY;
     int32_t best_idx = INT_MAX;
+    float fb_val = -INFINITY;
+    int32_t fb_idx = INT_MAX;
+    int32_t masked_idx = INT_MAX;
     float thresh = -INFINITY;
     float thresh_lo = -INFINITY;
     float thresh_adj = -INFINITY;
@@ -2043,7 +2108,7 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
       eval_rej_logits_cand<kDraftBf16>(
           load_elem_f32<kTargetBf16>(t_row, seed_idx), seed_idx, d_row, h_prefix, do_div,
           use_fast_inv, temp, inv_temp, use_res_draft, use_res_onehot, rej_draft, t_lse, d_lse,
-          best_val, best_idx, thresh, thresh_lo, thresh_adj);
+          best_val, best_idx, fb_val, fb_idx, masked_idx, thresh, thresh_lo, thresh_adj);
       const float bmax = block_max_f32(best_val, reinterpret_cast<float*>(smem_warp));
       if (bmax > thresh) {
         thresh = bmax;
@@ -2082,9 +2147,10 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
           const int32_t base = v_start + vi * 16;
           const u32x8 vec = load_u32x8_l2(tp + base);
           const float vmax = vec8_bf16_max(vec);
-          if (isnan(vmax)) {
-            if (best_idx == INT_MAX) best_idx = base;
-          } else if (best_idx == INT_MAX || (vmax * scale - lse_sub) + kGumbelMaxBound >= thresh_lo) {
+          if (!(vmax > -INFINITY)) {
+            if (base < masked_idx) masked_idx = base;
+          } else if (!(thresh_lo > -INFINITY) || (vmax * scale - lse_sub) + kGumbelMaxBound >= thresh_lo) {
+            if (base < masked_idx) masked_idx = base;
             uint32_t hit_mask = 0u;
             uint32_t m = static_cast<uint32_t>(base) * 0xCC9E2D51u;
 #pragma unroll
@@ -2097,10 +2163,10 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
               m += 0xCC9E2D51u;
               const uint32_t r1 = murmur3_finish_mul(h_prefix, m);
               m += 0xCC9E2D51u;
-              if (fmaf(static_cast<float>(__clz(r0)), kLn2Upper, u0) >= thresh_adj) {
+              if (u0 > -INFINITY && (!(thresh_adj > -INFINITY) || fmaf(static_cast<float>(__clz(r0)), kLn2Upper, u0) >= thresh_adj)) {
                 hit_mask |= (1u << (2 * w));
               }
-              if (fmaf(static_cast<float>(__clz(r1)), kLn2Upper, u1) >= thresh_adj) {
+              if (u1 > -INFINITY && (!(thresh_adj > -INFINITY) || fmaf(static_cast<float>(__clz(r1)), kLn2Upper, u1) >= thresh_adj)) {
                 hit_mask |= (1u << (2 * w + 1));
               }
             }
@@ -2108,7 +2174,7 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
               eval_rej_logits_hit_mask<true, kDraftBf16>(
                   t_row, d_row, base, hit_mask, h_prefix, do_div, temp,
                   use_res_draft, use_res_onehot, rej_draft, t_lse, d_lse,
-                  best_val, best_idx, thresh, thresh_lo, thresh_adj);
+                  best_val, best_idx, fb_val, fb_idx, masked_idx, thresh, thresh_lo, thresh_adj);
             }
           }
           sync_thresh(vi, n_vec, n_full);
@@ -2121,9 +2187,10 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
           const int32_t base = v_start + vi * 8;
           const uint4 vec = load_u32x4_l2(tp + base);
           const float vmax = vec4_bf16_max(vec);
-          if (isnan(vmax)) {
-            if (best_idx == INT_MAX) best_idx = base;
-          } else if (best_idx == INT_MAX || (vmax * scale - lse_sub) + kGumbelMaxBound >= thresh_lo) {
+          if (!(vmax > -INFINITY)) {
+            if (base < masked_idx) masked_idx = base;
+          } else if (!(thresh_lo > -INFINITY) || (vmax * scale - lse_sub) + kGumbelMaxBound >= thresh_lo) {
+            if (base < masked_idx) masked_idx = base;
             const uint32_t words[4] = {vec.x, vec.y, vec.z, vec.w};
             uint32_t hit_mask = 0u;
             uint32_t m = static_cast<uint32_t>(base) * 0xCC9E2D51u;
@@ -2137,10 +2204,10 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
               m += 0xCC9E2D51u;
               const uint32_t r1 = murmur3_finish_mul(h_prefix, m);
               m += 0xCC9E2D51u;
-              if (fmaf(static_cast<float>(__clz(r0)), kLn2Upper, u0) >= thresh_adj) {
+              if (u0 > -INFINITY && (!(thresh_adj > -INFINITY) || fmaf(static_cast<float>(__clz(r0)), kLn2Upper, u0) >= thresh_adj)) {
                 hit_mask |= (1u << (2 * w));
               }
-              if (fmaf(static_cast<float>(__clz(r1)), kLn2Upper, u1) >= thresh_adj) {
+              if (u1 > -INFINITY && (!(thresh_adj > -INFINITY) || fmaf(static_cast<float>(__clz(r1)), kLn2Upper, u1) >= thresh_adj)) {
                 hit_mask |= (1u << (2 * w + 1));
               }
             }
@@ -2148,7 +2215,7 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
               eval_rej_logits_hit_mask<true, kDraftBf16>(
                   t_row, d_row, base, hit_mask, h_prefix, do_div, temp,
                   use_res_draft, use_res_onehot, rej_draft, t_lse, d_lse,
-                  best_val, best_idx, thresh, thresh_lo, thresh_adj);
+                  best_val, best_idx, fb_val, fb_idx, masked_idx, thresh, thresh_lo, thresh_adj);
             }
           }
           sync_thresh(vi, n_vec, n_full);
@@ -2158,7 +2225,7 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
         eval_rej_logits_cand<kDraftBf16>(
             __bfloat162float(tp[v]), v, d_row, h_prefix, do_div, use_fast_inv, temp, inv_temp,
             use_res_draft, use_res_onehot, rej_draft, t_lse, d_lse,
-            best_val, best_idx, thresh, thresh_lo, thresh_adj);
+            best_val, best_idx, fb_val, fb_idx, masked_idx, thresh, thresh_lo, thresh_adj);
       }
     } else {
       const float* tp = static_cast<const float*>(t_row);
@@ -2172,9 +2239,10 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
           const int32_t base = v_start + vi * 8;
           const u32x8 vec = load_u32x8_l2(tp + base);
           const float vmax = vec8_f32_max(vec);
-          if (isnan(vmax)) {
-            if (best_idx == INT_MAX) best_idx = base;
-          } else if (best_idx == INT_MAX || (vmax * scale - lse_sub) + kGumbelMaxBound >= thresh_lo) {
+          if (!(vmax > -INFINITY)) {
+            if (base < masked_idx) masked_idx = base;
+          } else if (!(thresh_lo > -INFINITY) || (vmax * scale - lse_sub) + kGumbelMaxBound >= thresh_lo) {
+            if (base < masked_idx) masked_idx = base;
             uint32_t hit_mask = 0u;
             uint32_t m = static_cast<uint32_t>(base) * 0xCC9E2D51u;
 #pragma unroll
@@ -2182,7 +2250,7 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
               const float u = fmaxf(__uint_as_float(vec.v[k]), -INFINITY) * scale - lse_sub;
               const uint32_t r = murmur3_finish_mul(h_prefix, m);
               m += 0xCC9E2D51u;
-              if (fmaf(static_cast<float>(__clz(r)), kLn2Upper, u) >= thresh_adj) {
+              if (u > -INFINITY && (!(thresh_adj > -INFINITY) || fmaf(static_cast<float>(__clz(r)), kLn2Upper, u) >= thresh_adj)) {
                 hit_mask |= (1u << k);
               }
             }
@@ -2190,7 +2258,7 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
               eval_rej_logits_hit_mask<false, kDraftBf16>(
                   t_row, d_row, base, hit_mask, h_prefix, do_div, temp,
                   use_res_draft, use_res_onehot, rej_draft, t_lse, d_lse,
-                  best_val, best_idx, thresh, thresh_lo, thresh_adj);
+                  best_val, best_idx, fb_val, fb_idx, masked_idx, thresh, thresh_lo, thresh_adj);
             }
           }
           sync_thresh(vi, n_vec, n_full);
@@ -2203,9 +2271,10 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
           const int32_t base = v_start + vi * 4;
           const uint4 vec = load_u32x4_l2(tp + base);
           const float vmax = vec4_f32_max(vec);
-          if (isnan(vmax)) {
-            if (best_idx == INT_MAX) best_idx = base;
-          } else if (best_idx == INT_MAX || (vmax * scale - lse_sub) + kGumbelMaxBound >= thresh_lo) {
+          if (!(vmax > -INFINITY)) {
+            if (base < masked_idx) masked_idx = base;
+          } else if (!(thresh_lo > -INFINITY) || (vmax * scale - lse_sub) + kGumbelMaxBound >= thresh_lo) {
+            if (base < masked_idx) masked_idx = base;
             const float vals[4] = {
                 __uint_as_float(vec.x), __uint_as_float(vec.y),
                 __uint_as_float(vec.z), __uint_as_float(vec.w)};
@@ -2216,7 +2285,7 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
               const float u = fmaxf(vals[k], -INFINITY) * scale - lse_sub;
               const uint32_t r = murmur3_finish_mul(h_prefix, m);
               m += 0xCC9E2D51u;
-              if (fmaf(static_cast<float>(__clz(r)), kLn2Upper, u) >= thresh_adj) {
+              if (u > -INFINITY && (!(thresh_adj > -INFINITY) || fmaf(static_cast<float>(__clz(r)), kLn2Upper, u) >= thresh_adj)) {
                 hit_mask |= (1u << k);
               }
             }
@@ -2224,7 +2293,7 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
               eval_rej_logits_hit_mask<false, kDraftBf16>(
                   t_row, d_row, base, hit_mask, h_prefix, do_div, temp,
                   use_res_draft, use_res_onehot, rej_draft, t_lse, d_lse,
-                  best_val, best_idx, thresh, thresh_lo, thresh_adj);
+                  best_val, best_idx, fb_val, fb_idx, masked_idx, thresh, thresh_lo, thresh_adj);
             }
           }
           sync_thresh(vi, n_vec, n_full);
@@ -2234,10 +2303,19 @@ dspark_rej_logits_stage3a_kernel(LogitsRejectParams p) {
         eval_rej_logits_cand<kDraftBf16>(
             tp[v], v, d_row, h_prefix, do_div, use_fast_inv, temp, inv_temp,
             use_res_draft, use_res_onehot, rej_draft, t_lse, d_lse,
-            best_val, best_idx, thresh, thresh_lo, thresh_adj);
+            best_val, best_idx, fb_val, fb_idx, masked_idx, thresh, thresh_lo, thresh_adj);
       }
     }
-    local_packed = (best_idx == INT_MAX) ? 0ull : pack_val_idx(best_val, best_idx);
+    if (best_val > -INFINITY) {
+      local_packed = pack_val_idx(best_val, best_idx);
+    } else if (fb_idx != INT_MAX) {
+      local_packed = pack_fallback_val_idx(fb_val, fb_idx);
+    } else if (masked_idx != INT_MAX) {
+      local_packed =
+          (1ull << 32) | static_cast<uint64_t>(static_cast<uint32_t>(masked_idx) ^ 0xFFFFFFFFu);
+    } else {
+      local_packed = 0ull;
+    }
   }
 
   const uint64_t cta_best = block_max_u64(local_packed, smem_warp);

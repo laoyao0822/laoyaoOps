@@ -15,6 +15,8 @@ from laoyao_ops.api.attention import (
     mla_output_gate,
     mla_q_concat_quant,
     mla_value_gate,
+    paged_gqa_fwd,
+    paged_kv_cache_insert,
     sparse_mla_fwd,
     sparse_mla_fwd_bf16,
     sparse_mla_fwd_fp8,
@@ -81,8 +83,10 @@ from laoyao_ops.api.residual import attn_residual
 from laoyao_ops.api.rope import index_rope, rotary_embedding
 from laoyao_ops.api.sampling import (
     argmax_sample,
+    dspark_markov_sample_step,
     dspark_rejection_sample,
     gumbel_noised_argmax,
+    top_k_top_p_mask_logits,
     top_k_top_p_sample,
     top_p_sample,
 )
@@ -104,6 +108,7 @@ __all__ = [
     "dsa_indexer_mqa_logits_prefill",
     "dsa_indexer_q_quant_fold",
     "dsa_topk_select",
+    "dspark_markov_sample_step",
     "dspark_rejection_sample",
     "fp8_quant",
     "fp8_static_quant",
@@ -143,6 +148,8 @@ __all__ = [
     "pack_kda_recoverssm_commit_table",
     "pack_kda_state_copy_table",
     "pack_mxfp4_moe_weights",
+    "paged_gqa_fwd",
+    "paged_kv_cache_insert",
     "rmsnorm",
     "rotary_embedding",
     "silu_and_mul",
@@ -155,6 +162,7 @@ __all__ = [
     "sparse_mla_fwd_fp8",
     "sparse_mla_fwd_fp8_ds",
     "sparse_mla_index_remap",
+    "top_k_top_p_mask_logits",
     "top_k_top_p_sample",
     "top_p_sample",
 ]

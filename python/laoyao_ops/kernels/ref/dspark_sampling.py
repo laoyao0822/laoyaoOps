@@ -185,6 +185,130 @@ def gumbel_noised_argmax_ref(
     return torch.argmax(scores, dim=-1).to(torch.int32)
 
 
+def top_k_top_p_mask_logits_ref(
+    logits: torch.Tensor,
+    *,
+    top_k: Optional[torch.Tensor] = None,
+    top_p: Optional[torch.Tensor] = None,
+    temperatures: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Pure PyTorch ground-truth reference for `top_k_top_p_mask_logits`.
+
+    Supports 2D `[N, V]` and 3D `[B, S, V]` BF16/FP32 tensors, optional `[B]` `top_k`/`top_p`/
+    `temperatures` broadcast across `S`, and optional in-place or out-of-place `out`.
+    """
+    dev = logits.device
+    orig_ndim = logits.ndim
+    if orig_ndim == 2:
+        b, v = logits.shape
+        s = 1
+        x3 = logits.unsqueeze(1)
+    elif orig_ndim == 3:
+        b, s, v = logits.shape
+        x3 = logits
+    else:
+        raise ValueError(f"top_k_top_p_mask_logits_ref expects 2D or 3D logits, got {logits.ndim}D")
+
+    res3 = torch.empty((b, s, v), dtype=logits.dtype, device=dev)
+    neg_inf_out = torch.tensor(float("-inf"), dtype=logits.dtype, device=dev)
+    neg_inf_f32 = torch.tensor(float("-inf"), dtype=torch.float32, device=dev)
+
+    for bi in range(b):
+        if temperatures is not None:
+            temp = float(temperatures[bi].item())
+            is_greedy = not (temp > 0.0)
+            do_scale = (not is_greedy) and (temp != 1.0)
+            inv_temp = (1.0 / temp) if do_scale else 1.0
+            use_inv = (not do_scale) or (
+                math.isfinite(inv_temp) and inv_temp > 0.0 and 1e-30 < temp < 1e30
+            )
+        else:
+            temp = 1.0
+            is_greedy = False
+            do_scale = False
+            inv_temp = 1.0
+            use_inv = True
+
+        k_val = 0 if top_k is None else int(top_k[bi].item())
+        k_active = (not is_greedy) and (top_k is not None) and (0 < k_val < v)
+        p_val = 1.0 if top_p is None else float(top_p[bi].item())
+        p_active = (not is_greedy) and (top_p is not None) and (not math.isnan(p_val)) and (p_val < 1.0)
+
+        for si in range(s):
+            row_orig = x3[bi, si]
+            sanitized = torch.where(torch.isnan(row_orig), neg_inf_out, row_orig)
+            if not k_active and not p_active:
+                res3[bi, si] = sanitized
+                continue
+
+            x_f32 = torch.where(torch.isnan(row_orig.float()), neg_inf_f32, row_orig.float()) + 0.0
+            finite_mask = x_f32 > float("-inf")
+            num_finite = int(finite_mask.sum().item())
+            if num_finite == 0:
+                res3[bi, si] = neg_inf_out
+                continue
+
+            if k_active and num_finite > k_val:
+                vals_desc = torch.sort(x_f32[finite_mask], descending=True).values
+                t_k = float(vals_desc[k_val - 1].item())
+                survive = x_f32 >= t_k
+            else:
+                survive = finite_mask
+
+            if p_active:
+                surv_vals = x_f32[survive]
+                max_v = float(surv_vals.max().item())
+                if p_val <= 0.0:
+                    survive = survive & (x_f32 >= max_v)
+                else:
+                    if do_scale:
+                        scaled = (surv_vals * inv_temp) if use_inv else (surv_vals / temp)
+                        scaled = torch.where(torch.isnan(scaled), neg_inf_f32, scaled)
+                    else:
+                        scaled = surv_vals
+                    max_sc = float(scaled.max().item())
+                    if not (max_sc > float("-inf")):
+                        survive = survive & (x_f32 >= max_v)
+                    else:
+                        if math.isinf(max_sc) and max_sc > 0.0:
+                            weights = torch.isposinf(scaled).double()
+                        else:
+                            diff = scaled - max_sc
+                            weights = torch.where(
+                                diff > -104.0,
+                                torch.exp(diff).double(),
+                                torch.zeros_like(diff, dtype=torch.float64),
+                            )
+                        z_sum = float(weights.sum().item())
+                        if not (z_sum > 0.0):
+                            survive = survive & (x_f32 >= max_v)
+                        else:
+                            uniq_vals, inv_idx = torch.unique(surv_vals, sorted=True, return_inverse=True)
+                            uniq_desc = uniq_vals.flip(0)
+                            inv_desc = (uniq_vals.numel() - 1) - inv_idx
+                            group_mass = torch.zeros(uniq_vals.numel(), dtype=torch.float64, device=dev)
+                            group_mass.scatter_add_(0, inv_desc, weights)
+                            cum_mass = torch.cumsum(group_mass, dim=0)
+                            target_mass = float(p_val) * z_sum
+                            hits = torch.nonzero((group_mass > 0.0) & (cum_mass >= target_mass), as_tuple=False)
+                            if hits.numel() > 0:
+                                idx_p = int(hits[0].item())
+                            else:
+                                nz = torch.nonzero(group_mass > 0.0, as_tuple=False)
+                                idx_p = int(nz[-1].item()) if nz.numel() > 0 else 0
+                            t_p = float(uniq_desc[idx_p].item())
+                            survive = survive & (x_f32 >= t_p)
+
+            res3[bi, si] = torch.where(survive, sanitized, neg_inf_out)
+
+    result = res3.squeeze(1) if orig_ndim == 2 else res3
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
+
+
 def dspark_rejection_sample_ref(
     draft_token_ids: torch.Tensor,
     *,
@@ -196,6 +320,8 @@ def dspark_rejection_sample_ref(
     target_probs: Optional[torch.Tensor] = None,
     draft_probs: Optional[torch.Tensor] = None,
     temperatures: Optional[torch.Tensor] = None,
+    top_k: Optional[torch.Tensor] = None,
+    top_p: Optional[torch.Tensor] = None,
     seeds: Optional[torch.Tensor] = None,
     pos: Optional[torch.Tensor] = None,
     uniform_rand: Optional[torch.Tensor] = None,
@@ -238,6 +364,13 @@ def dspark_rejection_sample_ref(
 
     # Mode 2: Logits mode
     if target_logits is not None:
+        if top_k is not None or top_p is not None:
+            target_logits = top_k_top_p_mask_logits_ref(
+                target_logits,
+                top_k=top_k,
+                top_p=top_p,
+                temperatures=temperatures if (temperatures is not None and apply_temperature) else None,
+            )
         v = target_logits.shape[2]
         offsets = torch.arange(v, dtype=torch.int64, device=dev)
         neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=dev)
@@ -350,7 +483,10 @@ def dspark_rejection_sample_ref(
                         offsets,
                         domain=0,
                     )
-                    out_tok[bi, accepted] = _nan_safe_argmax_1d(res_logits + noise)
+                    if bool((res_logits > float("-inf")).any().item()):
+                        out_tok[bi, accepted] = _nan_safe_argmax_1d(res_logits + noise)
+                    else:
+                        out_tok[bi, accepted] = _nan_safe_argmax_1d(t_row + noise)
         return out_tok, out_acc
 
     # Mode 3: Probability mode
@@ -432,5 +568,6 @@ __all__ = [
     "murmur3_uniform32_ref",
     "gumbel_noise_ref",
     "gumbel_noised_argmax_ref",
+    "top_k_top_p_mask_logits_ref",
     "dspark_rejection_sample_ref",
 ]

@@ -1,4 +1,4 @@
-"""Public sampling operator APIs (Argmax, Top-P, Top-K + Top-P, Gumbel Argmax, DSpark Rejection).
+"""Public sampling operator APIs (Argmax, Top-P, Top-K + Top-P, Top-K/Top-P Mask, Gumbel Argmax, DSpark Markov & Rejection).
 
 All APIs dispatch deterministically to precompiled CuTe DSL / CUDA AOT `.so` kernels
 with strict Fail-Fast validation, zero silent fallback, and fixed stream-cached
@@ -14,11 +14,23 @@ import torch
 from laoyao_ops._core.loader import require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 from laoyao_ops._core.workspace import get_typed_workspace, get_workspace
+from laoyao_ops.api._dspark_markov import dspark_markov_sample_step
+from laoyao_ops.api._topk_topp_mask import top_k_top_p_mask_logits
 from laoyao_ops.kernels.sm100.basic.dspark_sampling import (
     GUMBEL_WS_PARTIALS_ELEMS,
     dspark_rejection_logits_workspace_bytes,
     dspark_rejection_probs_workspace_bytes,
 )
+
+__all__ = [
+    "argmax_sample",
+    "dspark_markov_sample_step",
+    "dspark_rejection_sample",
+    "gumbel_noised_argmax",
+    "top_k_top_p_mask_logits",
+    "top_k_top_p_sample",
+    "top_p_sample",
+]
 
 _INT32_MAX = (1 << 31) - 1
 _MAX_DRAFT_STEPS = 65535
@@ -340,6 +352,8 @@ def dspark_rejection_sample(
     target_probs: Optional[torch.Tensor] = None,
     draft_probs: Optional[torch.Tensor] = None,
     temperatures: Optional[torch.Tensor] = None,
+    top_k: Optional[torch.Tensor] = None,
+    top_p: Optional[torch.Tensor] = None,
     seeds: Optional[torch.Tensor] = None,
     pos: Optional[torch.Tensor] = None,
     uniform_rand: Optional[torch.Tensor] = None,
@@ -445,12 +459,14 @@ def dspark_rejection_sample(
             draft_logits is not None
             or draft_probs is not None
             or temperatures is not None
+            or top_k is not None
+            or top_p is not None
             or seeds is not None
             or pos is not None
             or uniform_rand is not None
         ):
             raise ValueError(
-                f"{op}: greedy target_token_ids mode does not accept logits/probs/stochastic args"
+                f"{op}: greedy target_token_ids mode does not accept logits/probs/stochastic/top_k/top_p args"
             )
         if (
             not isinstance(target_token_ids, torch.Tensor)
@@ -572,6 +588,13 @@ def dspark_rejection_sample(
         else:
             u_arg, has_u = _dummy(torch.float32, (1, 1), dev), 0
 
+        if top_k is not None:
+            _validate_1d_param(op, "top_k", top_k, b, torch.int32, dev)
+            inps.append(top_k)
+        if top_p is not None:
+            _validate_1d_param(op, "top_p", top_p, b, torch.float32, dev)
+            inps.append(top_p)
+
         if bonus_token_ids is not None:
             inps.append(bonus_token_ids)
         if num_draft_tokens is not None:
@@ -580,6 +603,23 @@ def dspark_rejection_sample(
             _validate_out_non_overlap(op, uo, *inps)
 
         aot_fn = require_aot_kernel(op, _KEY_REJ_LOGITS, device_index=dev.index)
+        effective_target_logits = target_logits
+        if top_k is not None or top_p is not None:
+            masked_target_logits = get_typed_workspace(
+                "dspark_rej_masked_logits",
+                target_logits.numel(),
+                target_logits.dtype,
+                dev,
+            ).view(target_logits.shape)
+            top_k_top_p_mask_logits(
+                target_logits,
+                top_k=top_k,
+                top_p=top_p,
+                temperatures=temperatures if (temperatures is not None and apply_temperature) else None,
+                out=masked_target_logits,
+            )
+            effective_target_logits = masked_target_logits
+
         if b == 0:
             return out_tok, out_acc
 
@@ -591,7 +631,7 @@ def dspark_rejection_sample(
         )
         aot_fn(
             draft_token_ids,
-            target_logits,
+            effective_target_logits,
             draft_logits_arg,
             bonus_arg,
             num_draft_arg,
@@ -613,8 +653,10 @@ def dspark_rejection_sample(
 
     # Mode 3: Probability verification
     assert target_probs is not None
-    if draft_logits is not None or temperatures is not None:
-        raise ValueError(f"{op}: target_probs mode does not accept draft_logits or temperatures")
+    if draft_logits is not None or temperatures is not None or top_k is not None or top_p is not None:
+        raise ValueError(
+            f"{op}: target_probs mode does not accept draft_logits, temperatures, top_k, or top_p"
+        )
     if (
         not isinstance(target_probs, torch.Tensor)
         or not target_probs.is_cuda
