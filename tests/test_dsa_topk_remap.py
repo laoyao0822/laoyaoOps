@@ -521,6 +521,69 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
             require_exact_set=constant,
         )
 
+    # (c3) Split-N (S in {2, 3, 4}), Short-N SMEM-sampled (N <= 16384), and Balanced Dynamic b_rows (1..6)
+    opt_cases = [
+        # (M, N, top_k, fmt, smode, constant, label)
+        (12, 16384, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_k", False, "split2_shortn_fp8"),
+        (12, 24576, 2048, KVCacheFormat.MXFP4, "mxfp4", False, "split3_mxfp4"),
+        (212, 32768, 2048, KVCacheFormat.FP8_E4M3, "fp32", False, "split4_smallm_fp8_fp32"),
+        (212, 32768, 2048, KVCacheFormat.MXFP4, "mxfp4", False, "split4_smallm_mxfp4"),
+        (12, 32768, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_k", True, "split4_const_ties"),
+        (10, 8192, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_qk", False, "shortn_8k_fp8"),
+        (10, 12288, 2560, KVCacheFormat.FP8_E4M3, "fp32", False, "shortn_tk2560_nostage"),
+        (512, 16384, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_k", False, "balanced_brows3_4_fp8"),
+        (1024, 16384, 2048, KVCacheFormat.MXFP4, "mxfp4", False, "balanced_brows6_1_mxfp4"),
+    ]
+    for ci, (m, n, top_k, fmt, smode, constant, label) in enumerate(opt_cases):
+        if fmt is KVCacheFormat.MXFP4:
+            q, k, k_scales, q_scales, weights = _make_mxfp4_inputs(m, n, dev, seed=450 + ci, constant=constant)
+        else:
+            q, k, k_scales, q_scales, weights = _make_fp8_inputs(
+                m, n, dev, scale_mode=smode, seed=450 + ci, constant=constant
+            )
+        cu_ks = torch.zeros((m,), dtype=torch.int32, device=dev)
+        cu_ke = torch.full((m,), n, dtype=torch.int32, device=dev)
+        cu_ke[0] = min(top_k // 2, n)   # short bypass row
+        cu_ks[1] = 128                  # non-zero start
+        cu_ke[m - 1] = n - 77           # non-aligned tail end
+        if m >= 12:
+            cu_ke[2] = top_k + 64       # barely > top_k (empty trailing splits in Split-N!)
+        got = dsa_fused_mqa_topk_prefill(
+            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=fmt, top_k=top_k
+        )
+        check_rows = sorted(set(r for r in (0, 1, 2, 5, 6, m // 3, m // 2, m - 2, m - 1) if 0 <= r < m))
+        idx_t = torch.tensor(check_rows, dtype=torch.long, device=dev)
+        qs_sub = q_scales[idx_t].contiguous() if q_scales is not None else None
+        row_scores = dsa_mqa_scores_ref(
+            q[idx_t].contiguous(),
+            k,
+            k_scales,
+            weights[idx_t].contiguous(),
+            cu_ks[idx_t].contiguous(),
+            cu_ke[idx_t].contiguous(),
+            q_scales=qs_sub,
+            kv_format=fmt,
+        )
+        ref_sub = dsa_fused_mqa_topk_prefill_ref(
+            q[idx_t].contiguous(),
+            k,
+            k_scales,
+            weights[idx_t].contiguous(),
+            cu_ks[idx_t].contiguous(),
+            cu_ke[idx_t].contiguous(),
+            q_scales=qs_sub,
+            kv_format=fmt,
+            top_k=top_k,
+        )
+        _assert_fused_topk_matches(
+            got[idx_t].contiguous(),
+            ref_sub,
+            row_scores,
+            top_k,
+            f"fused_{label}",
+            require_exact_set=constant,
+        )
+
     # (d) M == 0 and N == 0 edge cases
     q0, k0, ks0, _, w0 = _make_fp8_inputs(0, 128, dev, scale_mode="fp32", seed=410)
     out_m0 = dsa_fused_mqa_topk_prefill(
@@ -549,9 +612,13 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
         "fp8 fp32 k_scales with q_scales",
     )
 
-    # (f) CUDA Graph capture + multiple replays + clear_workspaces() UAF check (FP8 & MXFP4)
-    for fmt in (KVCacheFormat.FP8_E4M3, KVCacheFormat.MXFP4):
-        m, n, top_k = 8, 20480, 1024
+    # (f) CUDA Graph capture + multiple replays + clear_workspaces() UAF check (Split-N & Single-Stage, FP8 & MXFP4)
+    graph_cases = [
+        (KVCacheFormat.FP8_E4M3, 12, 32768, 2048),   # Split-N (S=4) + 512t merge_splits
+        (KVCacheFormat.MXFP4, 8, 20480, 1024),       # Split-N (S=2) MXFP4
+        (KVCacheFormat.FP8_E4M3, 512, 8192, 1024),   # Single-stage Short-N balanced b_rows={3,4}
+    ]
+    for fmt, m, n, top_k in graph_cases:
         if fmt is KVCacheFormat.MXFP4:
             qg, kg, ksg, qsg, wg = _make_mxfp4_inputs(m, n, dev, seed=500)
         else:
@@ -568,6 +635,8 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
             dsa_fused_mqa_topk_prefill(qg, kg, ksg, wg, ks_g, ke_g, q_scales=qsg, kv_format=fmt, top_k=top_k, out=out_g)
 
         clear_workspaces()  # Verify graph uses its private pool with zero UAF!
+        check_rows = list(range(m)) if m <= 16 else [0, 1, 2, 147, 148, 255, m - 2, m - 1]
+        idx_t = torch.tensor(check_rows, dtype=torch.long, device=dev)
         for rep in range(2):
             if fmt is KVCacheFormat.MXFP4:
                 q2, k2, ks2, qs2, w2 = _make_mxfp4_inputs(m, n, dev, seed=510 + rep)
@@ -582,9 +651,18 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
             graph.replay()
             torch.cuda.synchronize()
 
-            row_scores = dsa_mqa_scores_ref(qg, kg, ksg, wg, ks_g, ke_g, q_scales=qsg, kv_format=fmt)
-            ref = dsa_fused_mqa_topk_prefill_ref(qg, kg, ksg, wg, ks_g, ke_g, q_scales=qsg, kv_format=fmt, top_k=top_k)
-            _assert_fused_topk_matches(out_g, ref, row_scores, top_k, f"fused_cudagraph_{fmt.value}_rep{rep}")
+            qs_sub = qsg[idx_t].contiguous() if qsg is not None else None
+            row_scores = dsa_mqa_scores_ref(
+                qg[idx_t].contiguous(), kg, ksg, wg[idx_t].contiguous(),
+                ks_g[idx_t].contiguous(), ke_g[idx_t].contiguous(), q_scales=qs_sub, kv_format=fmt
+            )
+            ref = dsa_fused_mqa_topk_prefill_ref(
+                qg[idx_t].contiguous(), kg, ksg, wg[idx_t].contiguous(),
+                ks_g[idx_t].contiguous(), ke_g[idx_t].contiguous(), q_scales=qs_sub, kv_format=fmt, top_k=top_k
+            )
+            _assert_fused_topk_matches(
+                out_g[idx_t].contiguous(), ref, row_scores, top_k, f"fused_cudagraph_{fmt.value}_M{m}_N{n}_rep{rep}"
+            )
 
     print("[PASS] test_dsa_fused_mqa_topk_prefill")
 

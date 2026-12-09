@@ -414,7 +414,7 @@ def dsa_fused_mqa_topk_prefill(
         return out_buf
 
     sm_count = _get_sm_count(dev)
-    ws_bytes = dsa_fused_mqa_topk_prefill_workspace_bytes(m, sm_count)
+    ws_bytes = dsa_fused_mqa_topk_prefill_workspace_bytes(m, sm_count, n, tk)
     ws = get_workspace("dsa_fused_mqa_topk_prefill_cand", ws_bytes, dev, zero_init=False)
 
     q_u8 = q if is_fp4 else q.view(torch.uint8)
