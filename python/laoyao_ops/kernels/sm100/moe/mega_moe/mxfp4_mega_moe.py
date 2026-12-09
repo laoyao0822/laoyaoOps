@@ -3,7 +3,8 @@
 Provides:
 - `mxfp4_mega_moe_symm_bytes(...)`: exact required byte size of the double-buffered
   NVLink symmetric buffer (`dispatch_x`, `dispatch_sf`, `dispatch_ids`, `dispatch_w`,
-  `combine_buf`, `signals`), matching `SymmLayout` in `mxfp4_mega_moe.cu`.
+  `combine_buf`, `signals`, `pull_send_cnt`, `pull_recv_cnt`, `pull_recv_cnt_sum`,
+  `pull_src_idx`), matching `SymmLayout` in `mxfp4_mega_moe.cu`.
 - `mxfp4_mega_moe_workspace_bytes(...)`: exact required byte size of the local
   scratch `workspace_u8` across `kBlockN` in `{16, 32, 64, 128, 192, 240}`.
 - `get_mxfp4_mega_moe_aot_specs()`: returns the 2 `CudaAotSpec` build units
@@ -26,7 +27,18 @@ _SPLIT_K_MAX_W1 = 128
 _SPLIT_K_MAX_TASKS1 = 256
 _SPLIT_K_MAX_W2 = 128
 _SPLIT_K_MAX_TASKS2 = 256
+_INFO_DEPTH = 6
+_INFO_DEPTH_2SM = 2
 MAX_EP_SIZE = 8
+
+
+def _compute_act_ring_blocks(hidden_size: int, inter_size: int, block_n: int) -> int:
+    b1 = inter_size // 128
+    b2 = ((hidden_size // 128) + 1) // 2
+    target = 64 if block_n == 64 else 48
+    warmup_fc1 = (b1 + b2 - 1) // b2 + 1
+    min_safe = (96 * (warmup_fc1 + 1) + b1 - 1) // b1 + (_INFO_DEPTH_2SM * 96 + b1 + b2 - 1) // (b1 + b2) + 8
+    return target if target >= min_safe else min_safe
 
 
 def _align_up_256(x: int) -> int:
@@ -42,6 +54,7 @@ def mxfp4_mega_moe_symm_bytes(
     max_num_tokens: int,
     hidden_size: int,
     top_k: int,
+    num_local_experts: int,
 ) -> int:
     """Return exact required byte size of the double-buffered symmetric memory region."""
     if ep_size < 1 or ep_size > MAX_EP_SIZE:
@@ -52,17 +65,25 @@ def mxfp4_mega_moe_symm_bytes(
         raise ValueError(f"hidden_size must be a positive multiple of 128, got {hidden_size}")
     if top_k < 1:
         raise ValueError(f"top_k must be >= 1, got {top_k}")
+    if num_local_experts < 1:
+        raise ValueError(f"num_local_experts must be >= 1, got {num_local_experts}")
 
     slot_tokens = ep_size * max_num_tokens
     two_st = 2 * slot_tokens
     comb_bytes = 2 * max_num_tokens * hidden_size * 4
+    e_glob = ep_size * num_local_experts
+    pull_src_stride = (max_num_tokens * top_k) if e_glob <= 32 else max_num_tokens
     off = 0
-    off = _align_up_1024(off + two_st * hidden_size)          # dispatch_x
-    off = _align_up_1024(off + two_st * (hidden_size // 32))  # dispatch_sf
-    off = _align_up_1024(off + two_st * top_k * 4)            # dispatch_ids
-    off = _align_up_1024(off + two_st * top_k * 4)            # dispatch_w
-    off = _align_up_1024(off + comb_bytes)                    # combine_buf (FP32 Decode / BF16 2-SM Prefill)
-    off = _align_up_1024(off + 16 * 8)                        # signals (uint64[16])
+    off = _align_up_1024(off + two_st * hidden_size)               # dispatch_x
+    off = _align_up_1024(off + two_st * (hidden_size // 32))       # dispatch_sf
+    off = _align_up_1024(off + two_st * top_k * 4)                 # dispatch_ids
+    off = _align_up_1024(off + two_st * top_k * 4)                 # dispatch_w
+    off = _align_up_1024(off + comb_bytes)                         # combine_buf
+    off = _align_up_1024(off + 16 * 8)                             # signals (uint64[16])
+    off = _align_up_1024(off + 2 * e_glob * 8)                     # pull_send_cnt
+    off = _align_up_1024(off + 2 * e_glob * 8)                     # pull_recv_cnt
+    off = _align_up_1024(off + 2 * num_local_experts * 8)          # pull_recv_cnt_sum
+    off = _align_up_1024(off + 2 * e_glob * pull_src_stride * 4)   # pull_src_idx
     return off
 
 
@@ -81,10 +102,26 @@ def _workspace_bytes_for_block_n(
     max_v = min(slots, num_local_experts) + (slots // block_n)
     act_sf_atoms = inter_size // 128
     sfb_atoms = 2 if block_n > 128 else 1
-    fc1_tiles = (inter_size // 64) if fused64 else act_sf_atoms
     h_tiles = hidden_size // 128
-    act_rows = slots + block_n
 
+    if block_n >= 64:
+        act_ring_blocks = _compute_act_ring_blocks(hidden_size, inter_size, block_n)
+        counter_words = 7 * act_ring_blocks + 4
+        ring_rows = act_ring_blocks * block_n
+        pool_rows = max_v * block_n
+        off = 0
+        off = _align_up_256(off + counter_words * 4)
+        off = _align_up_256(off + pool_rows * 4)  # row_dst (flat per pool block)
+        off = _align_up_256(off + pool_rows * 4)  # row_weight (flat per pool block)
+        off = _align_up_256(off + act_ring_blocks * act_sf_atoms * sfb_atoms * _ATOM_BYTES)
+        off = _align_up_1024(off)
+        off = _align_up_1024(off + ring_rows * inter_size)  # act ring
+        off = _align_up_256(off + ring_rows * hidden_size)  # l1_x ring
+        off = _align_up_256(off + act_ring_blocks * h_tiles * sfb_atoms * _ATOM_BYTES)  # l1_sf ring
+        return off + 1024
+
+    fc1_tiles = (inter_size // 64) if fused64 else act_sf_atoms
+    act_rows = slots + block_n
     enable_splitk = fused64 and (block_n <= 16)
     w1_cap = _SPLIT_K_MAX_W1 if enable_splitk else 0
     t1_cap = _SPLIT_K_MAX_TASKS1 if enable_splitk else 0
@@ -104,6 +141,7 @@ def _workspace_bytes_for_block_n(
     off = _align_up_256(off + (slots + 4) * 4)  # row_dst
     off = _align_up_256(off + (slots + 4) * 4)  # row_weight
     off = _align_up_256(off + max_v * act_sf_atoms * sfb_atoms * _ATOM_BYTES)
+    off = _align_up_1024(off)
     off = _align_up_256(off + act_rows * inter_size)
     if max_sk1_slots > 0:
         off = _align_up_256(off + max_sk1_slots * block_n * 128 * 4)
@@ -113,10 +151,6 @@ def _workspace_bytes_for_block_n(
         off = _align_up_256(off + num_local_experts * 2 * 4)
     elif slots > _ROUTE_PART_THRESH:
         off = _align_up_256(off + _ROUTE_PART_CTAS * num_local_experts * 4)
-    if block_n >= 64:
-        off = _align_up_1024(off)
-        off = _align_up_256(off + act_rows * hidden_size)
-        off = _align_up_256(off + max_v * h_tiles * sfb_atoms * _ATOM_BYTES)
     return off + 1024
 
 

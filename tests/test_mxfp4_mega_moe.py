@@ -3,7 +3,7 @@
 Covers:
 1. Single-GPU (`EP=1`, pytest-runnable):
    - Numerical parity against `mxfp4_moe_decode` and `latent_moe_routed_ref` across
-     `kBlockN` in `{16, 32, 64, 128, 192}` (1-SM Decode & 2-SM Prefill), `SiTU` (with/without
+     `kBlockN` in `{16, 32, 64, 128, 192, 240}` (1-SM Decode & 2-SM Prefill), `SiTU` (with/without
      `linear_beta`) & `SiLU`, `int32`/`int64` `topk_ids`, `fp32`/`bf16` `topk_weights`,
      `is_padding`, `residual`, `routed_scaling_factor`, `T=0`, all-miss, and multi-layer reuse.
    - CUDA Graph capture + multi-replay with mutated inputs (GPU-resident generation).
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 
 import pytest
 import torch
@@ -44,20 +45,33 @@ def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
     return (af - bf).norm().item() / denom
 
 
-def _make_weights(e_local: int, h: int, inter: int, dev: torch.device, seed: int):
+def _make_weights_pair(e_local: int, h: int, inter: int, dev: torch.device, seed: int):
     g = torch.Generator(device=dev)
     g.manual_seed(seed)
     w1 = torch.randn((e_local, inter, h), dtype=torch.bfloat16, device=dev, generator=g) * 0.25
     w3 = torch.randn((e_local, inter, h), dtype=torch.bfloat16, device=dev, generator=g) * 0.25
     w2 = torch.randn((e_local, h, inter), dtype=torch.bfloat16, device=dev, generator=g) * 0.25
-    return ops.pack_mxfp4_moe_weights(w1, w3, w2, swizzled=True)
+    mega_w = ops.pack_mxfp4_moe_weights(w1, w3, w2, layout="mega_moe")
+    std_w = ops.pack_mxfp4_moe_weights(w1, w3, w2, swizzled=True)
+    return mega_w, std_w
+
+
+def _make_weights(e_local: int, h: int, inter: int, dev: torch.device, seed: int):
+    return _make_weights_pair(e_local, h, inter, dev, seed)[0]
 
 
 def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
     torch.manual_seed(2026)
     dev = torch.device("cuda")
     e_local, h, inter, top_k = 16, 512, 256, 4
-    w13_q, w13_sf, w2_q, w2_sf = _make_weights(e_local, h, inter, dev, seed=101)
+    (w13_q, w13_sf, w2_q, w2_sf), (dw13_q, dw13_sf, dw2_q, dw2_sf) = _make_weights_pair(
+        e_local, h, inter, dev, seed=101
+    )
+    # Verify DeepGEMM-compatible UTCCP MN-major strides explicitly
+    assert w13_sf.dtype == torch.int32 and w13_sf.shape == (e_local, 2 * inter, h // 128)
+    assert w13_sf.stride() == (2 * inter * (h // 128), 1, 2 * inter)
+    assert w2_sf.dtype == torch.int32 and w2_sf.shape == (e_local, h, inter // 128)
+    assert w2_sf.stride() == (h * (inter // 128), 1, h)
     # Test all kBlockN regimes (1-SM: 16, 32; 2-SM: 64, 128, 192) + SiTU/SiLU + 16-CTA partitioned routing
     symm_buf = ops.create_mxfp4_mega_moe_buffer(
         None,
@@ -117,10 +131,10 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
         dec = ops.mxfp4_moe_decode(
             x,
             ref_ids,
-            w13_q,
-            w13_sf,
-            w2_q,
-            w2_sf,
+            dw13_q,
+            dw13_sf,
+            dw2_q,
+            dw2_sf,
             topk_weights=ref_w,
             expert_offset=0,
             activation=act,
@@ -141,10 +155,10 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
             x,
             ref_ids,
             ref_w.float(),
-            w13_q,
-            w13_sf,
-            w2_q,
-            w2_sf,
+            dw13_q,
+            dw13_sf,
+            dw2_q,
+            dw2_sf,
             expert_offset=0,
             activation=act,
             beta=beta,
@@ -184,7 +198,9 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
 
     # Non-512-multiple H (tests fallback 128B dispatch & 1-stage SF gather)
     h_small = 384
-    w13_q_s, w13_sf_s, w2_q_s, w2_sf_s = _make_weights(4, h_small, 128, dev, seed=303)
+    (w13_q_s, w13_sf_s, w2_q_s, w2_sf_s), (dw13_q_s, dw13_sf_s, dw2_q_s, dw2_sf_s) = _make_weights_pair(
+        4, h_small, 128, dev, seed=303
+    )
     symm_s = ops.create_mxfp4_mega_moe_buffer(
         None, max_num_tokens=64, hidden_size=h_small, intermediate_size=128, num_local_experts=4, top_k=2, device=dev
     )
@@ -194,7 +210,16 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
     for bn_s in (16, 64):
         out_s = ops.mxfp4_mega_moe(xs, ids_s, w_s, w13_q_s, w13_sf_s, w2_q_s, w2_sf_s, symm_s, block_n_override=bn_s)
         dec_s = ops.mxfp4_moe_decode(
-            xs, ids_s, w13_q_s, w13_sf_s, w2_q_s, w2_sf_s, topk_weights=w_s, expert_offset=0, activation="situ", combine=True
+            xs,
+            ids_s,
+            dw13_q_s,
+            dw13_sf_s,
+            dw2_q_s,
+            dw2_sf_s,
+            topk_weights=w_s,
+            expert_offset=0,
+            activation="situ",
+            combine=True,
         )
         assert _cos_sim(out_s, dec_s) > 0.9999 and _rel_l2(out_s, dec_s) < 8e-3, f"H=384 bn={bn_s} parity failed"
 
@@ -204,7 +229,16 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
     w_dup = torch.full((4, top_k), 0.25, dtype=torch.float32, device=dev)
     out_dup = ops.mxfp4_mega_moe(x_dup, ids_dup, w_dup, w13_q, w13_sf, w2_q, w2_sf, symm_buf, block_n_override=16)
     dec_dup = ops.mxfp4_moe_decode(
-        x_dup, ids_dup, w13_q, w13_sf, w2_q, w2_sf, topk_weights=w_dup, expert_offset=0, activation="situ", combine=True
+        x_dup,
+        ids_dup,
+        dw13_q,
+        dw13_sf,
+        dw2_q,
+        dw2_sf,
+        topk_weights=w_dup,
+        expert_offset=0,
+        activation="situ",
+        combine=True,
     )
     assert _cos_sim(out_dup, dec_dup) > 0.9999 and _rel_l2(out_dup, dec_dup) < 8e-3, "Duplicate topk_ids parity failed"
 
@@ -285,7 +319,9 @@ def _run_distributed_parity() -> None:
 
     e_local, h, inter, top_k = 16, 512, 256, 4
     e_global = ep * e_local
-    w13_q, w13_sf, w2_q, w2_sf = _make_weights(e_local, h, inter, dev, seed=500 + rank)
+    (w13_q, w13_sf, w2_q, w2_sf), (dw13_q, dw13_sf, dw2_q, dw2_sf) = _make_weights_pair(
+        e_local, h, inter, dev, seed=500 + rank
+    )
 
     for use_mc in (True, False):
         symm_buf = ops.create_mxfp4_mega_moe_buffer(
@@ -355,10 +391,10 @@ def _run_distributed_parity() -> None:
             local_partial = ops.mxfp4_moe_decode(
                 x_cat,
                 ids_cat,
-                w13_q,
-                w13_sf,
-                w2_q,
-                w2_sf,
+                dw13_q,
+                dw13_sf,
+                dw2_q,
+                dw2_sf,
                 topk_weights=w_cat,
                 expert_offset=rank * e_local,
                 num_global_experts=e_global,
@@ -424,13 +460,13 @@ def _run_ep8_cold_l2_benchmark() -> None:
     e_global = ep * e_local
     max_t_local = 4096
 
-    # 2 independent weight slots (>3.9 GB per rank >> 126.5 MiB L2)
+    # 2 independent weight slots (>3.9 GB per rank >> 126.5 MiB L2, DeepGEMM UTCCP MN-major SF)
     w_slots = []
     for _ in range(2):
         w13_q = torch.randint(0, 256, (e_local, 2 * inter, h // 2), dtype=torch.uint8, device=dev)
-        w13_sf = torch.randint(120, 126, (e_local, 2 * inter, h // 32), dtype=torch.uint8, device=dev)
+        w13_sf = torch.full((e_local, h // 128, 2 * inter), 0x7D7D7D7D, dtype=torch.int32, device=dev).transpose(1, 2)
         w2_q = torch.randint(0, 256, (e_local, h, inter // 2), dtype=torch.uint8, device=dev)
-        w2_sf = torch.randint(120, 126, (e_local, h, inter // 32), dtype=torch.uint8, device=dev)
+        w2_sf = torch.full((e_local, inter // 128, h), 0x7D7D7D7D, dtype=torch.int32, device=dev).transpose(1, 2)
         w_slots.append((w13_q, w13_sf, w2_q, w2_sf))
 
     symm_buf = ops.create_mxfp4_mega_moe_buffer(
@@ -486,15 +522,20 @@ def _run_ep8_cold_l2_benchmark() -> None:
         dist.barrier()
 
         samples = []
-        for _ in range(7):
+        n_replays = 3 if t_local >= 1024 else 10
+        for _ in range(5):
+            if t_local >= 1024:
+                time.sleep(0.35)
             dist.barrier()
             ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             ev0.record()
-            for _ in range(10):
+            for _ in range(n_replays):
                 g.replay()
             ev1.record()
             torch.cuda.synchronize()
-            us_local = torch.tensor([ev0.elapsed_time(ev1) * 1000.0 / 20.0], dtype=torch.float32, device=dev)
+            us_local = torch.tensor(
+                [ev0.elapsed_time(ev1) * 1000.0 / (2.0 * n_replays)], dtype=torch.float32, device=dev
+            )
             dist.all_reduce(us_local, op=dist.ReduceOp.MAX)
             samples.append(us_local.item())
         samples.sort()
@@ -522,8 +563,10 @@ def _run_ep8_cold_l2_benchmark() -> None:
     bench_one("B=160 (T_loc=120, actE=112/r)", 120, 896, 0)
     bench_one("B=256 (T_loc=192, hot_448)", 192, 448, 0)
     bench_one("B=256 (T_loc=192, actE=112/r)", 192, 896, 0)
-    # Prefill regimes
+    # Prefill & MTP Decode regimes
     bench_one("Prefill T_loc=256  (T_recv=2048)", 256, 896, 0)
+    bench_one("MTP-Dec T_loc=288  (T_recv=2304)", 288, 896, 0)
+    bench_one("MTP-Dec T_loc=384  (T_recv=3072)", 384, 896, 0)
     bench_one("Prefill T_loc=512  (T_recv=4096)", 512, 896, 0)
     bench_one("Prefill T_loc=1024 (T_recv=8192)", 1024, 896, 0)
     bench_one("Prefill T_loc=2048 (T_recv=16384)", 2048, 896, 0)

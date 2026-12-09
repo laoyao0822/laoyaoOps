@@ -205,29 +205,57 @@ def dequantize_mxfp4_ref(
     return (vals * scale_f32.unsqueeze(-1)).view(*lead, k)
 
 
+def _interleave_gate_up_8(t: torch.Tensor) -> torch.Tensor:
+    """Interleave `[E, 2*I, ...]` `[gate; up]` into 8-row `[gate:8, up:8]` (DeepGEMM MegaMoE layout)."""
+    e, two_i, *rest = t.shape
+    inter = two_i // 2
+    gate = t[:, :inter].reshape(e, inter // 8, 8, *rest)
+    up = t[:, inter:].reshape(e, inter // 8, 8, *rest)
+    return torch.stack([gate, up], dim=2).reshape(e, two_i, *rest).contiguous()
+
+
+def _pack_utccp_sf_mn_major(sf_u8: torch.Tensor) -> torch.Tensor:
+    """Pack linear `[E, N, K//32]` uint8 UE8M0 scales into DeepGEMM UTCCP MN-major `int32 [E, N, K//128]`."""
+    e, n, g = sf_u8.shape
+    sf_i32 = sf_u8.contiguous().view(torch.int32)  # [E, N, K//128]
+    k_pack = g // 4
+    utccp = sf_i32.reshape(e, n // 128, 4, 32, k_pack).transpose(2, 3).reshape(e, n, k_pack)
+    # MN-major contiguous in `[E, K//128, N]`, viewed as `[E, N, K//128]` with stride `(N * k_pack, 1, N)`.
+    return utccp.transpose(1, 2).contiguous().transpose(1, 2)
+
+
 def pack_mxfp4_moe_weights_ref(
     w1: torch.Tensor,
     w3: torch.Tensor,
     w2: torch.Tensor,
     *,
     swizzled: bool = True,
+    layout: str = "swizzle_32_4_4",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack per-expert FP32/BF16 `(w1, w3, w2)` into unified non-interleaved `[gate; up]` MXFP4.
+    """Pack per-expert FP32/BF16 `(w1, w3, w2)` into MXFP4 MoE weights.
 
     Args:
         w1: `[E, I, H]` gate projection weights.
         w3: `[E, I, H]` up projection weights.
         w2: `[E, H, I]` down projection weights.
-        swizzled: If True, pack per-expert UE8M0 scales in Blackwell `SWIZZLE_32_4_4` 128x4 layout.
-
-    Returns:
-        `(w13_q, w13_sf, w2_q, w2_sf)` with shapes:
-        - `w13_q`: `[E, 2*I, H//2]` uint8
-        - `w13_sf`: `[E, align128(2*I), align4(H//32)]` uint8 (if swizzled) else `[E, 2*I, H//32]`
-        - `w2_q`: `[E, H, I//2]` uint8
-        - `w2_sf`: `[E, align128(H), align4(I//32)]` uint8 (if swizzled) else `[E, H, I//32]`
+        swizzled: For `layout="swizzle_32_4_4"`, pack UE8M0 scales in Blackwell `SWIZZLE_32_4_4` 128x4 layout.
+        layout:
+            - `"swizzle_32_4_4"`: non-interleaved `[gate; up]` + `uint8` `SWIZZLE_32_4_4` SF
+              (used by `mxfp4_moe_decode` / `mxfp4_moe_prefill`).
+            - `"mega_moe"`: 8-row interleaved `[gate:8, up:8]` + UTCCP MN-major `int32` SF
+              (100% bit-compatible with DeepGEMM `transform_weights_for_mega_moe_inference`,
+              used by `mxfp4_mega_moe`).
     """
     w13 = torch.cat([w1, w3], dim=1).contiguous()
+    if layout == "mega_moe":
+        w13_q, w13_sf_lin = quantize_mxfp4_ref(w13, swizzled=False)
+        w2_q, w2_sf_lin = quantize_mxfp4_ref(w2.contiguous(), swizzled=False)
+        w13_q = _interleave_gate_up_8(w13_q)
+        w13_sf = _pack_utccp_sf_mn_major(_interleave_gate_up_8(w13_sf_lin))
+        w2_sf = _pack_utccp_sf_mn_major(w2_sf_lin)
+        return w13_q, w13_sf, w2_q, w2_sf
+    if layout != "swizzle_32_4_4":
+        raise ValueError(f"pack_mxfp4_moe_weights_ref: unsupported layout={layout!r}")
     w13_q, w13_sf = quantize_mxfp4_ref(w13, swizzled=swizzled)
     w2_q, w2_sf = quantize_mxfp4_ref(w2.contiguous(), swizzled=swizzled)
     return w13_q, w13_sf, w2_q, w2_sf

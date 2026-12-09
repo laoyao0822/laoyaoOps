@@ -6,13 +6,15 @@ Covers BOTH Decode (`T_local = 1..256`) and Prefill (`T_local = 256..4096+`) acr
   partitioned local routing, direct TMA `gather4` Swap-AB `tcgen05` MXFP4xMXFP8 FC1 +
   SiTU/SiLU + online MXFP8 requantization, dynamic-N FC2 with 100% overlapped NVLink P2P
   FP32-v4 atomic combine into L2-hot `combine_buf`, and 128-bit vectorized BF16 output.
-- Large Decode & Prefill (`kBlockN in {64, 128, 192, 240}`): 4-kernel PDL-chained 2-SM Cluster
-  Cooperative (`cta_group::2`, M=256, 8-warp epilogue) pipeline with 100% overlapped
-  256B-coalesced `red.v4.bf16x2` NVLink combine, in-kernel EP Barrier #2, and BF16 output.
+- Large Decode & Prefill (`kBlockN in {64, 128, 192, 240}`): 2-kernel PDL-chained 2-SM Cluster
+  Cooperative (`cta_group::2`, M=256, 16 warps: 4 pull-dispatch + 4 decoupled TMA/MMA/sched + 8 epi)
+  pipeline fusing overlapped NVLink 1D-TMA pull-dispatch into L2-hot `l1_x`/`act` rings, dual-die
+  interleaved FC1/FC2, 256B-coalesced `red.v4.bf16x2` NVLink combine, EP Barrier #2, and BF16 output.
 
-100% CUDA Graph capture/replay safe (zero CPU sync) and shares the exact unified non-interleaved
-`[gate; up]` MXFP4 weight + `SWIZZLE_32_4_4` scale layout with `mxfp4_moe_decode` and
-`mxfp4_moe_prefill` (zero weight duplication).
+100% CUDA Graph capture/replay safe (zero CPU sync) and accepts DeepGEMM-compatible
+8-row interleaved `[gate:8, up:8]` MXFP4 weights + UTCCP MN-major `int32` scale factors
+(bit-exact with `deep_gemm.transform_weights_for_mega_moe_inference` and
+`pack_mxfp4_moe_weights(..., layout="mega_moe")`) for zero-copy weight sharing.
 """
 
 from __future__ import annotations
@@ -29,7 +31,6 @@ from laoyao_ops.api.moe import (
     _check_f32_scalar,
     _check_int,
     _check_row_major_2d,
-    _validate_mxfp4_moe_weights_and_act,
 )
 from laoyao_ops.kernels.sm100.moe.mega_moe.mxfp4_mega_moe import (
     MAX_EP_SIZE,
@@ -47,6 +48,77 @@ _MEGA_MOE_KEYS: dict[str, StaticKey] = {
     "situ": canonicalize_key(activation="situ"),
     "silu": canonicalize_key(activation="silu"),
 }
+_FP4_X2_DTYPE = getattr(torch, "float4_e2m1fn_x2", None)
+_WEIGHT_Q_DTYPES = (torch.uint8, _FP4_X2_DTYPE) if _FP4_X2_DTYPE is not None else (torch.uint8,)
+
+
+def _validate_mega_moe_weights_and_act(
+    dev: torch.device,
+    h: int,
+    w13_q: torch.Tensor,
+    w13_sf: torch.Tensor,
+    w2_q: torch.Tensor,
+    w2_sf: torch.Tensor,
+    activation: str,
+    beta: float,
+    linear_beta: Optional[float],
+) -> tuple[int, int, float, float, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if activation not in _MEGA_MOE_KEYS:
+        raise ValueError(f"mxfp4_mega_moe: activation must be 'situ' or 'silu', got {activation!r}")
+    beta_f = _check_f32_scalar("beta", beta, positive=True) if activation == "situ" else 0.0
+    if linear_beta is None:
+        linear_beta_f = 0.0
+    else:
+        if activation != "situ":
+            raise ValueError("mxfp4_mega_moe: linear_beta is only valid when activation='situ'")
+        linear_beta_f = _check_f32_scalar("linear_beta", linear_beta, positive=True)
+
+    for name, w in (("w13_q", w13_q), ("w2_q", w2_q)):
+        if (
+            not isinstance(w, torch.Tensor)
+            or not w.is_cuda
+            or w.device != dev
+            or w.dtype not in _WEIGHT_Q_DTYPES
+            or w.ndim != 3
+            or not w.is_contiguous()
+        ):
+            raise ValueError(f"mxfp4_mega_moe: {name} must be contiguous 3D CUDA uint8/fp4x2 tensor")
+    e_local, two_i, h_half = w13_q.shape
+    if e_local < 1 or h_half != h // 2 or two_i < 256 or (two_i % 256) != 0:
+        raise ValueError(
+            f"mxfp4_mega_moe: invalid w13_q shape {tuple(w13_q.shape)} for H={h} (requires 2*I % 256 == 0)"
+        )
+    inter = two_i // 2
+    if w2_q.shape != (e_local, h, inter // 2):
+        raise ValueError(f"mxfp4_mega_moe: w2_q shape {tuple(w2_q.shape)} != {(e_local, h, inter // 2)}")
+
+    def _check_utccp_sf(name: str, sf: torch.Tensor, n_dim: int, k_dim: int) -> torch.Tensor:
+        k_pack = k_dim // 128
+        if (
+            not isinstance(sf, torch.Tensor)
+            or not sf.is_cuda
+            or sf.device != dev
+            or sf.dtype != torch.int32
+            or sf.ndim != 3
+            or sf.shape != (e_local, n_dim, k_pack)
+        ):
+            raise ValueError(
+                f"mxfp4_mega_moe: {name} must be CUDA int32 UTCCP MN-major {(e_local, n_dim, k_pack)}, "
+                f"got {getattr(sf, 'dtype', None)} {getattr(sf, 'shape', type(sf))}"
+            )
+        sf_kn = sf.transpose(1, 2)
+        if not sf_kn.is_contiguous():
+            raise ValueError(
+                f"mxfp4_mega_moe: {name} must have MN-major UTCCP strides "
+                f"({n_dim * k_pack}, 1, {n_dim}), got {sf.stride()}"
+            )
+        return sf_kn
+
+    w13_sf_kn = _check_utccp_sf("w13_sf", w13_sf, two_i, h)
+    w2_sf_kn = _check_utccp_sf("w2_sf", w2_sf, h, inter)
+    w13_q_u8 = w13_q.view(torch.uint8)
+    w2_q_u8 = w2_q.view(torch.uint8)
+    return e_local, inter, beta_f, linear_beta_f, w13_q_u8, w13_sf_kn, w2_q_u8, w2_sf_kn
 
 
 @dataclass
@@ -124,7 +196,7 @@ def create_mxfp4_mega_moe_buffer(
     if ep_size < 1 or ep_size > MAX_EP_SIZE:
         raise ValueError(f"create_mxfp4_mega_moe_buffer: ep_size={ep_size} must be in [1, {MAX_EP_SIZE}]")
 
-    symm_bytes = mxfp4_mega_moe_symm_bytes(ep_size, max_num_tokens, hidden_size, top_k)
+    symm_bytes = mxfp4_mega_moe_symm_bytes(ep_size, max_num_tokens, hidden_size, top_k, num_local_experts)
     ws_bytes = mxfp4_mega_moe_workspace_bytes(
         ep_size, max_num_tokens, top_k, num_local_experts, hidden_size, intermediate_size
     )
@@ -250,8 +322,8 @@ def mxfp4_mega_moe(
             f"mxfp4_mega_moe: topk_weights must be contiguous CUDA fp32/bf16 {(t_local, symm_buf.top_k)}"
         )
 
-    num_local_experts, inter, beta_f, linear_beta_f = _validate_mxfp4_moe_weights_and_act(
-        "mxfp4_mega_moe", dev, h, w13_q, w13_sf, w2_q, w2_sf, activation, beta, linear_beta
+    num_local_experts, inter, beta_f, linear_beta_f, w13_q_u8, w13_sf_kn, w2_q_u8, w2_sf_kn = (
+        _validate_mega_moe_weights_and_act(dev, h, w13_q, w13_sf, w2_q, w2_sf, activation, beta, linear_beta)
     )
     if num_local_experts != symm_buf.num_local_experts or inter != symm_buf.intermediate_size:
         raise ValueError(
@@ -315,10 +387,10 @@ def mxfp4_mega_moe(
         topk_weights,
         pad_arg,
         res_arg,
-        w13_q,
-        w13_sf,
-        w2_q,
-        w2_sf,
+        w13_q_u8,
+        w13_sf_kn,
+        w2_q_u8,
+        w2_sf_kn,
         out_t,
         symm_buf.peer_ptrs_cpu,
         symm_buf.local_state,

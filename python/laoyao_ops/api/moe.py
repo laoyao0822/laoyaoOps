@@ -186,16 +186,21 @@ def pack_mxfp4_moe_weights(
     w2: torch.Tensor,
     *,
     swizzled: bool = True,
+    layout: str = "swizzle_32_4_4",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack per-expert `(w1, w3, w2)` into unified non-interleaved `[gate; up]` MXFP4 weights.
+    """Pack per-expert `(w1, w3, w2)` into MXFP4 weights.
 
-    Shared by both Prefill (`mxfp4_grouped_gemm_prefill`) and Decode (`mxfp4_moe_decode`) with
-    zero duplicate weight storage.
+    - `layout="swizzle_32_4_4"` (default): non-interleaved `[gate; up]` + `SWIZZLE_32_4_4` uint8 SF
+      for `mxfp4_grouped_gemm_prefill`, `mxfp4_moe_prefill`, and `mxfp4_moe_decode`.
+    - `layout="mega_moe"`: 8-row interleaved `[gate:8, up:8]` + UTCCP MN-major `int32` SF
+      (bit-exact with DeepGEMM `transform_weights_for_mega_moe_inference`) for `mxfp4_mega_moe`.
     """
     if not all(isinstance(w, torch.Tensor) and w.ndim == 3 for w in (w1, w3, w2)):
         raise ValueError("pack_mxfp4_moe_weights requires 3D tensors w1[E,I,H], w3[E,I,H], w2[E,H,I]")
     if not isinstance(swizzled, bool):
         raise ValueError(f"pack_mxfp4_moe_weights: swizzled must be bool, got {swizzled!r}")
+    if layout not in ("swizzle_32_4_4", "mega_moe"):
+        raise ValueError(f"pack_mxfp4_moe_weights: layout must be 'swizzle_32_4_4' or 'mega_moe', got {layout!r}")
     e, inter, h = w1.shape
     if e < 1:
         raise ValueError(f"pack_mxfp4_moe_weights requires E >= 1, got E={e}")
@@ -203,11 +208,12 @@ def pack_mxfp4_moe_weights(
         raise ValueError(
             f"Mismatched expert shapes: w1={tuple(w1.shape)}, w3={tuple(w3.shape)}, w2={tuple(w2.shape)}"
         )
-    if h == 0 or (h % 32) != 0 or inter == 0 or (inter % 32) != 0:
-        raise ValueError(f"H ({h}) and I ({inter}) must be positive multiples of 32")
+    align_req = 128 if layout == "mega_moe" else 32
+    if h == 0 or (h % align_req) != 0 or inter == 0 or (inter % align_req) != 0:
+        raise ValueError(f"H ({h}) and I ({inter}) must be positive multiples of {align_req} for layout={layout!r}")
     if w3.device != w1.device or w2.device != w1.device:
         raise ValueError("w1, w3, w2 must reside on the same device")
-    return pack_mxfp4_moe_weights_ref(w1, w3, w2, swizzled=swizzled)
+    return pack_mxfp4_moe_weights_ref(w1, w3, w2, swizzled=swizzled, layout=layout)
 
 
 def moe_max_padded_tokens(
