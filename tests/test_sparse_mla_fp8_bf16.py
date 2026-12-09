@@ -366,6 +366,34 @@ def test_sparse_mla_fp8() -> None:
         q, kv, ptopk, kv_format=KVCacheFormat.FP8_E4M3, block_size=block_size, block_stride_rows=bsr, return_lse=False
     )
     assert _cos_sim(out_only, ref_only) >= 0.999 and _rel_l2(out_only, ref_only) <= 3.5e-2
+
+    # 3. Persistent multi-wave Prefill stress (T=320 > 148 SMs, H=96, K=2048):
+    #    - Mixed odd/even num_chunks + empty tokens (verifies continuous cross-token kv_seq/qk_seq parity)
+    #    - Late-chunk huge logit spikes on even & odd chunks (verifies lazy-max bar.red.or slow-path TMEM rescale)
+    #    - Chunk-0 all-invalid (-1) followed by valid late chunks (verifies -inf -> finite transition)
+    t_p, h_p, k_p = 320, 96, 2048
+    q_p, kv_p, ptopk_p = _make_fp8_inputs(t_p, h_p, k_p, 64, block_size, dev)
+    # Plant a high-alignment key at slot 65 (block 1, off 1) and spike tokens into even (c=4) and odd (c=5) chunks
+    kv_hot = (q_p[0, 0].float() * 4.0).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    kv_p[1, 1].copy_(kv_hot)
+    q_p[2, :].copy_(kv_hot)  # strong match when hitting (1, 1) -> huge >+10 log2 jump!
+    q_p[3, :].copy_(kv_hot)
+    ptopk_p[2, 4 * 128 + 17] = 65  # even chunk c=4
+    ptopk_p[3, 5 * 128 + 91] = 65  # odd chunk c=5
+    ptopk_p[4, :256] = -1          # chunks 0..1 all invalid, chunks 2..15 valid!
+    vc_p = torch.full((t_p,), k_p, dtype=torch.int32, device=dev)
+    vc_p[0] = 0                    # empty token on SM 0 wave 0
+    vc_p[1] = 2 * 128 + 19         # odd num_chunks = 3
+    vc_p[149] = 1 * 128            # odd num_chunks = 1 on wave 1
+    vc_p[150] = 0                  # empty token on wave 1
+    got_p, lse_p = sparse_mla_fwd_fp8(
+        q_p, kv_p, ptopk_p, valid_counts=vc_p, sm_scale=_SM_SCALE, block_size=block_size, return_lse=True
+    )
+    ref_p, r_lse_p = sparse_mla_fwd_ref(
+        q_p, kv_p, ptopk_p, valid_counts=vc_p, sm_scale=_SM_SCALE,
+        kv_format=KVCacheFormat.FP8_E4M3, block_size=block_size, return_lse=True,
+    )
+    _check_out_and_lse(got_p, lse_p, ref_p, r_lse_p, is_fp8=True, label="fp8 persistent multi-wave rescale stress")
     print("[PASS] test_sparse_mla_fp8")
 
 
