@@ -1,12 +1,17 @@
 // Blackwell SM100/SM103 Offline-Compiled CUDA AOT Kernels for Standard GQA Paged KV Cache Insert:
 //   - Mode 0 (`LAOYAO_PAGED_KV_MODE == 0`): `paged_kv_cache_insert[mode=copy]`
-//       Zero-overhead paired K+V 256-bit/128-bit streaming paged copy.
+//       Zero-overhead BF16 paired K+V 256-bit/128-bit streaming paged copy.
 //       Specialized D=64 (4 threads/head @ 256b) & D=128 (8 threads/head @ 256b) + general D%8==0.
 //   - Mode 1 (`LAOYAO_PAGED_KV_MODE == 1`): `paged_kv_cache_insert[mode=fused]`
-//       Single-launch paired K+V in-register fused K-RMSNorm (exact laoyao_ops.rmsnorm BF16 rounding)
+//       Single-launch BF16 paired K+V in-register fused K-RMSNorm (exact laoyao_ops.rmsnorm BF16 rounding)
 //       + RoPE (NeoX & GPT-J interleaved, full & partial rotary_dim, BF16/FP32 cos_sin_cache)
 //       + optional V scaling (`v_scale`) + paged KV cache insert.
 //       Single pass over interleaved `[T, L, 2, H_kv, D]` HBM, zero SMEM & zero CTA barriers.
+//   - Mode 2 (`LAOYAO_PAGED_KV_MODE == 2`): `paged_kv_cache_insert[mode=copy_fp8]`
+//       BF16 -> FP8 E4M3 quantized paired K+V 256-bit load -> 128-bit/64-bit streaming paged write,
+//       with optional scalar or per-layer FP32 quantization divisor scales (`k_cache_scale`, `v_cache_scale`).
+//   - Mode 3 (`LAOYAO_PAGED_KV_MODE == 3`): `paged_kv_cache_insert[mode=fused_fp8]`
+//       Single-launch paired K+V fused K-RMSNorm + RoPE + optional `v_scale` + FP8 E4M3 quantized write.
 //
 // Supports all 4 input layouts directly (zero Python view allocation):
 //   - Single-layer separated `k [T, H_kv, D], v [T, H_kv, D]` (arbitrary strided qkv.split views)
@@ -36,8 +41,15 @@
 #include <tvm/ffi/function.h>
 
 #ifndef LAOYAO_PAGED_KV_MODE
-#error "LAOYAO_PAGED_KV_MODE must be defined (0=copy, 1=fused)"
+#error "LAOYAO_PAGED_KV_MODE must be defined (0=copy, 1=fused, 2=copy_fp8, 3=fused_fp8)"
 #endif
+
+#if (LAOYAO_PAGED_KV_MODE < 0) || (LAOYAO_PAGED_KV_MODE > 3)
+#error "Invalid LAOYAO_PAGED_KV_MODE (expected 0..3)"
+#endif
+
+#define LAOYAO_PAGED_KV_IS_FUSED ((LAOYAO_PAGED_KV_MODE == 1) || (LAOYAO_PAGED_KV_MODE == 3))
+#define LAOYAO_PAGED_KV_IS_FP8 ((LAOYAO_PAGED_KV_MODE == 2) || (LAOYAO_PAGED_KV_MODE == 3))
 
 #ifndef LAOYAO_EXPORT_SYMBOL
 #error "LAOYAO_EXPORT_SYMBOL must be defined for AOT TVM-FFI export"
@@ -67,27 +79,41 @@ int get_sm_count_cached(int dev_id) {
   return sm_count;
 }
 
-inline bool is_bf16(const tvm::ffi::TensorView& t) {
+inline bool is_dtype(const tvm::ffi::TensorView& t, uint8_t code, uint8_t bits) {
   const DLDataType dt = t.dtype();
-  return dt.code == kDLBfloat && dt.bits == 16 && dt.lanes == 1;
+  return dt.code == code && dt.bits == bits && dt.lanes == 1;
 }
 
-inline bool is_i32(const tvm::ffi::TensorView& t) {
-  const DLDataType dt = t.dtype();
-  return dt.code == kDLInt && dt.bits == 32 && dt.lanes == 1;
-}
+inline bool is_bf16(const tvm::ffi::TensorView& t) { return is_dtype(t, kDLBfloat, 16); }
+inline bool is_i32(const tvm::ffi::TensorView& t) { return is_dtype(t, kDLInt, 32); }
+inline bool is_i64(const tvm::ffi::TensorView& t) { return is_dtype(t, kDLInt, 64); }
 
-inline bool is_i64(const tvm::ffi::TensorView& t) {
-  const DLDataType dt = t.dtype();
-  return dt.code == kDLInt && dt.bits == 64 && dt.lanes == 1;
-}
-
-#if LAOYAO_PAGED_KV_MODE == 1
-inline bool is_fp32(const tvm::ffi::TensorView& t) {
-  const DLDataType dt = t.dtype();
-  return dt.code == kDLFloat && dt.bits == 32 && dt.lanes == 1;
-}
+inline bool is_dst_dtype(const tvm::ffi::TensorView& t) {
+#if LAOYAO_PAGED_KV_IS_FP8
+  return is_dtype(t, kDLUInt, 8);
+#else
+  return is_dtype(t, kDLBfloat, 16);
 #endif
+}
+
+#if LAOYAO_PAGED_KV_IS_FUSED || LAOYAO_PAGED_KV_IS_FP8
+inline bool is_fp32(const tvm::ffi::TensorView& t) { return is_dtype(t, kDLFloat, 32); }
+#endif
+
+inline void check_last_contig_nonneg(const tvm::ffi::TensorView& t) {
+  const int nd = t.ndim();
+  TVM_FFI_ICHECK_EQ(t.stride(nd - 1), 1);
+  for (int i = 0; i < nd - 1; ++i) {
+    TVM_FFI_ICHECK_GE(t.stride(i), 0);
+  }
+}
+
+inline void check_same_shape(const tvm::ffi::TensorView& a, const tvm::ffi::TensorView& b) {
+  TVM_FFI_ICHECK_EQ(a.ndim(), b.ndim());
+  for (int i = 0; i < a.ndim(); ++i) {
+    TVM_FFI_ICHECK_EQ(a.size(i), b.size(i));
+  }
+}
 
 struct FastDivU32 {
   uint32_t mul;
@@ -181,6 +207,14 @@ __device__ __forceinline__ void st_cs_u32x4(void* ptr, uint4 v) {
                : "memory");
 }
 
+#if LAOYAO_PAGED_KV_IS_FP8
+__device__ __forceinline__ void st_cs_u32x2(void* ptr, uint2 v) {
+  asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+               :: "l"(ptr), "r"(v.x), "r"(v.y)
+               : "memory");
+}
+#endif
+
 __device__ __forceinline__ U32x8 ld_cs_u32x8(const void* ptr) {
   U32x8 v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12090
@@ -198,6 +232,7 @@ __device__ __forceinline__ U32x8 ld_cs_u32x8(const void* ptr) {
   return v;
 }
 
+#if !LAOYAO_PAGED_KV_IS_FP8
 __device__ __forceinline__ void st_cs_u32x8(void* ptr, const U32x8& v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12090
   asm volatile(
@@ -208,6 +243,171 @@ __device__ __forceinline__ void st_cs_u32x8(void* ptr, const U32x8& v) {
 #else
   st_cs_u32x4(ptr, make_uint4(v.u[0], v.u[1], v.u[2], v.u[3]));
   st_cs_u32x4(static_cast<uint8_t*>(ptr) + 16, make_uint4(v.u[4], v.u[5], v.u[6], v.u[7]));
+#endif
+}
+#endif
+
+#if LAOYAO_PAGED_KV_IS_FUSED || LAOYAO_PAGED_KV_IS_FP8
+__device__ __forceinline__ float2 unpack_bf16x2(uint32_t w) {
+  float lo, hi;
+  asm("shl.b32 %0, %2, 16; and.b32 %1, %2, 0xffff0000;" : "=f"(lo), "=f"(hi) : "r"(w));
+  return make_float2(lo, hi);
+}
+
+__device__ __forceinline__ float bf16_bits_to_f32(uint16_t h) {
+  return __uint_as_float(static_cast<uint32_t>(h) << 16);
+}
+#endif
+
+#if LAOYAO_PAGED_KV_IS_FP8
+using DstElemT = uint8_t;
+constexpr uint32_t kDstElemBytes = 1u;
+constexpr uintptr_t kDstAlignVec16 = 16u;
+constexpr uintptr_t kDstAlignVec8 = 8u;
+
+struct Fp8ScaleParam {
+  const float* ptr;
+  int64_t l_stride;
+  float val;
+  float inv_val;
+  uint8_t mode;  // 0=1.0, 1=scalar, 2=device ptr
+};
+
+struct ResolvedScale {
+  float scale;
+  float inv_scale;
+  bool active;
+};
+
+__device__ __forceinline__ uint16_t pack_e4m3x2_f32(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint16_t out;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(lo), "f"(hi));
+  return out;
+#else
+  (void)lo;
+  (void)hi;
+  return 0u;
+#endif
+}
+
+__device__ __forceinline__ float rcp_approx_f32(float x) {
+  float out;
+  asm("rcp.approx.f32 %0, %1;" : "=f"(out) : "f"(x));
+  return out;
+}
+
+// FMA-refined IEEE exact division for normal in-range values; preserves signed zero and
+// avoids inf - inf = NaN when |x / scale| saturates past +-448.
+__device__ __forceinline__ float fast_exact_div(float x, float scale, float inv_scale) {
+  const float q0 = x * inv_scale;
+  const float q1 = fmaf(fmaf(-q0, scale, x), inv_scale, q0);
+  return (fabsf(q0) < 512.0f) ? q1 : q0;
+}
+
+__device__ __forceinline__ uint16_t quant_bf16x2_div_f32x2(
+    uint32_t w, float neg_scale, float inv_scale) {
+  float q0_x, q0_y, q1_x, q1_y;
+  asm("{ .reg .b32 lo, hi; .reg .b64 x2, ns2, is2, q0, r2, q1; "
+      "shl.b32 lo, %4, 16; and.b32 hi, %4, 0xffff0000; "
+      "mov.b64 x2, {lo, hi}; "
+      "mov.b64 ns2, {%5, %5}; "
+      "mov.b64 is2, {%6, %6}; "
+      "mul.rn.f32x2 q0, x2, is2; "
+      "fma.rn.f32x2 r2, q0, ns2, x2; "
+      "fma.rn.f32x2 q1, r2, is2, q0; "
+      "mov.b64 {%0, %1}, q0; "
+      "mov.b64 {%2, %3}, q1; }"
+      : "=f"(q0_x), "=f"(q0_y), "=f"(q1_x), "=f"(q1_y)
+      : "r"(w), "f"(neg_scale), "f"(inv_scale));
+  const float out_x = (fabsf(q0_x) < 512.0f) ? q1_x : q0_x;
+  const float out_y = (fabsf(q0_y) < 512.0f) ? q1_y : q0_y;
+  return pack_e4m3x2_f32(out_x, out_y);
+}
+
+template <bool HAS_SCALE>
+__device__ __forceinline__ uint32_t quant_bf16x4(
+    uint32_t w0, uint32_t w1, float neg_scale, float inv_scale) {
+  auto q2 = [&](uint32_t w) -> uint32_t {
+    if constexpr (HAS_SCALE) {
+      return static_cast<uint32_t>(quant_bf16x2_div_f32x2(w, neg_scale, inv_scale));
+    } else {
+      const float2 p = unpack_bf16x2(w);
+      return static_cast<uint32_t>(pack_e4m3x2_f32(p.x, p.y));
+    }
+  };
+  return q2(w0) | (q2(w1) << 16);
+}
+
+__device__ __forceinline__ uint2 quant_bf16x8(uint4 w, ResolvedScale sc) {
+  if (sc.active) {
+    const float ns = -sc.scale;
+    return make_uint2(
+        quant_bf16x4<true>(w.x, w.y, ns, sc.inv_scale),
+        quant_bf16x4<true>(w.z, w.w, ns, sc.inv_scale));
+  }
+  return make_uint2(
+      quant_bf16x4<false>(w.x, w.y, 0.0f, 1.0f),
+      quant_bf16x4<false>(w.z, w.w, 0.0f, 1.0f));
+}
+
+__device__ __forceinline__ uint4 quant_bf16x16(const U32x8& w, ResolvedScale sc) {
+  if (sc.active) {
+    const float ns = -sc.scale;
+    return make_uint4(
+        quant_bf16x4<true>(w.u[0], w.u[1], ns, sc.inv_scale),
+        quant_bf16x4<true>(w.u[2], w.u[3], ns, sc.inv_scale),
+        quant_bf16x4<true>(w.u[4], w.u[5], ns, sc.inv_scale),
+        quant_bf16x4<true>(w.u[6], w.u[7], ns, sc.inv_scale));
+  }
+  return make_uint4(
+      quant_bf16x4<false>(w.u[0], w.u[1], 0.0f, 1.0f),
+      quant_bf16x4<false>(w.u[2], w.u[3], 0.0f, 1.0f),
+      quant_bf16x4<false>(w.u[4], w.u[5], 0.0f, 1.0f),
+      quant_bf16x4<false>(w.u[6], w.u[7], 0.0f, 1.0f));
+}
+
+__device__ __forceinline__ ResolvedScale load_scale(const Fp8ScaleParam& sp, int64_t l) {
+  if (sp.mode == 0u) return {1.0f, 1.0f, false};
+  if (sp.mode == 1u) return {sp.val, sp.inv_val, true};
+  const float s = __ldg(sp.ptr + l * sp.l_stride);
+  return {s, rcp_approx_f32(s), true};
+}
+#else
+using DstElemT = __nv_bfloat16;
+constexpr uint32_t kDstElemBytes = 2u;
+constexpr uintptr_t kDstAlignVec16 = 32u;
+constexpr uintptr_t kDstAlignVec8 = 16u;
+
+struct ResolvedScale {};
+#endif
+
+__device__ __forceinline__ void store_vec16(DstElemT* dst, const U32x8& v, ResolvedScale sc) {
+#if LAOYAO_PAGED_KV_IS_FP8
+  st_cs_u32x4(dst, quant_bf16x16(v, sc));
+#else
+  (void)sc;
+  st_cs_u32x8(dst, v);
+#endif
+}
+
+__device__ __forceinline__ void store_vec8(DstElemT* dst, uint4 v, ResolvedScale sc) {
+#if LAOYAO_PAGED_KV_IS_FP8
+  st_cs_u32x2(dst, quant_bf16x8(v, sc));
+#else
+  (void)sc;
+  st_cs_u32x4(dst, v);
+#endif
+}
+
+__device__ __forceinline__ void store_scalar(DstElemT* dst, uint16_t bf16_bits, ResolvedScale sc) {
+#if LAOYAO_PAGED_KV_IS_FP8
+  const float x = bf16_bits_to_f32(bf16_bits);
+  const float q = sc.active ? fast_exact_div(x, sc.scale, sc.inv_scale) : x;
+  *dst = static_cast<uint8_t>(pack_e4m3x2_f32(q, 0.0f) & 0xFFu);
+#else
+  (void)sc;
+  *reinterpret_cast<uint16_t*>(dst) = bf16_bits;
 #endif
 }
 
@@ -237,6 +437,17 @@ inline uint32_t select_block_threads(uint64_t total_threads, int sm_count) {
   return 256u;
 }
 
+template <typename KernelFn, typename ParamsT>
+inline void dispatch_heads(
+    KernelFn kernel_fn, uint32_t tph, const ParamsT& p, int sm_count, cudaStream_t stream) {
+  const uint64_t total_threads = p.total_heads * static_cast<uint64_t>(tph);
+  const uint32_t block = select_block_threads(total_threads, sm_count);
+  const uint64_t grid_x = (total_threads + block - 1ull) / block;
+  TVM_FFI_ICHECK_LE(grid_x, 0x7FFFFFFFull);
+  launch_pdl(kernel_fn, dim3(static_cast<uint32_t>(grid_x), 1u, 1u), dim3(block), p, stream);
+}
+
+template <uint32_t ELEM_BYTES>
 inline bool ptr_and_strides_aligned(
     const void* ptr,
     int64_t s0,
@@ -244,7 +455,7 @@ inline bool ptr_and_strides_aligned(
     int64_t s2,
     int64_t s3,
     uintptr_t align_bytes) {
-  const int64_t align_elems = static_cast<int64_t>(align_bytes >> 1);
+  const int64_t align_elems = static_cast<int64_t>(align_bytes / ELEM_BYTES);
   return ((reinterpret_cast<uintptr_t>(ptr) & (align_bytes - 1u)) == 0u) &&
          ((s0 & (align_elems - 1)) == 0) &&
          ((s1 & (align_elems - 1)) == 0) &&
@@ -259,8 +470,8 @@ inline bool ptr_and_strides_aligned(
 struct PagedKvBaseParams {
   const __nv_bfloat16* k_src;
   const __nv_bfloat16* v_src;
-  __nv_bfloat16* k_dst;
-  __nv_bfloat16* v_dst;
+  DstElemT* k_dst;
+  DstElemT* v_dst;
   const void* slot_mapping;
 
   int64_t k_src_l_stride;
@@ -293,7 +504,45 @@ struct PagedKvBaseParams {
   FastDivU32 page_fd;
   uint8_t token_major;
   uint8_t slot_is_i64;
+#if LAOYAO_PAGED_KV_IS_FP8
+  Fp8ScaleParam k_cache_scale;
+  Fp8ScaleParam v_cache_scale;
+#endif
 };
+
+__device__ __forceinline__ ResolvedScale load_k_scale(const PagedKvBaseParams& p, int64_t l) {
+#if LAOYAO_PAGED_KV_IS_FP8
+  return load_scale(p.k_cache_scale, l);
+#else
+  (void)p;
+  (void)l;
+  return {};
+#endif
+}
+
+__device__ __forceinline__ ResolvedScale load_v_scale(const PagedKvBaseParams& p, int64_t l) {
+#if LAOYAO_PAGED_KV_IS_FP8
+  return load_scale(p.v_cache_scale, l);
+#else
+  (void)p;
+  (void)l;
+  return {};
+#endif
+}
+
+inline bool kv_io_aligned(
+    const PagedKvBaseParams& p, int64_t num_blocks, uintptr_t src_align, uintptr_t dst_align) {
+  const int64_t k_bs = (num_blocks > 1) ? p.k_dst_b_stride : 0;
+  const int64_t v_bs = (num_blocks > 1) ? p.v_dst_b_stride : 0;
+  return ptr_and_strides_aligned<2u>(
+             p.k_src, p.k_src_l_stride, p.k_src_t_stride, p.k_src_h_stride, 0, src_align) &&
+         ptr_and_strides_aligned<2u>(
+             p.v_src, p.v_src_l_stride, p.v_src_t_stride, p.v_src_h_stride, 0, src_align) &&
+         ptr_and_strides_aligned<kDstElemBytes>(
+             p.k_dst, p.k_dst_l_stride, k_bs, p.k_dst_p_stride, p.k_dst_h_stride, dst_align) &&
+         ptr_and_strides_aligned<kDstElemBytes>(
+             p.v_dst, p.v_dst_l_stride, v_bs, p.v_dst_p_stride, p.v_dst_h_stride, dst_align);
+}
 
 __device__ __forceinline__ void decode_lth(
     uint64_t head_idx,
@@ -357,240 +606,98 @@ inline int validate_and_fill_base(
   TVM_FFI_ICHECK_EQ(slot_mapping.device().device_type, kDLCUDA);
   TVM_FFI_ICHECK_EQ(slot_mapping.device().device_id, dev_id);
 
-  TVM_FFI_ICHECK(is_bf16(k_in) && is_bf16(k_cache_in));
+  TVM_FFI_ICHECK(is_bf16(k_in));
+  TVM_FFI_ICHECK(is_dst_dtype(k_cache_in));
   TVM_FFI_ICHECK(is_i32(slot_mapping) || is_i64(slot_mapping));
 
   // Decode input layout directly (zero temporary views)
   int64_t L64 = 1, T64 = 0, H64 = 0, D64 = 0;
   bool grouped = false;
   if (is_merged_in != 0) {
-    if (k_in.ndim() == 4) {
-      // Single-layer merged [T, 2, H_kv, D]
-      grouped = false;
-      L64 = 1;
-      T64 = k_in.size(0);
-      TVM_FFI_ICHECK_EQ(k_in.size(1), 2);
-      H64 = k_in.size(2);
-      D64 = k_in.size(3);
-      TVM_FFI_ICHECK_EQ(k_in.stride(3), 1);
-      TVM_FFI_ICHECK_GE(k_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(k_in.stride(1), 0);
-      TVM_FFI_ICHECK_GE(k_in.stride(2), 0);
-      const __nv_bfloat16* base = static_cast<const __nv_bfloat16*>(k_in.data_ptr());
-      p.k_src = base;
-      p.v_src = base + k_in.stride(1);
-      p.k_src_l_stride = 0;
-      p.k_src_t_stride = (T64 > 1) ? k_in.stride(0) : 0;
-      p.k_src_h_stride = (H64 > 1) ? k_in.stride(2) : 0;
-      p.v_src_l_stride = 0;
-      p.v_src_t_stride = p.k_src_t_stride;
-      p.v_src_h_stride = p.k_src_h_stride;
-    } else {
-      // Multi-layer grouped token-major merged [T, L, 2, H_kv, D]
-      TVM_FFI_ICHECK_EQ(k_in.ndim(), 5);
-      grouped = true;
-      T64 = k_in.size(0);
-      L64 = k_in.size(1);
-      TVM_FFI_ICHECK_EQ(k_in.size(2), 2);
-      H64 = k_in.size(3);
-      D64 = k_in.size(4);
-      TVM_FFI_ICHECK_EQ(k_in.stride(4), 1);
-      TVM_FFI_ICHECK_GE(k_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(k_in.stride(1), 0);
-      TVM_FFI_ICHECK_GE(k_in.stride(2), 0);
-      TVM_FFI_ICHECK_GE(k_in.stride(3), 0);
-      const __nv_bfloat16* base = static_cast<const __nv_bfloat16*>(k_in.data_ptr());
-      p.k_src = base;
-      p.v_src = base + k_in.stride(2);
-      p.k_src_l_stride = (L64 > 1) ? k_in.stride(1) : 0;
-      p.k_src_t_stride = (T64 > 1) ? k_in.stride(0) : 0;
-      p.k_src_h_stride = (H64 > 1) ? k_in.stride(3) : 0;
-      p.v_src_l_stride = p.k_src_l_stride;
-      p.v_src_t_stride = p.k_src_t_stride;
-      p.v_src_h_stride = p.k_src_h_stride;
-    }
+    TVM_FFI_ICHECK(k_in.ndim() == 4 || k_in.ndim() == 5);
+    check_last_contig_nonneg(k_in);
+    grouped = (k_in.ndim() == 5);
+    const int kv_ax = grouped ? 2 : 1;
+    T64 = k_in.size(0);
+    L64 = grouped ? k_in.size(1) : 1;
+    TVM_FFI_ICHECK_EQ(k_in.size(kv_ax), 2);
+    H64 = k_in.size(kv_ax + 1);
+    D64 = k_in.size(kv_ax + 2);
+    const __nv_bfloat16* base = static_cast<const __nv_bfloat16*>(k_in.data_ptr());
+    p.k_src = base;
+    p.v_src = base + k_in.stride(kv_ax);
+    p.k_src_l_stride = p.v_src_l_stride = (grouped && L64 > 1) ? k_in.stride(1) : 0;
+    p.k_src_t_stride = p.v_src_t_stride = (T64 > 1) ? k_in.stride(0) : 0;
+    p.k_src_h_stride = p.v_src_h_stride = (H64 > 1) ? k_in.stride(kv_ax + 1) : 0;
   } else {
     TVM_FFI_ICHECK_EQ(v_in.device().device_type, kDLCUDA);
     TVM_FFI_ICHECK_EQ(v_in.device().device_id, dev_id);
     TVM_FFI_ICHECK(is_bf16(v_in));
-    TVM_FFI_ICHECK_EQ(v_in.ndim(), k_in.ndim());
-    if (k_in.ndim() == 3) {
-      // Single-layer separated [T, H_kv, D]
-      grouped = false;
-      L64 = 1;
-      T64 = k_in.size(0);
-      H64 = k_in.size(1);
-      D64 = k_in.size(2);
-      TVM_FFI_ICHECK_EQ(v_in.size(0), T64);
-      TVM_FFI_ICHECK_EQ(v_in.size(1), H64);
-      TVM_FFI_ICHECK_EQ(v_in.size(2), D64);
-      TVM_FFI_ICHECK_EQ(k_in.stride(2), 1);
-      TVM_FFI_ICHECK_EQ(v_in.stride(2), 1);
-      TVM_FFI_ICHECK_GE(k_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(k_in.stride(1), 0);
-      TVM_FFI_ICHECK_GE(v_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(v_in.stride(1), 0);
-      p.k_src = static_cast<const __nv_bfloat16*>(k_in.data_ptr());
-      p.v_src = static_cast<const __nv_bfloat16*>(v_in.data_ptr());
-      p.k_src_l_stride = 0;
-      p.k_src_t_stride = (T64 > 1) ? k_in.stride(0) : 0;
-      p.k_src_h_stride = (H64 > 1) ? k_in.stride(1) : 0;
-      p.v_src_l_stride = 0;
-      p.v_src_t_stride = (T64 > 1) ? v_in.stride(0) : 0;
-      p.v_src_h_stride = (H64 > 1) ? v_in.stride(1) : 0;
-    } else {
-      // Multi-layer grouped separated [L, T, H_kv, D]
-      TVM_FFI_ICHECK_EQ(k_in.ndim(), 4);
-      grouped = true;
-      L64 = k_in.size(0);
-      T64 = k_in.size(1);
-      H64 = k_in.size(2);
-      D64 = k_in.size(3);
-      TVM_FFI_ICHECK_EQ(v_in.size(0), L64);
-      TVM_FFI_ICHECK_EQ(v_in.size(1), T64);
-      TVM_FFI_ICHECK_EQ(v_in.size(2), H64);
-      TVM_FFI_ICHECK_EQ(v_in.size(3), D64);
-      TVM_FFI_ICHECK_EQ(k_in.stride(3), 1);
-      TVM_FFI_ICHECK_EQ(v_in.stride(3), 1);
-      TVM_FFI_ICHECK_GE(k_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(k_in.stride(1), 0);
-      TVM_FFI_ICHECK_GE(k_in.stride(2), 0);
-      TVM_FFI_ICHECK_GE(v_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(v_in.stride(1), 0);
-      TVM_FFI_ICHECK_GE(v_in.stride(2), 0);
-      p.k_src = static_cast<const __nv_bfloat16*>(k_in.data_ptr());
-      p.v_src = static_cast<const __nv_bfloat16*>(v_in.data_ptr());
-      p.k_src_l_stride = (L64 > 1) ? k_in.stride(0) : 0;
-      p.k_src_t_stride = (T64 > 1) ? k_in.stride(1) : 0;
-      p.k_src_h_stride = (H64 > 1) ? k_in.stride(2) : 0;
-      p.v_src_l_stride = (L64 > 1) ? v_in.stride(0) : 0;
-      p.v_src_t_stride = (T64 > 1) ? v_in.stride(1) : 0;
-      p.v_src_h_stride = (H64 > 1) ? v_in.stride(2) : 0;
-    }
+    TVM_FFI_ICHECK(k_in.ndim() == 3 || k_in.ndim() == 4);
+    check_same_shape(k_in, v_in);
+    check_last_contig_nonneg(k_in);
+    check_last_contig_nonneg(v_in);
+    grouped = (k_in.ndim() == 4);
+    const int off = grouped ? 1 : 0;
+    L64 = grouped ? k_in.size(0) : 1;
+    T64 = k_in.size(off);
+    H64 = k_in.size(off + 1);
+    D64 = k_in.size(off + 2);
+    p.k_src = static_cast<const __nv_bfloat16*>(k_in.data_ptr());
+    p.v_src = static_cast<const __nv_bfloat16*>(v_in.data_ptr());
+    p.k_src_l_stride = (grouped && L64 > 1) ? k_in.stride(0) : 0;
+    p.k_src_t_stride = (T64 > 1) ? k_in.stride(off) : 0;
+    p.k_src_h_stride = (H64 > 1) ? k_in.stride(off + 1) : 0;
+    p.v_src_l_stride = (grouped && L64 > 1) ? v_in.stride(0) : 0;
+    p.v_src_t_stride = (T64 > 1) ? v_in.stride(off) : 0;
+    p.v_src_h_stride = (H64 > 1) ? v_in.stride(off + 1) : 0;
   }
 
   // Decode cache layout directly (zero temporary views)
+  const int off = grouped ? 1 : 0;
   int64_t num_blocks64 = 0, page_size64 = 0;
   if (is_unified_cache != 0) {
-    if (!grouped) {
-      // Single-layer unified [num_blocks, 2, page_size, H_kv, D]
-      TVM_FFI_ICHECK_EQ(k_cache_in.ndim(), 5);
-      num_blocks64 = k_cache_in.size(0);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(1), 2);
-      page_size64 = k_cache_in.size(2);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(3), H64);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(4), D64);
-      TVM_FFI_ICHECK_EQ(k_cache_in.stride(4), 1);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(1), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(2), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(3), 0);
-      __nv_bfloat16* cbase = static_cast<__nv_bfloat16*>(k_cache_in.data_ptr());
-      p.k_dst = cbase;
-      p.v_dst = cbase + k_cache_in.stride(1);
-      p.k_dst_l_stride = 0;
-      p.k_dst_b_stride = (block_stride_override >= 0) ? block_stride_override : k_cache_in.stride(0);
-      p.k_dst_p_stride = (page_size64 > 1) ? k_cache_in.stride(2) : 0;
-      p.k_dst_h_stride = (H64 > 1) ? k_cache_in.stride(3) : 0;
-      p.v_dst_l_stride = 0;
-      p.v_dst_b_stride = p.k_dst_b_stride;
-      p.v_dst_p_stride = p.k_dst_p_stride;
-      p.v_dst_h_stride = p.k_dst_h_stride;
-    } else {
-      // Multi-layer unified [L, num_blocks, 2, page_size, H_kv, D]
-      TVM_FFI_ICHECK_EQ(k_cache_in.ndim(), 6);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(0), L64);
-      num_blocks64 = k_cache_in.size(1);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(2), 2);
-      page_size64 = k_cache_in.size(3);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(4), H64);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(5), D64);
-      TVM_FFI_ICHECK_EQ(k_cache_in.stride(5), 1);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(1), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(2), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(3), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(4), 0);
-      __nv_bfloat16* cbase = static_cast<__nv_bfloat16*>(k_cache_in.data_ptr());
-      p.k_dst = cbase;
-      p.v_dst = cbase + k_cache_in.stride(2);
-      p.k_dst_l_stride = (L64 > 1) ? k_cache_in.stride(0) : 0;
-      p.k_dst_b_stride = (block_stride_override >= 0) ? block_stride_override : k_cache_in.stride(1);
-      p.k_dst_p_stride = (page_size64 > 1) ? k_cache_in.stride(3) : 0;
-      p.k_dst_h_stride = (H64 > 1) ? k_cache_in.stride(4) : 0;
-      p.v_dst_l_stride = p.k_dst_l_stride;
-      p.v_dst_b_stride = p.k_dst_b_stride;
-      p.v_dst_p_stride = p.k_dst_p_stride;
-      p.v_dst_h_stride = p.k_dst_h_stride;
-    }
+    TVM_FFI_ICHECK_EQ(k_cache_in.ndim(), grouped ? 6 : 5);
+    check_last_contig_nonneg(k_cache_in);
+    if (grouped) TVM_FFI_ICHECK_EQ(k_cache_in.size(0), L64);
+    num_blocks64 = k_cache_in.size(off);
+    TVM_FFI_ICHECK_EQ(k_cache_in.size(off + 1), 2);
+    page_size64 = k_cache_in.size(off + 2);
+    TVM_FFI_ICHECK_EQ(k_cache_in.size(off + 3), H64);
+    TVM_FFI_ICHECK_EQ(k_cache_in.size(off + 4), D64);
+    DstElemT* cbase = static_cast<DstElemT*>(k_cache_in.data_ptr());
+    p.k_dst = cbase;
+    p.v_dst = cbase + k_cache_in.stride(off + 1);
+    p.k_dst_l_stride = p.v_dst_l_stride = (grouped && L64 > 1) ? k_cache_in.stride(0) : 0;
+    p.k_dst_b_stride = p.v_dst_b_stride =
+        (block_stride_override >= 0) ? block_stride_override : k_cache_in.stride(off);
+    p.k_dst_p_stride = p.v_dst_p_stride = (page_size64 > 1) ? k_cache_in.stride(off + 2) : 0;
+    p.k_dst_h_stride = p.v_dst_h_stride = (H64 > 1) ? k_cache_in.stride(off + 3) : 0;
   } else {
     TVM_FFI_ICHECK_EQ(v_cache_in.device().device_type, kDLCUDA);
     TVM_FFI_ICHECK_EQ(v_cache_in.device().device_id, dev_id);
-    TVM_FFI_ICHECK(is_bf16(v_cache_in));
-    TVM_FFI_ICHECK_EQ(v_cache_in.ndim(), k_cache_in.ndim());
-    if (!grouped) {
-      // Single-layer separated [num_blocks, page_size, H_kv, D]
-      TVM_FFI_ICHECK_EQ(k_cache_in.ndim(), 4);
-      num_blocks64 = k_cache_in.size(0);
-      page_size64 = k_cache_in.size(1);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(2), H64);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(3), D64);
-      TVM_FFI_ICHECK_EQ(v_cache_in.size(0), num_blocks64);
-      TVM_FFI_ICHECK_EQ(v_cache_in.size(1), page_size64);
-      TVM_FFI_ICHECK_EQ(v_cache_in.size(2), H64);
-      TVM_FFI_ICHECK_EQ(v_cache_in.size(3), D64);
-      TVM_FFI_ICHECK_EQ(k_cache_in.stride(3), 1);
-      TVM_FFI_ICHECK_EQ(v_cache_in.stride(3), 1);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(1), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(2), 0);
-      TVM_FFI_ICHECK_GE(v_cache_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(v_cache_in.stride(1), 0);
-      TVM_FFI_ICHECK_GE(v_cache_in.stride(2), 0);
-      p.k_dst = static_cast<__nv_bfloat16*>(k_cache_in.data_ptr());
-      p.v_dst = static_cast<__nv_bfloat16*>(v_cache_in.data_ptr());
-      p.k_dst_l_stride = 0;
-      p.k_dst_b_stride = (block_stride_override >= 0) ? block_stride_override : k_cache_in.stride(0);
-      p.k_dst_p_stride = (page_size64 > 1) ? k_cache_in.stride(1) : 0;
-      p.k_dst_h_stride = (H64 > 1) ? k_cache_in.stride(2) : 0;
-      p.v_dst_l_stride = 0;
-      p.v_dst_b_stride = (block_stride_override >= 0) ? block_stride_override : v_cache_in.stride(0);
-      p.v_dst_p_stride = (page_size64 > 1) ? v_cache_in.stride(1) : 0;
-      p.v_dst_h_stride = (H64 > 1) ? v_cache_in.stride(2) : 0;
-    } else {
-      // Multi-layer separated [L, num_blocks, page_size, H_kv, D]
-      TVM_FFI_ICHECK_EQ(k_cache_in.ndim(), 5);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(0), L64);
-      num_blocks64 = k_cache_in.size(1);
-      page_size64 = k_cache_in.size(2);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(3), H64);
-      TVM_FFI_ICHECK_EQ(k_cache_in.size(4), D64);
-      TVM_FFI_ICHECK_EQ(v_cache_in.size(0), L64);
-      TVM_FFI_ICHECK_EQ(v_cache_in.size(1), num_blocks64);
-      TVM_FFI_ICHECK_EQ(v_cache_in.size(2), page_size64);
-      TVM_FFI_ICHECK_EQ(v_cache_in.size(3), H64);
-      TVM_FFI_ICHECK_EQ(v_cache_in.size(4), D64);
-      TVM_FFI_ICHECK_EQ(k_cache_in.stride(4), 1);
-      TVM_FFI_ICHECK_EQ(v_cache_in.stride(4), 1);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(1), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(2), 0);
-      TVM_FFI_ICHECK_GE(k_cache_in.stride(3), 0);
-      TVM_FFI_ICHECK_GE(v_cache_in.stride(0), 0);
-      TVM_FFI_ICHECK_GE(v_cache_in.stride(1), 0);
-      TVM_FFI_ICHECK_GE(v_cache_in.stride(2), 0);
-      TVM_FFI_ICHECK_GE(v_cache_in.stride(3), 0);
-      p.k_dst = static_cast<__nv_bfloat16*>(k_cache_in.data_ptr());
-      p.v_dst = static_cast<__nv_bfloat16*>(v_cache_in.data_ptr());
-      p.k_dst_l_stride = (L64 > 1) ? k_cache_in.stride(0) : 0;
-      p.k_dst_b_stride = (block_stride_override >= 0) ? block_stride_override : k_cache_in.stride(1);
-      p.k_dst_p_stride = (page_size64 > 1) ? k_cache_in.stride(2) : 0;
-      p.k_dst_h_stride = (H64 > 1) ? k_cache_in.stride(3) : 0;
-      p.v_dst_l_stride = (L64 > 1) ? v_cache_in.stride(0) : 0;
-      p.v_dst_b_stride = (block_stride_override >= 0) ? block_stride_override : v_cache_in.stride(1);
-      p.v_dst_p_stride = (page_size64 > 1) ? v_cache_in.stride(2) : 0;
-      p.v_dst_h_stride = (H64 > 1) ? v_cache_in.stride(3) : 0;
-    }
+    TVM_FFI_ICHECK(is_dst_dtype(v_cache_in));
+    TVM_FFI_ICHECK_EQ(k_cache_in.ndim(), grouped ? 5 : 4);
+    check_same_shape(k_cache_in, v_cache_in);
+    check_last_contig_nonneg(k_cache_in);
+    check_last_contig_nonneg(v_cache_in);
+    if (grouped) TVM_FFI_ICHECK_EQ(k_cache_in.size(0), L64);
+    num_blocks64 = k_cache_in.size(off);
+    page_size64 = k_cache_in.size(off + 1);
+    TVM_FFI_ICHECK_EQ(k_cache_in.size(off + 2), H64);
+    TVM_FFI_ICHECK_EQ(k_cache_in.size(off + 3), D64);
+    p.k_dst = static_cast<DstElemT*>(k_cache_in.data_ptr());
+    p.v_dst = static_cast<DstElemT*>(v_cache_in.data_ptr());
+    p.k_dst_l_stride = (grouped && L64 > 1) ? k_cache_in.stride(0) : 0;
+    p.k_dst_b_stride =
+        (block_stride_override >= 0) ? block_stride_override : k_cache_in.stride(off);
+    p.k_dst_p_stride = (page_size64 > 1) ? k_cache_in.stride(off + 1) : 0;
+    p.k_dst_h_stride = (H64 > 1) ? k_cache_in.stride(off + 2) : 0;
+    p.v_dst_l_stride = (grouped && L64 > 1) ? v_cache_in.stride(0) : 0;
+    p.v_dst_b_stride =
+        (block_stride_override >= 0) ? block_stride_override : v_cache_in.stride(off);
+    p.v_dst_p_stride = (page_size64 > 1) ? v_cache_in.stride(off + 1) : 0;
+    p.v_dst_h_stride = (H64 > 1) ? v_cache_in.stride(off + 2) : 0;
   }
 
   TVM_FFI_ICHECK_GE(L64, 0);
@@ -640,19 +747,51 @@ inline int validate_and_fill_base(
   return dev_id;
 }
 
+#if LAOYAO_PAGED_KV_IS_FP8
+inline void validate_and_fill_scale(
+    const tvm::ffi::TensorView& scale_t,
+    int32_t scale_mode,
+    double scale_val,
+    int dev_id,
+    bool grouped,
+    uint32_t L,
+    Fp8ScaleParam& out) {
+  TVM_FFI_ICHECK(scale_mode == 0 || scale_mode == 1 || scale_mode == 2);
+  out = {nullptr, 0, 1.0f, 1.0f, 0u};
+  if (scale_mode == 1) {
+    const float sf = static_cast<float>(scale_val);
+    const float inv_sf = 1.0f / sf;
+    TVM_FFI_ICHECK(std::isfinite(sf) && sf > 0.0f && std::isfinite(inv_sf));
+    out.val = sf;
+    out.inv_val = inv_sf;
+    out.mode = (sf == 1.0f) ? 0u : 1u;
+  } else if (scale_mode == 2) {
+    TVM_FFI_ICHECK_EQ(scale_t.device().device_type, kDLCUDA);
+    TVM_FFI_ICHECK_EQ(scale_t.device().device_id, dev_id);
+    TVM_FFI_ICHECK(is_fp32(scale_t) && scale_t.IsContiguous());
+    if (!(scale_t.ndim() == 0 || (scale_t.ndim() == 1 && scale_t.size(0) == 1))) {
+      TVM_FFI_ICHECK(grouped && scale_t.ndim() == 1 && scale_t.size(0) == static_cast<int64_t>(L));
+      out.l_stride = (L > 1u) ? 1 : 0;
+    }
+    out.ptr = static_cast<const float*>(scale_t.data_ptr());
+    out.mode = 2u;
+  }
+}
+#endif
+
 // ===========================================================================
-// MODE 0: Pure Streaming Copy (`paged_kv_cache_insert[mode=copy]`)
+// MODE 0 / MODE 2: Pure Streaming Copy (`mode=copy` BF16 & `mode=copy_fp8` FP8 E4M3)
 // Paired K+V per thread: 2x MLP (back-to-back v8/v4 loads -> stores),
 // 1x slot load & address decode per (l, t, h), zero warp divergence.
 // ===========================================================================
-#if LAOYAO_PAGED_KV_MODE == 0
+#if !LAOYAO_PAGED_KV_IS_FUSED
 
-template <uint32_t D_SPEC>
-__global__ void paged_kv_copy_fixed_v8_kernel(PagedKvBaseParams p) {
-  constexpr uint32_t kTph = D_SPEC >> 4;  // 4 for D=64, 8 for D=128
+template <uint32_t D_SPEC, uint32_t VEC_ELEMS>
+__global__ void paged_kv_copy_fixed_kernel(PagedKvBaseParams p) {
+  constexpr uint32_t kTph = D_SPEC / VEC_ELEMS;  // 4/8 for D=64, 8/16 for D=128
   const uint64_t gtid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const uint64_t head_idx = gtid / kTph;
-  const uint32_t elem_off = static_cast<uint32_t>(gtid & (kTph - 1u)) << 4;
+  const uint32_t elem_off = static_cast<uint32_t>(gtid & (kTph - 1u)) * VEC_ELEMS;
 
   pdl_wait();
 
@@ -678,63 +817,28 @@ __global__ void paged_kv_copy_fixed_v8_kernel(PagedKvBaseParams p) {
       p.k_src + l * p.k_src_l_stride + t * p.k_src_t_stride + h * p.k_src_h_stride + elem_off;
   const __nv_bfloat16* v_src =
       p.v_src + l * p.v_src_l_stride + t * p.v_src_t_stride + h * p.v_src_h_stride + elem_off;
-  __nv_bfloat16* k_dst =
+  DstElemT* k_dst =
       p.k_dst + l * p.k_dst_l_stride + blk * p.k_dst_b_stride + tok_off * p.k_dst_p_stride +
       h * p.k_dst_h_stride + elem_off;
-  __nv_bfloat16* v_dst =
+  DstElemT* v_dst =
       p.v_dst + l * p.v_dst_l_stride + blk * p.v_dst_b_stride + tok_off * p.v_dst_p_stride +
       h * p.v_dst_h_stride + elem_off;
 
-  const U32x8 kv_k = ld_cs_u32x8(k_src);
-  const U32x8 kv_v = ld_cs_u32x8(v_src);
-  st_cs_u32x8(k_dst, kv_k);
-  st_cs_u32x8(v_dst, kv_v);
-
-  pdl_launch_dependents();
-}
-
-template <uint32_t D_SPEC>
-__global__ void paged_kv_copy_fixed_v4_kernel(PagedKvBaseParams p) {
-  constexpr uint32_t kTph = D_SPEC >> 3;  // 8 for D=64, 16 for D=128
-  const uint64_t gtid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const uint64_t head_idx = gtid / kTph;
-  const uint32_t elem_off = static_cast<uint32_t>(gtid & (kTph - 1u)) << 3;
-
-  pdl_wait();
-
-  if (head_idx >= p.total_heads) {
-    pdl_launch_dependents();
-    return;
+  if constexpr (VEC_ELEMS == 16u) {
+    const U32x8 kv_k = ld_cs_u32x8(k_src);
+    const U32x8 kv_v = ld_cs_u32x8(v_src);
+    const ResolvedScale k_sc = load_k_scale(p, l);
+    const ResolvedScale v_sc = load_v_scale(p, l);
+    store_vec16(k_dst, kv_k, k_sc);
+    store_vec16(v_dst, kv_v, v_sc);
+  } else {
+    const uint4 kv_k = ld_cs_u32x4(k_src);
+    const uint4 kv_v = ld_cs_u32x4(v_src);
+    const ResolvedScale k_sc = load_k_scale(p, l);
+    const ResolvedScale v_sc = load_v_scale(p, l);
+    store_vec8(k_dst, kv_k, k_sc);
+    store_vec8(v_dst, kv_v, v_sc);
   }
-
-  int64_t l, t, h;
-  decode_lth(head_idx, p, l, t, h);
-
-  const int64_t slot = load_index(
-      p.slot_mapping, l * p.slot_l_stride + t * p.slot_t_stride, p.slot_is_i64 != 0u);
-  if (slot < 0) {
-    pdl_launch_dependents();
-    return;
-  }
-
-  int64_t blk, tok_off;
-  resolve_slot(slot, p.page_size, p.page_fd, blk, tok_off);
-
-  const __nv_bfloat16* k_src =
-      p.k_src + l * p.k_src_l_stride + t * p.k_src_t_stride + h * p.k_src_h_stride + elem_off;
-  const __nv_bfloat16* v_src =
-      p.v_src + l * p.v_src_l_stride + t * p.v_src_t_stride + h * p.v_src_h_stride + elem_off;
-  __nv_bfloat16* k_dst =
-      p.k_dst + l * p.k_dst_l_stride + blk * p.k_dst_b_stride + tok_off * p.k_dst_p_stride +
-      h * p.k_dst_h_stride + elem_off;
-  __nv_bfloat16* v_dst =
-      p.v_dst + l * p.v_dst_l_stride + blk * p.v_dst_b_stride + tok_off * p.v_dst_p_stride +
-      h * p.v_dst_h_stride + elem_off;
-
-  const uint4 kv_k = ld_cs_u32x4(k_src);
-  const uint4 kv_v = ld_cs_u32x4(v_src);
-  st_cs_u32x4(k_dst, kv_k);
-  st_cs_u32x4(v_dst, kv_v);
 
   pdl_launch_dependents();
 }
@@ -770,54 +874,49 @@ __global__ void paged_kv_copy_generic_kernel(PagedKvBaseParams p) {
       p.k_src + l * p.k_src_l_stride + t * p.k_src_t_stride + h * p.k_src_h_stride;
   const __nv_bfloat16* v_src =
       p.v_src + l * p.v_src_l_stride + t * p.v_src_t_stride + h * p.v_src_h_stride;
-  __nv_bfloat16* k_dst =
+  DstElemT* k_dst =
       p.k_dst + l * p.k_dst_l_stride + blk * p.k_dst_b_stride + tok_off * p.k_dst_p_stride +
       h * p.k_dst_h_stride;
-  __nv_bfloat16* v_dst =
+  DstElemT* v_dst =
       p.v_dst + l * p.v_dst_l_stride + blk * p.v_dst_b_stride + tok_off * p.v_dst_p_stride +
       h * p.v_dst_h_stride;
 
+  const ResolvedScale k_sc = load_k_scale(p, l);
+  const ResolvedScale v_sc = load_v_scale(p, l);
+
   if constexpr (VEC_MODE == 2) {
     const uint32_t n_vecs = p.D >> 4;
-    const U32x8* ks = reinterpret_cast<const U32x8*>(k_src);
-    const U32x8* vs = reinterpret_cast<const U32x8*>(v_src);
-    U32x8* kd = reinterpret_cast<U32x8*>(k_dst);
-    U32x8* vd = reinterpret_cast<U32x8*>(v_dst);
     for (uint32_t i = sub_lane; i < n_vecs; i += kTph) {
-      const U32x8 kv_k = ld_cs_u32x8(ks + i);
-      const U32x8 kv_v = ld_cs_u32x8(vs + i);
-      st_cs_u32x8(kd + i, kv_k);
-      st_cs_u32x8(vd + i, kv_v);
+      const uint32_t off = i << 4;
+      const U32x8 kv_k = ld_cs_u32x8(k_src + off);
+      const U32x8 kv_v = ld_cs_u32x8(v_src + off);
+      store_vec16(k_dst + off, kv_k, k_sc);
+      store_vec16(v_dst + off, kv_v, v_sc);
     }
   } else if constexpr (VEC_MODE == 1) {
     const uint32_t n_vecs = p.D >> 3;
-    const uint4* ks = reinterpret_cast<const uint4*>(k_src);
-    const uint4* vs = reinterpret_cast<const uint4*>(v_src);
-    uint4* kd = reinterpret_cast<uint4*>(k_dst);
-    uint4* vd = reinterpret_cast<uint4*>(v_dst);
     for (uint32_t i = sub_lane; i < n_vecs; i += kTph) {
-      const uint4 kv_k = ld_cs_u32x4(ks + i);
-      const uint4 kv_v = ld_cs_u32x4(vs + i);
-      st_cs_u32x4(kd + i, kv_k);
-      st_cs_u32x4(vd + i, kv_v);
+      const uint32_t off = i << 3;
+      const uint4 kv_k = ld_cs_u32x4(k_src + off);
+      const uint4 kv_v = ld_cs_u32x4(v_src + off);
+      store_vec8(k_dst + off, kv_k, k_sc);
+      store_vec8(v_dst + off, kv_v, v_sc);
     }
   } else {
     const uint16_t* ks = reinterpret_cast<const uint16_t*>(k_src);
     const uint16_t* vs = reinterpret_cast<const uint16_t*>(v_src);
-    uint16_t* kd = reinterpret_cast<uint16_t*>(k_dst);
-    uint16_t* vd = reinterpret_cast<uint16_t*>(v_dst);
     for (uint32_t i = sub_lane; i < p.D; i += kTph) {
       const uint16_t kv_k = __ldg(ks + i);
       const uint16_t kv_v = __ldg(vs + i);
-      kd[i] = kv_k;
-      vd[i] = kv_v;
+      store_scalar(k_dst + i, kv_k, k_sc);
+      store_scalar(v_dst + i, kv_v, v_sc);
     }
   }
 
   pdl_launch_dependents();
 }
 
-void RunPagedKvCacheCopy(
+void RunPagedKvCacheInsert(
     tvm::ffi::TensorView k_in,
     tvm::ffi::TensorView v_in,
     tvm::ffi::TensorView k_cache_in,
@@ -825,7 +924,17 @@ void RunPagedKvCacheCopy(
     tvm::ffi::TensorView slot_mapping,
     int64_t block_stride_override,
     int32_t is_merged_in,
-    int32_t is_unified_cache) {
+    int32_t is_unified_cache
+#if LAOYAO_PAGED_KV_IS_FP8
+    ,
+    tvm::ffi::TensorView k_cache_scale_t,
+    int32_t k_scale_mode,
+    double k_scale_val,
+    tvm::ffi::TensorView v_cache_scale_t,
+    int32_t v_scale_mode,
+    double v_scale_val
+#endif
+) {
   PagedKvBaseParams p{};
   int64_t num_blocks = 0;
   bool grouped = false;
@@ -841,74 +950,55 @@ void RunPagedKvCacheCopy(
       p,
       num_blocks,
       grouped);
+#if LAOYAO_PAGED_KV_IS_FP8
+  validate_and_fill_scale(
+      k_cache_scale_t, k_scale_mode, k_scale_val, dev_id, grouped, p.L, p.k_cache_scale);
+  validate_and_fill_scale(
+      v_cache_scale_t, v_scale_mode, v_scale_val, dev_id, grouped, p.L, p.v_cache_scale);
+#else
   (void)grouped;
+#endif
 
   if (p.total_heads == 0ull) {
     return;
   }
 
-  const int64_t k_bs_chk = (num_blocks > 1) ? p.k_dst_b_stride : 0;
-  const int64_t v_bs_chk = (num_blocks > 1) ? p.v_dst_b_stride : 0;
-
-  const bool align32 =
-      ((p.D & 15u) == 0u) &&
-      ptr_and_strides_aligned(p.k_src, p.k_src_l_stride, p.k_src_t_stride, p.k_src_h_stride, 0, 32u) &&
-      ptr_and_strides_aligned(p.v_src, p.v_src_l_stride, p.v_src_t_stride, p.v_src_h_stride, 0, 32u) &&
-      ptr_and_strides_aligned(p.k_dst, p.k_dst_l_stride, k_bs_chk, p.k_dst_p_stride, p.k_dst_h_stride, 32u) &&
-      ptr_and_strides_aligned(p.v_dst, p.v_dst_l_stride, v_bs_chk, p.v_dst_p_stride, p.v_dst_h_stride, 32u);
-
-  const bool align16 =
-      align32 ||
-      (ptr_and_strides_aligned(p.k_src, p.k_src_l_stride, p.k_src_t_stride, p.k_src_h_stride, 0, 16u) &&
-       ptr_and_strides_aligned(p.v_src, p.v_src_l_stride, p.v_src_t_stride, p.v_src_h_stride, 0, 16u) &&
-       ptr_and_strides_aligned(p.k_dst, p.k_dst_l_stride, k_bs_chk, p.k_dst_p_stride, p.k_dst_h_stride, 16u) &&
-       ptr_and_strides_aligned(p.v_dst, p.v_dst_l_stride, v_bs_chk, p.v_dst_p_stride, p.v_dst_h_stride, 16u));
+  const bool align32 = ((p.D & 15u) == 0u) && kv_io_aligned(p, num_blocks, 32u, kDstAlignVec16);
+  const bool align16 = align32 || kv_io_aligned(p, num_blocks, 16u, kDstAlignVec8);
 
   tvm::ffi::CUDADeviceGuard guard(dev_id);
   cudaStream_t stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, dev_id));
   const int sm_count = get_sm_count_cached(dev_id);
 
-  auto dispatch = [&](auto kernel_fn, uint32_t tph) {
-    const uint64_t total_threads = p.total_heads * static_cast<uint64_t>(tph);
-    const uint32_t block = select_block_threads(total_threads, sm_count);
-    const uint64_t grid_x = (total_threads + block - 1ull) / block;
-    TVM_FFI_ICHECK_LE(grid_x, 0x7FFFFFFFull);
-    launch_pdl(kernel_fn, dim3(static_cast<uint32_t>(grid_x), 1u, 1u), dim3(block), p, stream);
-  };
-
   if (align32) {
     if (p.D == 64u) {
-      dispatch(paged_kv_copy_fixed_v8_kernel<64u>, 4u);
+      dispatch_heads(paged_kv_copy_fixed_kernel<64u, 16u>, 4u, p, sm_count, stream);
     } else if (p.D == 128u) {
-      dispatch(paged_kv_copy_fixed_v8_kernel<128u>, 8u);
+      dispatch_heads(paged_kv_copy_fixed_kernel<128u, 16u>, 8u, p, sm_count, stream);
     } else {
-      dispatch(paged_kv_copy_generic_kernel<2>, 16u);
+      dispatch_heads(paged_kv_copy_generic_kernel<2>, 16u, p, sm_count, stream);
     }
   } else if (align16) {
     if (p.D == 64u) {
-      dispatch(paged_kv_copy_fixed_v4_kernel<64u>, 8u);
+      dispatch_heads(paged_kv_copy_fixed_kernel<64u, 8u>, 8u, p, sm_count, stream);
     } else if (p.D == 128u) {
-      dispatch(paged_kv_copy_fixed_v4_kernel<128u>, 16u);
+      dispatch_heads(paged_kv_copy_fixed_kernel<128u, 8u>, 16u, p, sm_count, stream);
     } else {
-      dispatch(paged_kv_copy_generic_kernel<1>, 32u);
+      dispatch_heads(paged_kv_copy_generic_kernel<1>, 32u, p, sm_count, stream);
     }
   } else {
-    dispatch(paged_kv_copy_generic_kernel<0>, 32u);
+    dispatch_heads(paged_kv_copy_generic_kernel<0>, 32u, p, sm_count, stream);
   }
 }
 
 // ===========================================================================
-// MODE 1: Fused K-RMSNorm + RoPE + v_scale + Insert (`mode=fused`)
+// MODE 1 / MODE 3: Fused K-RMSNorm + RoPE + v_scale + Insert (`mode=fused` & `mode=fused_fp8`)
 // Paired K+V per thread (`grid.y = 1`): single pass over interleaved
 // `[T, L, 2, H_kv, D]` HBM, 2x load MLP (v_src + k_src back-to-back, v_dst
 // stored early to free regs before norm/rope), exact sub-warp shuffles,
 // zero warp divergence, zero SMEM & zero CTA barriers.
 // ===========================================================================
-#elif LAOYAO_PAGED_KV_MODE == 1
-
-struct alignas(32) F32x8 {
-  float f[8];
-};
+#else
 
 __device__ __forceinline__ U32x8 ld_nc_u32x8(const void* ptr) {
   U32x8 v;
@@ -940,42 +1030,10 @@ __device__ __forceinline__ uint4 ld_nc_u32x4(const void* ptr) {
   return v;
 }
 
-__device__ __forceinline__ F32x8 ld_nc_f32x8(const void* ptr) {
-  F32x8 v;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12090
-  asm volatile(
-      "ld.global.nc.L2::256B.v8.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
-      : "=f"(v.f[0]), "=f"(v.f[1]), "=f"(v.f[2]), "=f"(v.f[3]),
-        "=f"(v.f[4]), "=f"(v.f[5]), "=f"(v.f[6]), "=f"(v.f[7])
-      : "l"(ptr));
-#else
-  float4 lo, hi;
-  asm volatile("ld.global.nc.L2::256B.v4.f32 {%0, %1, %2, %3}, [%4];"
-               : "=f"(lo.x), "=f"(lo.y), "=f"(lo.z), "=f"(lo.w)
-               : "l"(ptr));
-  asm volatile("ld.global.nc.L2::256B.v4.f32 {%0, %1, %2, %3}, [%4];"
-               : "=f"(hi.x), "=f"(hi.y), "=f"(hi.z), "=f"(hi.w)
-               : "l"(static_cast<const uint8_t*>(ptr) + 16));
-  v.f[0] = lo.x; v.f[1] = lo.y; v.f[2] = lo.z; v.f[3] = lo.w;
-  v.f[4] = hi.x; v.f[5] = hi.y; v.f[6] = hi.z; v.f[7] = hi.w;
-#endif
-  return v;
-}
-
-__device__ __forceinline__ float2 unpack_bf16x2(uint32_t w) {
-  float lo, hi;
-  asm("shl.b32 %0, %2, 16; and.b32 %1, %2, 0xffff0000;" : "=f"(lo), "=f"(hi) : "r"(w));
-  return make_float2(lo, hi);
-}
-
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
   uint32_t out;
   asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
   return out;
-}
-
-__device__ __forceinline__ float bf16_bits_to_f32(uint16_t h) {
-  return __uint_as_float(static_cast<uint32_t>(h) << 16);
 }
 
 __device__ __forceinline__ uint16_t f32_to_bf16_bits(float x) {
@@ -1039,23 +1097,22 @@ __device__ __forceinline__ uint16_t scale_bf16_scalar(uint16_t v_bits, float s) 
   return static_cast<uint16_t>(scale_bf16x2_f32(static_cast<uint32_t>(v_bits), s) & 0xFFFFu);
 }
 
-__device__ __forceinline__ void load_cache_f32x8(
-    const uint8_t* cache_row, uint32_t elem_off, bool cache_is_bf16, float out[8]) {
+__device__ __forceinline__ float4 load_cache_f32x4(
+    const uint8_t* cache_row, uint32_t elem_off, bool cache_is_bf16) {
   if (cache_is_bf16) {
-    const uint4 raw = ld_nc_u32x4(cache_row + static_cast<int64_t>(elem_off) * 2);
+    uint2 raw;
+    asm volatile("ld.global.nc.L2::256B.v2.b32 {%0, %1}, [%2];"
+                 : "=r"(raw.x), "=r"(raw.y)
+                 : "l"(cache_row + static_cast<int64_t>(elem_off) * 2));
     const float2 p0 = unpack_bf16x2(raw.x);
     const float2 p1 = unpack_bf16x2(raw.y);
-    const float2 p2 = unpack_bf16x2(raw.z);
-    const float2 p3 = unpack_bf16x2(raw.w);
-    out[0] = p0.x; out[1] = p0.y; out[2] = p1.x; out[3] = p1.y;
-    out[4] = p2.x; out[5] = p2.y; out[6] = p3.x; out[7] = p3.y;
-  } else {
-    const F32x8 raw = ld_nc_f32x8(cache_row + static_cast<int64_t>(elem_off) * 4);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      out[i] = raw.f[i];
-    }
+    return make_float4(p0.x, p0.y, p1.x, p1.y);
   }
+  float4 v;
+  asm volatile("ld.global.nc.L2::256B.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "l"(cache_row + static_cast<int64_t>(elem_off) * 4));
+  return v;
 }
 
 __device__ __forceinline__ float load_cache_scalar(
@@ -1106,7 +1163,11 @@ struct PagedKvFusedParams : PagedKvBaseParams {
 // Hot-path paired K+V register-resident fused kernel for D in {64, 128}, 32B-aligned.
 // ROPE_MODE: 0=none, 1=NeoX (half in {16, 32, 64}), 2=GPT-J interleaved (rotary_dim % 16 == 0).
 template <uint32_t D_SPEC, bool HAS_NORM, int ROPE_MODE>
+#if LAOYAO_PAGED_KV_IS_FP8
+__global__ __launch_bounds__(256, 5) void paged_kv_fused_fast_kernel(PagedKvFusedParams p) {
+#else
 __global__ void paged_kv_fused_fast_kernel(PagedKvFusedParams p) {
+#endif
   constexpr uint32_t kTph = D_SPEC >> 4;  // 4 for D=64, 8 for D=128
   const uint64_t gtid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const uint64_t head_idx = gtid / kTph;
@@ -1115,12 +1176,8 @@ __global__ void paged_kv_fused_fast_kernel(PagedKvFusedParams p) {
   const bool active = (head_idx < p.total_heads);
 
   int64_t l = 0, t = 0, h = 0;
-  U32x8 rW{};
   if (active) {
     decode_lth(head_idx, p, l, t, h);
-    if constexpr (HAS_NORM) {
-      rW = ld_nc_u32x8(p.k_norm_weight + l * p.w_l_stride + elem_off);
-    }
   }
 
   pdl_wait();
@@ -1137,19 +1194,13 @@ __global__ void paged_kv_fused_fast_kernel(PagedKvFusedParams p) {
     return;
   }
 
-  int64_t blk, tok_off;
-  resolve_slot(slot, p.page_size, p.page_fd, blk, tok_off);
-
   const __nv_bfloat16* v_src =
       p.v_src + l * p.v_src_l_stride + t * p.v_src_t_stride + h * p.v_src_h_stride + elem_off;
   const __nv_bfloat16* k_src =
       p.k_src + l * p.k_src_l_stride + t * p.k_src_t_stride + h * p.k_src_h_stride + elem_off;
-  __nv_bfloat16* v_dst =
-      p.v_dst + l * p.v_dst_l_stride + blk * p.v_dst_b_stride + tok_off * p.v_dst_p_stride +
-      h * p.v_dst_h_stride + elem_off;
-  __nv_bfloat16* k_dst =
-      p.k_dst + l * p.k_dst_l_stride + blk * p.k_dst_b_stride + tok_off * p.k_dst_p_stride +
-      h * p.k_dst_h_stride + elem_off;
+  const uint32_t l32 = static_cast<uint32_t>(l);
+  [[maybe_unused]] const uint32_t t32 = static_cast<uint32_t>(t);
+  const uint32_t h32 = static_cast<uint32_t>(h);
 
   // Issue both 256-bit loads back-to-back (2x MLP, single pass over interleaved [T, L, 2, H, D]),
   // then immediately retire V store to release V registers before K-RMSNorm + RoPE.
@@ -1161,12 +1212,24 @@ __global__ void paged_kv_fused_fast_kernel(PagedKvFusedParams p) {
       rV.u[i] = scale_bf16x2_f32(rV.u[i], p.v_scale);
     }
   }
-  st_cs_u32x8(v_dst, rV);
+
+  int64_t blk, tok_off;
+  resolve_slot(slot, p.page_size, p.page_fd, blk, tok_off);
+  DstElemT* v_dst =
+      p.v_dst + static_cast<int64_t>(l32) * p.v_dst_l_stride + blk * p.v_dst_b_stride +
+      tok_off * p.v_dst_p_stride + static_cast<int64_t>(h32) * p.v_dst_h_stride + elem_off;
+  DstElemT* k_dst =
+      p.k_dst + static_cast<int64_t>(l32) * p.k_dst_l_stride + blk * p.k_dst_b_stride +
+      tok_off * p.k_dst_p_stride + static_cast<int64_t>(h32) * p.k_dst_h_stride + elem_off;
+  store_vec16(v_dst, rV, load_v_scale(p, static_cast<int64_t>(l32)));
 
   const uint32_t lane = threadIdx.x & 31u;
   const uint32_t sub_mask = ((1u << kTph) - 1u) << (lane & ~(kTph - 1u));
 
   if constexpr (HAS_NORM) {
+    // Load L1-resident norm weight after V store frees rV regs, overlapping with sq_accum + reduction.
+    const U32x8 rW =
+        ld_nc_u32x8(p.k_norm_weight + static_cast<int64_t>(l32) * p.w_l_stride + (sub_lane << 4));
     float a0 = 0.0f, a1 = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -1185,68 +1248,56 @@ __global__ void paged_kv_fused_fast_kernel(PagedKvFusedParams p) {
   }
 
   if constexpr (ROPE_MODE == 1) {
-    const int64_t pos = load_index(p.positions, t * p.pos_t_stride, p.pos_is_i64 != 0u);
+    const int64_t pos =
+        load_index(p.positions, static_cast<int64_t>(t32) * p.pos_t_stride, p.pos_is_i64 != 0u);
     if (pos >= 0) {
       const uint32_t half_lanes = p.rope_half >> 4;  // in {1, 2, 4}
       const bool in_rope = (sub_lane < (half_lanes << 1));
       const bool is_hi = ((sub_lane & half_lanes) != 0u);
-      const uint32_t c_off = (sub_lane & (half_lanes - 1u)) << 4;
-      const uint8_t* cache_row = p.cos_sin_cache + pos * p.cache_row_stride_bytes;
       const bool cache_bf16 = (p.cache_is_bf16 != 0u);
+      const uint32_t c_off = (sub_lane & (half_lanes - 1u)) << 4;
+      const uint8_t* c_base = p.cos_sin_cache + pos * p.cache_row_stride_bytes +
+                              (static_cast<int64_t>(c_off) << (cache_bf16 ? 1u : 2u));
 
-      const uint32_t p0 =
-          __shfl_xor_sync(sub_mask, rK.u[0], static_cast<int>(half_lanes), static_cast<int>(kTph));
-      const uint32_t p1 =
-          __shfl_xor_sync(sub_mask, rK.u[1], static_cast<int>(half_lanes), static_cast<int>(kTph));
-      const uint32_t p2 =
-          __shfl_xor_sync(sub_mask, rK.u[2], static_cast<int>(half_lanes), static_cast<int>(kTph));
-      const uint32_t p3 =
-          __shfl_xor_sync(sub_mask, rK.u[3], static_cast<int>(half_lanes), static_cast<int>(kTph));
-      if (in_rope) {
-        float c[8], s[8];
-        load_cache_f32x8(cache_row, c_off, cache_bf16, c);
-        load_cache_f32x8(cache_row, p.rope_half + c_off, cache_bf16, s);
-        rK.u[0] = rope_neox_pair_bf16x2(rK.u[0], p0, c[0], c[1], s[0], s[1], is_hi);
-        rK.u[1] = rope_neox_pair_bf16x2(rK.u[1], p1, c[2], c[3], s[2], s[3], is_hi);
-        rK.u[2] = rope_neox_pair_bf16x2(rK.u[2], p2, c[4], c[5], s[4], s[5], is_hi);
-        rK.u[3] = rope_neox_pair_bf16x2(rK.u[3], p3, c[6], c[7], s[6], s[7], is_hi);
-      }
-
-      const uint32_t p4 =
-          __shfl_xor_sync(sub_mask, rK.u[4], static_cast<int>(half_lanes), static_cast<int>(kTph));
-      const uint32_t p5 =
-          __shfl_xor_sync(sub_mask, rK.u[5], static_cast<int>(half_lanes), static_cast<int>(kTph));
-      const uint32_t p6 =
-          __shfl_xor_sync(sub_mask, rK.u[6], static_cast<int>(half_lanes), static_cast<int>(kTph));
-      const uint32_t p7 =
-          __shfl_xor_sync(sub_mask, rK.u[7], static_cast<int>(half_lanes), static_cast<int>(kTph));
-      if (in_rope) {
-        float c[8], s[8];
-        load_cache_f32x8(cache_row, c_off + 8u, cache_bf16, c);
-        load_cache_f32x8(cache_row, p.rope_half + c_off + 8u, cache_bf16, s);
-        rK.u[4] = rope_neox_pair_bf16x2(rK.u[4], p4, c[0], c[1], s[0], s[1], is_hi);
-        rK.u[5] = rope_neox_pair_bf16x2(rK.u[5], p5, c[2], c[3], s[2], s[3], is_hi);
-        rK.u[6] = rope_neox_pair_bf16x2(rK.u[6], p6, c[4], c[5], s[4], s[5], is_hi);
-        rK.u[7] = rope_neox_pair_bf16x2(rK.u[7], p7, c[6], c[7], s[6], s[7], is_hi);
+#pragma unroll
+      for (int g = 0; g < 4; ++g) {
+        const int b = g * 2;
+        const uint32_t p0 = __shfl_xor_sync(
+            sub_mask, rK.u[b + 0], static_cast<int>(half_lanes), static_cast<int>(kTph));
+        const uint32_t p1 = __shfl_xor_sync(
+            sub_mask, rK.u[b + 1], static_cast<int>(half_lanes), static_cast<int>(kTph));
+        if (in_rope) {
+          const uint32_t off = static_cast<uint32_t>(g * 4);
+          const float4 c = load_cache_f32x4(c_base, off, cache_bf16);
+          const float4 s = load_cache_f32x4(c_base, p.rope_half + off, cache_bf16);
+          rK.u[b + 0] = rope_neox_pair_bf16x2(rK.u[b + 0], p0, c.x, c.y, s.x, s.y, is_hi);
+          rK.u[b + 1] = rope_neox_pair_bf16x2(rK.u[b + 1], p1, c.z, c.w, s.z, s.w, is_hi);
+        }
       }
     }
   } else if constexpr (ROPE_MODE == 2) {
-    const int64_t pos = load_index(p.positions, t * p.pos_t_stride, p.pos_is_i64 != 0u);
+    const int64_t pos =
+        load_index(p.positions, static_cast<int64_t>(t32) * p.pos_t_stride, p.pos_is_i64 != 0u);
     if (pos >= 0 && elem_off < p.rotary_dim) {
-      const uint32_t c_off = sub_lane << 3;
-      const uint8_t* cache_row = p.cos_sin_cache + pos * p.cache_row_stride_bytes;
       const bool cache_bf16 = (p.cache_is_bf16 != 0u);
-      float c[8], s[8];
-      load_cache_f32x8(cache_row, c_off, cache_bf16, c);
-      load_cache_f32x8(cache_row, p.rope_half + c_off, cache_bf16, s);
+      const uint32_t c_off = sub_lane << 3;
+      const uint8_t* c_base = p.cos_sin_cache + pos * p.cache_row_stride_bytes +
+                              (static_cast<int64_t>(c_off) << (cache_bf16 ? 1u : 2u));
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        rK.u[i] = rope_gptj_bf16x2(rK.u[i], c[i], s[i]);
+      for (int g = 0; g < 2; ++g) {
+        const int b = g * 4;
+        const uint32_t off = static_cast<uint32_t>(g * 4);
+        const float4 c = load_cache_f32x4(c_base, off, cache_bf16);
+        const float4 s = load_cache_f32x4(c_base, p.rope_half + off, cache_bf16);
+        rK.u[b + 0] = rope_gptj_bf16x2(rK.u[b + 0], c.x, s.x);
+        rK.u[b + 1] = rope_gptj_bf16x2(rK.u[b + 1], c.y, s.y);
+        rK.u[b + 2] = rope_gptj_bf16x2(rK.u[b + 2], c.z, s.z);
+        rK.u[b + 3] = rope_gptj_bf16x2(rK.u[b + 3], c.w, s.w);
       }
     }
   }
 
-  st_cs_u32x8(k_dst, rK);
+  store_vec16(k_dst, rK, load_k_scale(p, static_cast<int64_t>(l32)));
   pdl_launch_dependents();
 }
 
@@ -1281,35 +1332,34 @@ __global__ void paged_kv_fused_generic_kernel(PagedKvFusedParams p) {
   {
     const __nv_bfloat16* v_src =
         p.v_src + l * p.v_src_l_stride + t * p.v_src_t_stride + h * p.v_src_h_stride;
-    __nv_bfloat16* v_dst =
+    DstElemT* v_dst =
         p.v_dst + l * p.v_dst_l_stride + blk * p.v_dst_b_stride + tok_off * p.v_dst_p_stride +
         h * p.v_dst_h_stride;
-    const bool vec16 =
+    const ResolvedScale v_sc = load_v_scale(p, l);
+    const bool vec_ok =
         ((reinterpret_cast<uintptr_t>(v_src) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(v_dst) & 15u) == 0u);
-    if (vec16) {
+        ((reinterpret_cast<uintptr_t>(v_dst) & (kDstAlignVec8 - 1u)) == 0u);
+    if (vec_ok) {
       const uint32_t n_vecs = p.D >> 3;
-      const uint4* vs = reinterpret_cast<const uint4*>(v_src);
-      uint4* vd = reinterpret_cast<uint4*>(v_dst);
       for (uint32_t i = lane; i < n_vecs; i += 32u) {
-        uint4 v = ld_cs_u32x4(vs + i);
+        const uint32_t off = i << 3;
+        uint4 v = ld_cs_u32x4(v_src + off);
         if (p.has_v_scale != 0u) {
           v.x = scale_bf16x2_f32(v.x, p.v_scale);
           v.y = scale_bf16x2_f32(v.y, p.v_scale);
           v.z = scale_bf16x2_f32(v.z, p.v_scale);
           v.w = scale_bf16x2_f32(v.w, p.v_scale);
         }
-        st_cs_u32x4(vd + i, v);
+        store_vec8(v_dst + off, v, v_sc);
       }
     } else {
       const uint16_t* vs = reinterpret_cast<const uint16_t*>(v_src);
-      uint16_t* vd = reinterpret_cast<uint16_t*>(v_dst);
       for (uint32_t d = lane; d < p.D; d += 32u) {
         uint16_t val = __ldg(vs + d);
         if (p.has_v_scale != 0u) {
           val = scale_bf16_scalar(val, p.v_scale);
         }
-        vd[d] = val;
+        store_scalar(v_dst + d, val, v_sc);
       }
     }
   }
@@ -1317,11 +1367,11 @@ __global__ void paged_kv_fused_generic_kernel(PagedKvFusedParams p) {
   // K head
   const __nv_bfloat16* k_src =
       p.k_src + l * p.k_src_l_stride + t * p.k_src_t_stride + h * p.k_src_h_stride;
-  __nv_bfloat16* k_dst =
+  DstElemT* k_dst =
       p.k_dst + l * p.k_dst_l_stride + blk * p.k_dst_b_stride + tok_off * p.k_dst_p_stride +
       h * p.k_dst_h_stride;
   const uint16_t* ks_u16 = reinterpret_cast<const uint16_t*>(k_src);
-  uint16_t* kd_u16 = reinterpret_cast<uint16_t*>(k_dst);
+  const ResolvedScale k_sc = load_k_scale(p, l);
   const uint16_t* w_u16 =
       (p.has_k_norm != 0u) ? reinterpret_cast<const uint16_t*>(p.k_norm_weight + l * p.w_l_stride)
                            : nullptr;
@@ -1363,57 +1413,40 @@ __global__ void paged_kv_fused_generic_kernel(PagedKvFusedParams p) {
   if (do_rope) {
     const uint8_t* cache_row = p.cos_sin_cache + pos * p.cache_row_stride_bytes;
     const bool cache_bf16 = (p.cache_is_bf16 != 0u);
-    if (p.is_neox != 0u) {
-      for (uint32_t i = lane; i < p.rope_half; i += 32u) {
-        uint16_t x1_b = __ldg(ks_u16 + i);
-        uint16_t x2_b = __ldg(ks_u16 + i + p.rope_half);
-        if (p.has_k_norm != 0u) {
-          x1_b = norm_mul_bf16_scalar(x1_b, __ldg(w_u16 + i), inv_rms);
-          x2_b = norm_mul_bf16_scalar(x2_b, __ldg(w_u16 + i + p.rope_half), inv_rms);
-        }
-        const float c = load_cache_scalar(cache_row, i, cache_bf16);
-        const float s = load_cache_scalar(cache_row, p.rope_half + i, cache_bf16);
-        const float x1 = bf16_bits_to_f32(x1_b);
-        const float x2 = bf16_bits_to_f32(x2_b);
-        kd_u16[i] = f32_to_bf16_bits(x1 * c - x2 * s);
-        kd_u16[i + p.rope_half] = f32_to_bf16_bits(x2 * c + x1 * s);
+    for (uint32_t i = lane; i < p.rope_half; i += 32u) {
+      const uint32_t i1 = (p.is_neox != 0u) ? i : (i << 1);
+      const uint32_t i2 = (p.is_neox != 0u) ? (i + p.rope_half) : (i1 + 1u);
+      uint16_t x1_b = __ldg(ks_u16 + i1);
+      uint16_t x2_b = __ldg(ks_u16 + i2);
+      if (p.has_k_norm != 0u) {
+        x1_b = norm_mul_bf16_scalar(x1_b, __ldg(w_u16 + i1), inv_rms);
+        x2_b = norm_mul_bf16_scalar(x2_b, __ldg(w_u16 + i2), inv_rms);
       }
-    } else {
-      for (uint32_t i = lane; i < p.rope_half; i += 32u) {
-        const uint32_t i0 = i << 1;
-        uint16_t x1_b = __ldg(ks_u16 + i0);
-        uint16_t x2_b = __ldg(ks_u16 + i0 + 1u);
-        if (p.has_k_norm != 0u) {
-          x1_b = norm_mul_bf16_scalar(x1_b, __ldg(w_u16 + i0), inv_rms);
-          x2_b = norm_mul_bf16_scalar(x2_b, __ldg(w_u16 + i0 + 1u), inv_rms);
-        }
-        const float c = load_cache_scalar(cache_row, i, cache_bf16);
-        const float s = load_cache_scalar(cache_row, p.rope_half + i, cache_bf16);
-        const float x1 = bf16_bits_to_f32(x1_b);
-        const float x2 = bf16_bits_to_f32(x2_b);
-        kd_u16[i0] = f32_to_bf16_bits(x1 * c - x2 * s);
-        kd_u16[i0 + 1u] = f32_to_bf16_bits(x2 * c + x1 * s);
-      }
+      const float c = load_cache_scalar(cache_row, i, cache_bf16);
+      const float s = load_cache_scalar(cache_row, p.rope_half + i, cache_bf16);
+      const float x1 = bf16_bits_to_f32(x1_b);
+      const float x2 = bf16_bits_to_f32(x2_b);
+      store_scalar(k_dst + i1, f32_to_bf16_bits(x1 * c - x2 * s), k_sc);
+      store_scalar(k_dst + i2, f32_to_bf16_bits(x2 * c + x1 * s), k_sc);
     }
     for (uint32_t d = p.rotary_dim + lane; d < p.D; d += 32u) {
       uint16_t xb = __ldg(ks_u16 + d);
       if (p.has_k_norm != 0u) {
         xb = norm_mul_bf16_scalar(xb, __ldg(w_u16 + d), inv_rms);
       }
-      kd_u16[d] = xb;
+      store_scalar(k_dst + d, xb, k_sc);
     }
   } else {
-    const bool vec16 =
+    const bool vec_ok =
         ((reinterpret_cast<uintptr_t>(k_src) & 15u) == 0u) &&
-        ((reinterpret_cast<uintptr_t>(k_dst) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(k_dst) & (kDstAlignVec8 - 1u)) == 0u) &&
         (p.has_k_norm == 0u || ((reinterpret_cast<uintptr_t>(w_u16) & 15u) == 0u));
-    if (vec16) {
+    if (vec_ok) {
       const uint32_t n_vecs = p.D >> 3;
-      const uint4* ks_v4 = reinterpret_cast<const uint4*>(k_src);
       const uint4* w_v4 = reinterpret_cast<const uint4*>(w_u16);
-      uint4* kd_v4 = reinterpret_cast<uint4*>(k_dst);
       for (uint32_t i = lane; i < n_vecs; i += 32u) {
-        uint4 v = ld_cs_u32x4(ks_v4 + i);
+        const uint32_t off = i << 3;
+        uint4 v = ld_cs_u32x4(k_src + off);
         if (p.has_k_norm != 0u) {
           const uint4 wv = ld_nc_u32x4(w_v4 + i);
           v.x = norm_mul_bf16x2(v.x, wv.x, inv_rms);
@@ -1421,7 +1454,7 @@ __global__ void paged_kv_fused_generic_kernel(PagedKvFusedParams p) {
           v.z = norm_mul_bf16x2(v.z, wv.z, inv_rms);
           v.w = norm_mul_bf16x2(v.w, wv.w, inv_rms);
         }
-        st_cs_u32x4(kd_v4 + i, v);
+        store_vec8(k_dst + off, v, k_sc);
       }
     } else {
       for (uint32_t d = lane; d < p.D; d += 32u) {
@@ -1429,7 +1462,7 @@ __global__ void paged_kv_fused_generic_kernel(PagedKvFusedParams p) {
         if (p.has_k_norm != 0u) {
           xb = norm_mul_bf16_scalar(xb, __ldg(w_u16 + d), inv_rms);
         }
-        kd_u16[d] = xb;
+        store_scalar(k_dst + d, xb, k_sc);
       }
     }
   }
@@ -1437,7 +1470,7 @@ __global__ void paged_kv_fused_generic_kernel(PagedKvFusedParams p) {
   pdl_launch_dependents();
 }
 
-void RunPagedKvCacheFused(
+void RunPagedKvCacheInsert(
     tvm::ffi::TensorView k_in,
     tvm::ffi::TensorView v_in,
     tvm::ffi::TensorView k_cache_in,
@@ -1454,7 +1487,17 @@ void RunPagedKvCacheFused(
     int32_t has_rope,
     int32_t is_neox,
     int32_t has_v_scale,
-    double v_scale) {
+    double v_scale
+#if LAOYAO_PAGED_KV_IS_FP8
+    ,
+    tvm::ffi::TensorView k_cache_scale_t,
+    int32_t k_scale_mode,
+    double k_scale_val,
+    tvm::ffi::TensorView v_cache_scale_t,
+    int32_t v_scale_mode,
+    double v_scale_val
+#endif
+) {
   PagedKvFusedParams p{};
   int64_t num_blocks = 0;
   bool grouped = false;
@@ -1508,8 +1551,7 @@ void RunPagedKvCacheFused(
     TVM_FFI_ICHECK_EQ(cos_sin_cache.device().device_id, dev_id);
     TVM_FFI_ICHECK(is_bf16(cos_sin_cache) || is_fp32(cos_sin_cache));
     TVM_FFI_ICHECK_EQ(cos_sin_cache.ndim(), 2);
-    TVM_FFI_ICHECK_EQ(cos_sin_cache.stride(1), 1);
-    TVM_FFI_ICHECK_GE(cos_sin_cache.stride(0), 0);
+    check_last_contig_nonneg(cos_sin_cache);
     cache_max_pos = cos_sin_cache.size(0);
     const int64_t rotary_dim64 = cos_sin_cache.size(1);
     TVM_FFI_ICHECK_GT(rotary_dim64, 0);
@@ -1520,9 +1562,8 @@ void RunPagedKvCacheFused(
     p.pos_t_stride = (p.T > 1u) ? positions.stride(0) : 0;
     p.pos_is_i64 = is_i64(positions) ? 1u : 0u;
     p.cache_is_bf16 = is_bf16(cos_sin_cache) ? 1u : 0u;
-    const int64_t cache_elem_bytes = p.cache_is_bf16 ? 2 : 4;
     p.cos_sin_cache = static_cast<const uint8_t*>(cos_sin_cache.data_ptr());
-    p.cache_row_stride_bytes = cos_sin_cache.stride(0) * cache_elem_bytes;
+    p.cache_row_stride_bytes = cos_sin_cache.stride(0) * (p.cache_is_bf16 ? 2 : 4);
     p.rotary_dim = static_cast<uint32_t>(rotary_dim64);
     p.rope_half = static_cast<uint32_t>(rotary_dim64 >> 1);
   }
@@ -1531,6 +1572,12 @@ void RunPagedKvCacheFused(
     TVM_FFI_ICHECK(std::isfinite(v_scale));
     p.v_scale = static_cast<float>(v_scale);
   }
+#if LAOYAO_PAGED_KV_IS_FP8
+  validate_and_fill_scale(
+      k_cache_scale_t, k_scale_mode, k_scale_val, dev_id, grouped, p.L, p.k_cache_scale);
+  validate_and_fill_scale(
+      v_cache_scale_t, v_scale_mode, v_scale_val, dev_id, grouped, p.L, p.v_cache_scale);
+#endif
 
   if (p.total_heads == 0ull) {
     return;
@@ -1539,15 +1586,9 @@ void RunPagedKvCacheFused(
     TVM_FFI_ICHECK_GE(cache_max_pos, 1);
   }
 
-  const int64_t k_bs_chk = (num_blocks > 1) ? p.k_dst_b_stride : 0;
-  const int64_t v_bs_chk = (num_blocks > 1) ? p.v_dst_b_stride : 0;
-
   const bool io_align32 =
       (p.D == 64u || p.D == 128u) &&
-      ptr_and_strides_aligned(p.k_src, p.k_src_l_stride, p.k_src_t_stride, p.k_src_h_stride, 0, 32u) &&
-      ptr_and_strides_aligned(p.v_src, p.v_src_l_stride, p.v_src_t_stride, p.v_src_h_stride, 0, 32u) &&
-      ptr_and_strides_aligned(p.k_dst, p.k_dst_l_stride, k_bs_chk, p.k_dst_p_stride, p.k_dst_h_stride, 32u) &&
-      ptr_and_strides_aligned(p.v_dst, p.v_dst_l_stride, v_bs_chk, p.v_dst_p_stride, p.v_dst_h_stride, 32u) &&
+      kv_io_aligned(p, num_blocks, 32u, kDstAlignVec16) &&
       (p.has_k_norm == 0u || ((reinterpret_cast<uintptr_t>(p.k_norm_weight) & 31u) == 0u));
 
   bool rope_fast_ok = true;
@@ -1556,56 +1597,47 @@ void RunPagedKvCacheFused(
     const bool cache_aligned =
         ((reinterpret_cast<uintptr_t>(p.cos_sin_cache) & (cache_align - 1u)) == 0u) &&
         (cache_max_pos <= 1 || ((p.cache_row_stride_bytes & static_cast<int64_t>(cache_align - 1u)) == 0));
-    if (p.is_neox != 0u) {
-      rope_fast_ok = cache_aligned && (p.rope_half == 16u || p.rope_half == 32u || p.rope_half == 64u);
-    } else {
-      rope_fast_ok = cache_aligned && ((p.rotary_dim & 15u) == 0u);
-    }
+    rope_fast_ok = cache_aligned &&
+                   (p.is_neox != 0u ? (p.rope_half == 16u || p.rope_half == 32u || p.rope_half == 64u)
+                                    : ((p.rotary_dim & 15u) == 0u));
   }
 
   tvm::ffi::CUDADeviceGuard guard(dev_id);
   cudaStream_t stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, dev_id));
   const int sm_count = get_sm_count_cached(dev_id);
 
-  auto launch_paired = [&](auto kernel_fn, uint32_t tph) {
-    const uint64_t total_threads = p.total_heads * static_cast<uint64_t>(tph);
-    const uint32_t block = select_block_threads(total_threads, sm_count);
-    const uint64_t grid_x = (total_threads + block - 1ull) / block;
-    TVM_FFI_ICHECK_LE(grid_x, 0x7FFFFFFFull);
-    launch_pdl(kernel_fn, dim3(static_cast<uint32_t>(grid_x), 1u, 1u), dim3(block), p, stream);
-  };
-
   if (io_align32 && rope_fast_ok) {
+    using FusedFastFn = void (*)(PagedKvFusedParams);
+    static constexpr FusedFastFn kFusedFastTable[2][2][3] = {
+        {
+            {paged_kv_fused_fast_kernel<64u, false, 0>,
+             paged_kv_fused_fast_kernel<64u, false, 1>,
+             paged_kv_fused_fast_kernel<64u, false, 2>},
+            {paged_kv_fused_fast_kernel<64u, true, 0>,
+             paged_kv_fused_fast_kernel<64u, true, 1>,
+             paged_kv_fused_fast_kernel<64u, true, 2>},
+        },
+        {
+            {paged_kv_fused_fast_kernel<128u, false, 0>,
+             paged_kv_fused_fast_kernel<128u, false, 1>,
+             paged_kv_fused_fast_kernel<128u, false, 2>},
+            {paged_kv_fused_fast_kernel<128u, true, 0>,
+             paged_kv_fused_fast_kernel<128u, true, 1>,
+             paged_kv_fused_fast_kernel<128u, true, 2>},
+        },
+    };
     const int rope_mode = (p.has_rope == 0u) ? 0 : (p.is_neox != 0u ? 1 : 2);
-    const uint32_t tph = p.D >> 4;
-    if (p.D == 64u) {
-      if (p.has_k_norm != 0u) {
-        if (rope_mode == 0) launch_paired(paged_kv_fused_fast_kernel<64u, true, 0>, tph);
-        else if (rope_mode == 1) launch_paired(paged_kv_fused_fast_kernel<64u, true, 1>, tph);
-        else launch_paired(paged_kv_fused_fast_kernel<64u, true, 2>, tph);
-      } else {
-        if (rope_mode == 0) launch_paired(paged_kv_fused_fast_kernel<64u, false, 0>, tph);
-        else if (rope_mode == 1) launch_paired(paged_kv_fused_fast_kernel<64u, false, 1>, tph);
-        else launch_paired(paged_kv_fused_fast_kernel<64u, false, 2>, tph);
-      }
-    } else {
-      if (p.has_k_norm != 0u) {
-        if (rope_mode == 0) launch_paired(paged_kv_fused_fast_kernel<128u, true, 0>, tph);
-        else if (rope_mode == 1) launch_paired(paged_kv_fused_fast_kernel<128u, true, 1>, tph);
-        else launch_paired(paged_kv_fused_fast_kernel<128u, true, 2>, tph);
-      } else {
-        if (rope_mode == 0) launch_paired(paged_kv_fused_fast_kernel<128u, false, 0>, tph);
-        else if (rope_mode == 1) launch_paired(paged_kv_fused_fast_kernel<128u, false, 1>, tph);
-        else launch_paired(paged_kv_fused_fast_kernel<128u, false, 2>, tph);
-      }
-    }
+    dispatch_heads(
+        kFusedFastTable[p.D == 128u ? 1 : 0][p.has_k_norm != 0u ? 1 : 0][rope_mode],
+        p.D >> 4,
+        p,
+        sm_count,
+        stream);
   } else {
-    launch_paired(paged_kv_fused_generic_kernel, 32u);
+    dispatch_heads(paged_kv_fused_generic_kernel, 32u, p, sm_count, stream);
   }
 }
 
-#else
-#error "Invalid LAOYAO_PAGED_KV_MODE"
 #endif
 
 }  // namespace
@@ -1613,8 +1645,4 @@ void RunPagedKvCacheFused(
 #define LAOYAO_EXPORT_TYPED_FUNC_IMPL(sym, fn) TVM_FFI_DLL_EXPORT_TYPED_FUNC(sym, fn)
 #define LAOYAO_EXPORT_TYPED_FUNC(sym, fn) LAOYAO_EXPORT_TYPED_FUNC_IMPL(sym, fn)
 
-#if LAOYAO_PAGED_KV_MODE == 0
-LAOYAO_EXPORT_TYPED_FUNC(LAOYAO_EXPORT_SYMBOL, RunPagedKvCacheCopy);
-#elif LAOYAO_PAGED_KV_MODE == 1
-LAOYAO_EXPORT_TYPED_FUNC(LAOYAO_EXPORT_SYMBOL, RunPagedKvCacheFused);
-#endif
+LAOYAO_EXPORT_TYPED_FUNC(LAOYAO_EXPORT_SYMBOL, RunPagedKvCacheInsert);
