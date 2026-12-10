@@ -140,77 +140,98 @@ def _pack_ue8m0x4(exp_tensor: torch.Tensor) -> torch.Tensor:
     return exp_tensor.contiguous().view(torch.int32).squeeze(-1).contiguous()
 
 
-def _make_fp8_inputs(
+def _make_fused_inputs(
     m: int,
     n: int,
     dev: torch.device,
     *,
-    scale_mode: str,
+    fmt: KVCacheFormat = KVCacheFormat.FP8_E4M3,
+    scale_mode: str = "ue8m0_k",
     seed: int,
     constant: bool = False,
 ):
     gen = torch.Generator(device=dev)
     gen.manual_seed(seed)
+    if fmt is KVCacheFormat.MXFP4:
+        if constant:
+            # 0x22 = two nibbles of code 2 (+1.0)
+            q = torch.full((m, 32, 64), 0x22, dtype=torch.uint8, device=dev)
+            k = torch.full((n, 64), 0x22, dtype=torch.uint8, device=dev)
+            k_scales = torch.full((n,), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+            q_scales = torch.full((m, 32), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+            weights = torch.ones((m, 32), dtype=torch.float32, device=dev)
+            return q, k, k_scales, q_scales, weights
+        q = torch.randint(0, 256, (m, 32, 64), generator=gen, device=dev, dtype=torch.uint8)
+        k = torch.randint(0, 256, (n, 64), generator=gen, device=dev, dtype=torch.uint8)
+        k_scales = _pack_ue8m0x4(torch.randint(123, 131, (n, 4), generator=gen, device=dev, dtype=torch.uint8))
+        q_scales = _pack_ue8m0x4(torch.randint(124, 130, (m, 32, 4), generator=gen, device=dev, dtype=torch.uint8))
+        weights = torch.randn((m, 32), generator=gen, device=dev, dtype=torch.float32) * 0.5 + 0.25
+        return q, k, k_scales, q_scales, weights
+
     if constant:
         q = torch.ones((m, 32, 128), dtype=torch.float32, device=dev).to(torch.float8_e4m3fn)
         k = torch.ones((n, 128), dtype=torch.float32, device=dev).to(torch.float8_e4m3fn)
         weights = torch.ones((m, 32), dtype=torch.float32, device=dev)
         if scale_mode == "fp32":
-            k_scales = torch.ones((n,), dtype=torch.float32, device=dev)
-            q_scales = None
-        else:
-            k_scales = torch.full((n,), 0x7F7F7F7F, dtype=torch.int32, device=dev)
-            q_scales = (
-                torch.full((m, 32), 0x7F7F7F7F, dtype=torch.int32, device=dev)
-                if scale_mode == "ue8m0_qk"
-                else None
-            )
+            return q, k, torch.ones((n,), dtype=torch.float32, device=dev), None, weights
+        k_scales = torch.full((n,), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+        q_scales = torch.full((m, 32), 0x7F7F7F7F, dtype=torch.int32, device=dev) if scale_mode == "ue8m0_qk" else None
         return q, k, k_scales, q_scales, weights
 
-    q = (torch.randn((m, 32, 128), generator=gen, device=dev, dtype=torch.float32) * 1.5).to(
-        torch.float8_e4m3fn
-    )
-    k = (torch.randn((n, 128), generator=gen, device=dev, dtype=torch.float32) * 1.5).to(
-        torch.float8_e4m3fn
-    )
+    q = (torch.randn((m, 32, 128), generator=gen, device=dev, dtype=torch.float32) * 1.5).to(torch.float8_e4m3fn)
+    k = (torch.randn((n, 128), generator=gen, device=dev, dtype=torch.float32) * 1.5).to(torch.float8_e4m3fn)
     weights = torch.randn((m, 32), generator=gen, device=dev, dtype=torch.float32) * 0.5 + 0.25
     if scale_mode == "fp32":
         k_scales = torch.rand((n,), generator=gen, device=dev, dtype=torch.float32) * 1.5 + 0.25
         q_scales = None
-    elif scale_mode == "ue8m0_k":
-        k_exp = torch.randint(123, 131, (n, 4), generator=gen, device=dev, dtype=torch.uint8)
-        k_scales = _pack_ue8m0x4(k_exp)
-        q_scales = None
-    elif scale_mode == "ue8m0_qk":
-        k_exp = torch.randint(123, 131, (n, 4), generator=gen, device=dev, dtype=torch.uint8)
-        q_exp = torch.randint(124, 130, (m, 32, 4), generator=gen, device=dev, dtype=torch.uint8)
-        k_scales = _pack_ue8m0x4(k_exp)
-        q_scales = _pack_ue8m0x4(q_exp)
+    elif scale_mode in ("ue8m0_k", "ue8m0_qk"):
+        k_scales = _pack_ue8m0x4(torch.randint(123, 131, (n, 4), generator=gen, device=dev, dtype=torch.uint8))
+        q_scales = (
+            _pack_ue8m0x4(torch.randint(124, 130, (m, 32, 4), generator=gen, device=dev, dtype=torch.uint8))
+            if scale_mode == "ue8m0_qk"
+            else None
+        )
     else:
         raise ValueError(f"unknown scale_mode={scale_mode}")
     return q, k, k_scales, q_scales, weights
 
 
-def _make_mxfp4_inputs(m: int, n: int, dev: torch.device, *, seed: int, constant: bool = False):
-    gen = torch.Generator(device=dev)
-    gen.manual_seed(seed)
-    if constant:
-        # 0x22 = two nibbles of code 2 (+1.0)
-        q = torch.full((m, 32, 64), 0x22, dtype=torch.uint8, device=dev)
-        k = torch.full((n, 64), 0x22, dtype=torch.uint8, device=dev)
-        k_scales = torch.full((n,), 0x7F7F7F7F, dtype=torch.int32, device=dev)
-        q_scales = torch.full((m, 32), 0x7F7F7F7F, dtype=torch.int32, device=dev)
-        weights = torch.ones((m, 32), dtype=torch.float32, device=dev)
-        return q, k, k_scales, q_scales, weights
-
-    q = torch.randint(0, 256, (m, 32, 64), generator=gen, device=dev, dtype=torch.uint8)
-    k = torch.randint(0, 256, (n, 64), generator=gen, device=dev, dtype=torch.uint8)
-    k_exp = torch.randint(123, 131, (n, 4), generator=gen, device=dev, dtype=torch.uint8)
-    q_exp = torch.randint(124, 130, (m, 32, 4), generator=gen, device=dev, dtype=torch.uint8)
-    k_scales = _pack_ue8m0x4(k_exp)
-    q_scales = _pack_ue8m0x4(q_exp)
-    weights = torch.randn((m, 32), generator=gen, device=dev, dtype=torch.float32) * 0.5 + 0.25
-    return q, k, k_scales, q_scales, weights
+def _check_fused_mqa_topk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    k_scales: torch.Tensor,
+    weights: torch.Tensor,
+    cu_ks: torch.Tensor,
+    cu_ke: torch.Tensor,
+    *,
+    q_scales: torch.Tensor | None = None,
+    kv_format: KVCacheFormat,
+    top_k: int,
+    label: str,
+    check_rows: list[int] | None = None,
+    require_exact_set: bool = False,
+    got: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if got is None:
+        got = dsa_fused_mqa_topk_prefill(
+            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=kv_format, top_k=top_k
+        )
+    if check_rows is not None:
+        idx = torch.tensor(check_rows, dtype=torch.long, device=q.device)
+        q_sub, w_sub = q[idx].contiguous(), weights[idx].contiguous()
+        ks_sub, ke_sub = cu_ks[idx].contiguous(), cu_ke[idx].contiguous()
+        qs_sub = q_scales[idx].contiguous() if q_scales is not None else None
+        got_sub = got[idx].contiguous()
+    else:
+        q_sub, w_sub, ks_sub, ke_sub, qs_sub, got_sub = q, weights, cu_ks, cu_ke, q_scales, got
+    row_scores = dsa_mqa_scores_ref(
+        q_sub, k, k_scales, w_sub, ks_sub, ke_sub, q_scales=qs_sub, kv_format=kv_format
+    )
+    ref = dsa_fused_mqa_topk_prefill_ref(
+        q_sub, k, k_scales, w_sub, ks_sub, ke_sub, q_scales=qs_sub, kv_format=kv_format, top_k=top_k
+    )
+    _assert_fused_topk_matches(got_sub, ref, row_scores, top_k, label, require_exact_set=require_exact_set)
+    return got
 
 
 # ---------------------------------------------------------------------------
@@ -360,14 +381,16 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
         (6, 1024, 512, "fp32"),
         (10, 4096, 512, "fp32"),
         (10, 4096, 1024, "ue8m0_k"),
-        (8, 20480, 2048, "fp32"),      # > 16384 -> triggers Pass 1 sample gate + Pass 2 scan
+        (8, 20480, 2048, "fp32"),      # > 16384 -> Long-N sampled gate + scan
         (8, 20480, 1024, "ue8m0_k"),
         (8, 20480, 2048, "ue8m0_qk"),
         (5, 65536, 2048, "ue8m0_k"),   # 64K keys
         (5, 65536, 512, "fp32"),
     ]
     for ci, (m, n, top_k, smode) in enumerate(fp8_cases):
-        q, k, k_scales, q_scales, weights = _make_fp8_inputs(m, n, dev, scale_mode=smode, seed=200 + ci)
+        q, k, k_scales, q_scales, weights = _make_fused_inputs(
+            m, n, dev, fmt=KVCacheFormat.FP8_E4M3, scale_mode=smode, seed=200 + ci
+        )
         # Mix short-context bypass rows, non-zero ks, causal/ragged ke
         ks_list, ke_list = [], []
         for r in range(m):
@@ -385,26 +408,10 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
                 ke_list.append(n - ((r * 37) % max(1, n // 8)))
         cu_ks = torch.tensor(ks_list, dtype=torch.int32, device=dev)
         cu_ke = torch.tensor(ke_list, dtype=torch.int32, device=dev)
-
-        got = dsa_fused_mqa_topk_prefill(
-            q,
-            k,
-            k_scales,
-            weights,
-            cu_ks,
-            cu_ke,
-            q_scales=q_scales,
-            kv_format=KVCacheFormat.FP8_E4M3,
-            top_k=top_k,
-        )
-        row_scores = dsa_mqa_scores_ref(
-            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=KVCacheFormat.FP8_E4M3
-        )
-        ref = dsa_fused_mqa_topk_prefill_ref(
-            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=KVCacheFormat.FP8_E4M3, top_k=top_k
-        )
-        _assert_fused_topk_matches(
-            got, ref, row_scores, top_k, f"fused_fp8[{ci}] M={m} N={n} K={top_k} {smode}"
+        _check_fused_mqa_topk(
+            q, k, k_scales, weights, cu_ks, cu_ke,
+            q_scales=q_scales, kv_format=KVCacheFormat.FP8_E4M3, top_k=top_k,
+            label=f"fused_fp8[{ci}] M={m} N={n} K={top_k} {smode}",
         )
 
     # (b) MXFP4 across short/medium/long contexts and K={512, 1024, 2048}
@@ -414,111 +421,54 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
         (5, 65536, 2048),
     ]
     for ci, (m, n, top_k) in enumerate(mxfp4_cases):
-        q, k, k_scales, q_scales, weights = _make_mxfp4_inputs(m, n, dev, seed=300 + ci)
+        q, k, k_scales, q_scales, weights = _make_fused_inputs(m, n, dev, fmt=KVCacheFormat.MXFP4, seed=300 + ci)
         ks_list = [0 if r < 2 else (r * 97) % (n // 4) for r in range(m)]
         ke_list = [min(top_k // 2, n) if r == 0 else n - ((r * 53) % (n // 8)) for r in range(m)]
         cu_ks = torch.tensor(ks_list, dtype=torch.int32, device=dev)
         cu_ke = torch.tensor(ke_list, dtype=torch.int32, device=dev)
+        _check_fused_mqa_topk(
+            q, k, k_scales, weights, cu_ks, cu_ke,
+            q_scales=q_scales, kv_format=KVCacheFormat.MXFP4, top_k=top_k,
+            label=f"fused_mxfp4[{ci}] M={m} N={n} K={top_k}",
+        )
 
-        got = dsa_fused_mqa_topk_prefill(
-            q,
-            k,
-            k_scales,
-            weights,
-            cu_ks,
-            cu_ke,
-            q_scales=q_scales,
-            kv_format=KVCacheFormat.MXFP4,
-            top_k=top_k,
-        )
-        row_scores = dsa_mqa_scores_ref(
-            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=KVCacheFormat.MXFP4
-        )
-        ref = dsa_fused_mqa_topk_prefill_ref(
-            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=KVCacheFormat.MXFP4, top_k=top_k
-        )
-        _assert_fused_topk_matches(got, ref, row_scores, top_k, f"fused_mxfp4[{ci}] M={m} N={n} K={top_k}")
-
-    # (c) Adversarial constant / all-equal ties:
-    #     N = 24576 (<= 32768) exercises Mode A L2 exact fallback;
-    #     N = 40960 (> 32768) exercises Mode B + Pass 3 streaming exact recovery!
+    # (c) Adversarial constant / all-equal ties across Short-N (24576 split) and Long-N (40960)
     for n_adv in (24576, 40960):
         for fmt, smode in ((KVCacheFormat.FP8_E4M3, "fp32"), (KVCacheFormat.FP8_E4M3, "ue8m0_k"), (KVCacheFormat.MXFP4, "mxfp4")):
             m, n, top_k = 4, n_adv, 1024
-            if fmt is KVCacheFormat.MXFP4:
-                q, k, k_scales, q_scales, weights = _make_mxfp4_inputs(m, n, dev, seed=400, constant=True)
-            else:
-                q, k, k_scales, q_scales, weights = _make_fp8_inputs(m, n, dev, scale_mode=smode, seed=400, constant=True)
+            q, k, k_scales, q_scales, weights = _make_fused_inputs(
+                m, n, dev, fmt=fmt, scale_mode=smode, seed=400, constant=True
+            )
             cu_ks = torch.tensor([0, 256, 512, 0], dtype=torch.int32, device=dev)
             cu_ke = torch.tensor([n, n, n - 100, 500], dtype=torch.int32, device=dev)
-
-            got = dsa_fused_mqa_topk_prefill(
-                q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=fmt, top_k=top_k
-            )
-            row_scores = dsa_mqa_scores_ref(
-                q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=fmt
-            )
-            ref = dsa_fused_mqa_topk_prefill_ref(
-                q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=fmt, top_k=top_k
-            )
-            _assert_fused_topk_matches(
-                got, ref, row_scores, top_k, f"fused_adversarial_{fmt.value}_{smode}_N{n}", require_exact_set=True
+            _check_fused_mqa_topk(
+                q, k, k_scales, weights, cu_ks, cu_ke,
+                q_scales=q_scales, kv_format=fmt, top_k=top_k,
+                label=f"fused_adversarial_{fmt.value}_{smode}_N{n}", require_exact_set=True,
             )
 
-    # (c2) Large-M (M > 4 * sm_count -> exercises kQBlk=6 N=192 persistent waves, Mode A, Mode B, and Pass 3!)
+    # (c2) Large-M (M > 4 * sm_count -> exercises kMaxQBlk=6 persistent waves, Short-N, Long-N, and Pass 3)
     for fmt, smode, n, top_k, constant in (
-        (KVCacheFormat.FP8_E4M3, "ue8m0_qk", 4096, 512, False),   # Mode A, kQBlk=6
-        (KVCacheFormat.FP8_E4M3, "fp32", 20480, 1024, False),     # Mode B, kQBlk=6
-        (KVCacheFormat.MXFP4, "mxfp4", 20480, 2048, False),       # Mode B MXFP4, kQBlk=6
-        (KVCacheFormat.MXFP4, "mxfp4", 20480, 512, True),         # Pass 3 constant ties, kQBlk=6
+        (KVCacheFormat.FP8_E4M3, "ue8m0_qk", 4096, 512, False),
+        (KVCacheFormat.FP8_E4M3, "fp32", 20480, 1024, False),
+        (KVCacheFormat.MXFP4, "mxfp4", 20480, 2048, False),
+        (KVCacheFormat.MXFP4, "mxfp4", 20480, 512, True),
     ):
-        m = 620  # > 4 * 148 = 592 -> kQBlk=6, non-multiple of 6 (tail wave check)
-        if fmt is KVCacheFormat.MXFP4:
-            q, k, k_scales, q_scales, weights = _make_mxfp4_inputs(m, n, dev, seed=405, constant=constant)
-        else:
-            q, k, k_scales, q_scales, weights = _make_fp8_inputs(
-                m, n, dev, scale_mode=smode, seed=405, constant=constant
-            )
+        m = 620  # > 4 * 148 = 592 -> kMaxQBlk=6, non-multiple of 6 (tail wave check)
+        q, k, k_scales, q_scales, weights = _make_fused_inputs(
+            m, n, dev, fmt=fmt, scale_mode=smode, seed=405, constant=constant
+        )
         cu_ks = torch.zeros((m,), dtype=torch.int32, device=dev)
         cu_ke = torch.full((m,), n, dtype=torch.int32, device=dev)
         cu_ks[1] = 128
         cu_ke[0] = top_k // 2  # short bypass row inside a long Q-block
         cu_ke[m - 1] = n - 77  # tail Q-block non-aligned end
-        got = dsa_fused_mqa_topk_prefill(
-            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=fmt, top_k=top_k
-        )
-        # Spot-check representative rows across wave 0, middle, and tail block
         check_rows = [0, 1, 2, 7, 8, 15, 296, 297, m - 5, m - 2, m - 1]
-        idx_t = torch.tensor(check_rows, dtype=torch.long, device=dev)
-        qs_sub = q_scales[idx_t].contiguous() if q_scales is not None else None
-        row_scores = dsa_mqa_scores_ref(
-            q[idx_t].contiguous(),
-            k,
-            k_scales,
-            weights[idx_t].contiguous(),
-            cu_ks[idx_t].contiguous(),
-            cu_ke[idx_t].contiguous(),
-            q_scales=qs_sub,
-            kv_format=fmt,
-        )
-        ref_sub = dsa_fused_mqa_topk_prefill_ref(
-            q[idx_t].contiguous(),
-            k,
-            k_scales,
-            weights[idx_t].contiguous(),
-            cu_ks[idx_t].contiguous(),
-            cu_ke[idx_t].contiguous(),
-            q_scales=qs_sub,
-            kv_format=fmt,
-            top_k=top_k,
-        )
-        _assert_fused_topk_matches(
-            got[idx_t].contiguous(),
-            ref_sub,
-            row_scores,
-            top_k,
-            f"fused_qblk8_{fmt.value}_{smode}_N{n}_const{constant}",
-            require_exact_set=constant,
+        _check_fused_mqa_topk(
+            q, k, k_scales, weights, cu_ks, cu_ke,
+            q_scales=q_scales, kv_format=fmt, top_k=top_k,
+            label=f"fused_qblk6_{fmt.value}_{smode}_N{n}_const{constant}",
+            check_rows=check_rows, require_exact_set=constant,
         )
 
     # (c3) Split-N (S in {2, 3, 4}), Short-N SMEM-sampled (N <= 16384), and Balanced Dynamic b_rows (1..6)
@@ -534,93 +484,60 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
         (512, 16384, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_k", False, "balanced_brows3_4_fp8"),
         (1024, 16384, 2048, KVCacheFormat.MXFP4, "mxfp4", False, "balanced_brows6_1_mxfp4"),
         # Multi-wave + balanced tail wave `b_rows in {2, 3}` (regression for cross-WG slab aliasing)
+        (888, 32768, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_k", False, "multiwave_888_exact_fp8"),
         (1184, 32768, 2048, KVCacheFormat.FP8_E4M3, "fp32", False, "multiwave_tail2_fp8"),
         (1332, 32768, 2048, KVCacheFormat.MXFP4, "mxfp4", False, "multiwave_tail3_mxfp4"),
+        (1500, 32768, 2048, KVCacheFormat.FP8_E4M3, "fp32", False, "multiwave_1500_tail_fp8"),
         (2048, 32768, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_k", False, "multiwave_2048_tail2_fp8"),
         (4096, 32768, 2048, KVCacheFormat.FP8_E4M3, "fp32", False, "multiwave_4096_tail3_fp8"),
     ]
     for ci, (m, n, top_k, fmt, smode, constant, label) in enumerate(opt_cases):
-        if fmt is KVCacheFormat.MXFP4:
-            q, k, k_scales, q_scales, weights = _make_mxfp4_inputs(m, n, dev, seed=450 + ci, constant=constant)
-        else:
-            q, k, k_scales, q_scales, weights = _make_fp8_inputs(
-                m, n, dev, scale_mode=smode, seed=450 + ci, constant=constant
-            )
+        q, k, k_scales, q_scales, weights = _make_fused_inputs(
+            m, n, dev, fmt=fmt, scale_mode=smode, seed=450 + ci, constant=constant
+        )
         cu_ks = torch.zeros((m,), dtype=torch.int32, device=dev)
         cu_ke = torch.full((m,), n, dtype=torch.int32, device=dev)
         cu_ke[0] = min(top_k // 2, n)   # short bypass row
         cu_ks[1] = 128                  # non-zero start
         cu_ke[m - 1] = n - 77           # non-aligned tail end
         if m >= 12:
-            cu_ke[2] = top_k + 64       # barely > top_k (empty trailing splits in Split-N!)
-        got = dsa_fused_mqa_topk_prefill(
-            q, k, k_scales, weights, cu_ks, cu_ke, q_scales=q_scales, kv_format=fmt, top_k=top_k
-        )
-        check_rows = sorted(
-            set(
-                r
-                for r in (
-                    0, 1, 2, 5, 6, m // 3, m // 2,
-                    2946, 2947, 2948, 2949,  # last full wave rows on tail-3 CTA at M=4096 (sm=148)
-                    m - 10, m - 5, m - 2, m - 1,
-                )
-                if 0 <= r < m
+            cu_ke[2] = top_k + 64       # barely > top_k (empty trailing splits in Split-N)
+        check_rows = sorted({
+            r for r in (
+                0, 1, 2, 5, 6, m // 3, m // 2,
+                2946, 2947, 2948, 2949,  # last full wave rows on tail-3 CTA at M=4096 (sm=148)
+                m - 10, m - 5, m - 2, m - 1,
             )
-        )
-        idx_t = torch.tensor(check_rows, dtype=torch.long, device=dev)
-        qs_sub = q_scales[idx_t].contiguous() if q_scales is not None else None
-        row_scores = dsa_mqa_scores_ref(
-            q[idx_t].contiguous(),
-            k,
-            k_scales,
-            weights[idx_t].contiguous(),
-            cu_ks[idx_t].contiguous(),
-            cu_ke[idx_t].contiguous(),
-            q_scales=qs_sub,
-            kv_format=fmt,
-        )
-        ref_sub = dsa_fused_mqa_topk_prefill_ref(
-            q[idx_t].contiguous(),
-            k,
-            k_scales,
-            weights[idx_t].contiguous(),
-            cu_ks[idx_t].contiguous(),
-            cu_ke[idx_t].contiguous(),
-            q_scales=qs_sub,
-            kv_format=fmt,
-            top_k=top_k,
-        )
-        _assert_fused_topk_matches(
-            got[idx_t].contiguous(),
-            ref_sub,
-            row_scores,
-            top_k,
-            f"fused_{label}",
-            require_exact_set=constant,
+            if 0 <= r < m
+        })
+        _check_fused_mqa_topk(
+            q, k, k_scales, weights, cu_ks, cu_ke,
+            q_scales=q_scales, kv_format=fmt, top_k=top_k,
+            label=f"fused_{label}", check_rows=check_rows, require_exact_set=constant,
         )
 
     # (d) M == 0 and N == 0 edge cases
-    q0, k0, ks0, _, w0 = _make_fp8_inputs(0, 128, dev, scale_mode="fp32", seed=410)
+    q0, k0, ks0, _, w0 = _make_fused_inputs(0, 128, dev, scale_mode="fp32", seed=410)
     out_m0 = dsa_fused_mqa_topk_prefill(
         q0, k0, ks0, w0, torch.empty((0,), dtype=torch.int32, device=dev), torch.empty((0,), dtype=torch.int32, device=dev), top_k=512
     )
     assert out_m0.shape == (0, 512) and out_m0.dtype == torch.int32
 
-    qn0, kn0, ksn0, _, wn0 = _make_fp8_inputs(4, 0, dev, scale_mode="fp32", seed=411)
+    qn0, kn0, ksn0, _, wn0 = _make_fused_inputs(4, 0, dev, scale_mode="fp32", seed=411)
     out_n0 = dsa_fused_mqa_topk_prefill(
         qn0, kn0, ksn0, wn0, torch.zeros((4,), dtype=torch.int32, device=dev), torch.zeros((4,), dtype=torch.int32, device=dev), top_k=512
     )
     assert out_n0.shape == (4, 512) and (out_n0 == -1).all()
 
     # (e) Fail-fast contracts
-    qm, km, ksm, qsm, wm = _make_mxfp4_inputs(4, 256, dev, seed=420)
+    qm, km, ksm, qsm, wm = _make_fused_inputs(4, 256, dev, fmt=KVCacheFormat.MXFP4, seed=420)
     z4 = torch.zeros((4,), dtype=torch.int32, device=dev)
     _assert_raises(
         ValueError,
         lambda: dsa_fused_mqa_topk_prefill(qm, km, ksm, wm, z4, z4, q_scales=None, kv_format=KVCacheFormat.MXFP4, top_k=64),
         "mxfp4 missing q_scales",
     )
-    qf, kf, ksf, _, wf = _make_fp8_inputs(4, 256, dev, scale_mode="fp32", seed=421)
+    qf, kf, ksf, _, wf = _make_fused_inputs(4, 256, dev, scale_mode="fp32", seed=421)
     _assert_raises(
         ValueError,
         lambda: dsa_fused_mqa_topk_prefill(qf, kf, ksf, wf, z4, z4, q_scales=qsm, kv_format=KVCacheFormat.FP8_E4M3, top_k=64),
@@ -634,10 +551,7 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
         (KVCacheFormat.FP8_E4M3, 512, 8192, 1024),   # Single-stage Short-N balanced b_rows={3,4}
     ]
     for fmt, m, n, top_k in graph_cases:
-        if fmt is KVCacheFormat.MXFP4:
-            qg, kg, ksg, qsg, wg = _make_mxfp4_inputs(m, n, dev, seed=500)
-        else:
-            qg, kg, ksg, qsg, wg = _make_fp8_inputs(m, n, dev, scale_mode="ue8m0_k", seed=500)
+        qg, kg, ksg, qsg, wg = _make_fused_inputs(m, n, dev, fmt=fmt, scale_mode="ue8m0_k", seed=500)
         ks_g = torch.zeros((m,), dtype=torch.int32, device=dev)
         ke_g = torch.full((m,), n, dtype=torch.int32, device=dev)
         out_g = torch.empty((m, top_k), dtype=torch.int32, device=dev)
@@ -649,15 +563,12 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
         with torch.cuda.graph(graph):
             dsa_fused_mqa_topk_prefill(qg, kg, ksg, wg, ks_g, ke_g, q_scales=qsg, kv_format=fmt, top_k=top_k, out=out_g)
 
-        clear_workspaces()  # Verify graph uses its private pool with zero UAF!
+        clear_workspaces()  # Verify graph uses its private pool without UAF.
         check_rows = list(range(m)) if m <= 16 else [0, 1, 2, 147, 148, 255, m - 2, m - 1]
-        idx_t = torch.tensor(check_rows, dtype=torch.long, device=dev)
         for rep in range(2):
-            if fmt is KVCacheFormat.MXFP4:
-                q2, k2, ks2, qs2, w2 = _make_mxfp4_inputs(m, n, dev, seed=510 + rep)
+            q2, k2, ks2, qs2, w2 = _make_fused_inputs(m, n, dev, fmt=fmt, scale_mode="ue8m0_k", seed=510 + rep)
+            if qsg is not None:
                 qsg.copy_(qs2)
-            else:
-                q2, k2, ks2, _, w2 = _make_fp8_inputs(m, n, dev, scale_mode="ue8m0_k", seed=510 + rep)
             qg.copy_(q2)
             kg.copy_(k2)
             ksg.copy_(ks2)
@@ -665,21 +576,214 @@ def test_dsa_fused_mqa_topk_prefill() -> None:
             ke_g[0] = top_k // 2 if rep == 0 else n
             graph.replay()
             torch.cuda.synchronize()
-
-            qs_sub = qsg[idx_t].contiguous() if qsg is not None else None
-            row_scores = dsa_mqa_scores_ref(
-                qg[idx_t].contiguous(), kg, ksg, wg[idx_t].contiguous(),
-                ks_g[idx_t].contiguous(), ke_g[idx_t].contiguous(), q_scales=qs_sub, kv_format=fmt
-            )
-            ref = dsa_fused_mqa_topk_prefill_ref(
-                qg[idx_t].contiguous(), kg, ksg, wg[idx_t].contiguous(),
-                ks_g[idx_t].contiguous(), ke_g[idx_t].contiguous(), q_scales=qs_sub, kv_format=fmt, top_k=top_k
-            )
-            _assert_fused_topk_matches(
-                out_g[idx_t].contiguous(), ref, row_scores, top_k, f"fused_cudagraph_{fmt.value}_M{m}_N{n}_rep{rep}"
+            _check_fused_mqa_topk(
+                qg, kg, ksg, wg, ks_g, ke_g,
+                q_scales=qsg, kv_format=fmt, top_k=top_k,
+                label=f"fused_cudagraph_{fmt.value}_M{m}_N{n}_rep{rep}",
+                check_rows=check_rows, got=out_g,
             )
 
     print("[PASS] test_dsa_fused_mqa_topk_prefill")
+
+
+def _make_skewed_inputs(
+    dist_name: str,
+    m: int,
+    n: int,
+    dev: torch.device,
+    *,
+    fmt: KVCacheFormat,
+    scale_mode: str = "fp32",
+    seed: int = 700,
+):
+    """Synthesize realistic LLM Indexer & adversarial skewed score distributions."""
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(seed)
+    is_fp32_scale = (fmt is KVCacheFormat.FP8_E4M3 and scale_mode == "fp32")
+    if fmt is KVCacheFormat.MXFP4:
+        q = torch.randint(0, 256, (m, 32, 64), generator=gen, device=dev, dtype=torch.uint8)
+        k = torch.randint(0, 256, (n, 64), generator=gen, device=dev, dtype=torch.uint8)
+        q_scales = torch.full((m, 32), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+    else:
+        q = torch.randn((m, 32, 128), generator=gen, device=dev, dtype=torch.float32).to(torch.float8_e4m3fn)
+        k = torch.randn((n, 128), generator=gen, device=dev, dtype=torch.float32).to(torch.float8_e4m3fn)
+        q_scales = torch.full((m, 32), 0x7F7F7F7F, dtype=torch.int32, device=dev) if scale_mode == "ue8m0_qk" else None
+    weights = torch.rand((m, 32), generator=gen, device=dev, dtype=torch.float32) * 0.5 + 0.5
+    k_scales = (
+        torch.ones((n,), dtype=torch.float32, device=dev)
+        if is_fp32_scale
+        else torch.full((n,), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+    )
+
+    def _set_hot_mask(mask: torch.Tensor, scale_f32: float, exp_u8: int) -> None:
+        nonlocal k_scales
+        if is_fp32_scale:
+            k_scales = k_scales.clone()
+            k_scales[mask] = scale_f32
+        else:
+            exp = torch.full((n, 4), 125, dtype=torch.uint8, device=dev)
+            exp[mask] = exp_u8
+            k_scales = _pack_ue8m0x4(exp)
+
+    if dist_name in ("rope_recency_2k", "rope_recency_8k"):
+        win, lo_s, hi_s = (2048, 2.5, 25.0) if dist_name == "rope_recency_2k" else (8192, 2.0, 20.0)
+        mask = torch.zeros((n,), dtype=torch.bool, device=dev)
+        mask[max(0, n - win):] = True
+        if is_fp32_scale:
+            k_scales = torch.linspace(0.5, 1.0, n, device=dev)
+            k_scales[mask] = torch.linspace(lo_s, hi_s, int(mask.sum().item()), device=dev)
+        else:
+            _set_hot_mask(mask, hi_s, 132)
+    elif dist_name == "sinks_plus_recency":
+        if is_fp32_scale:
+            k_scales = torch.ones((n,), dtype=torch.float32, device=dev)
+            k_scales[:16] = 50.0
+            k_scales[max(0, n - 2048):] = 12.0
+        else:
+            exp = torch.full((n, 4), 125, dtype=torch.uint8, device=dev)
+            exp[:16] = 135
+            exp[max(0, n - 2048):] = 131
+            k_scales = _pack_ue8m0x4(exp)
+    elif dist_name.startswith("zeros_"):
+        # ReLU zero-value tie distributions: 60%, 90%, 99%, 100% exact 0.0f scores
+        zero_pct = int(dist_name.split("_")[1].replace("pct", ""))
+        pos_prob = max(0.0, 1.0 - zero_pct / 100.0)
+        if fmt is KVCacheFormat.FP8_E4M3:
+            q = (torch.rand((m, 32, 128), generator=gen, device=dev) * 2.0 + 0.5).to(torch.float8_e4m3fn)
+            k_raw = -torch.abs(torch.randn((n, 128), generator=gen, device=dev)) - 0.5
+            if pos_prob > 0.0:
+                hot = torch.rand((n,), generator=gen, device=dev) < pos_prob
+                k_raw[hot] = torch.abs(k_raw[hot])
+            k = k_raw.to(torch.float8_e4m3fn)
+        else:
+            q = torch.full((m, 32, 64), 0x22, dtype=torch.uint8, device=dev)   # +1.0
+            k = torch.full((n, 64), 0xAA, dtype=torch.uint8, device=dev)       # -1.0 -> ReLU = 0.0
+            if pos_prob > 0.0:
+                hot = torch.rand((n,), generator=gen, device=dev) < pos_prob
+                k[hot] = (
+                    torch.randint(0, 128, (int(hot.sum().item()), 64), generator=gen, device=dev, dtype=torch.uint8)
+                    & 0x77
+                )
+    elif dist_name == "mixed_neg_zero_pos":
+        # Negative head weights + ReLU zero plateau (exercises g_min < 0x80000000u path)
+        q = (torch.rand((m, 32, 128), generator=gen, device=dev) * 1.5 + 0.5).to(torch.float8_e4m3fn)
+        k_raw = -torch.abs(torch.randn((n, 128), generator=gen, device=dev)) - 0.5
+        k_raw[:1500] = torch.abs(k_raw[:1500])  # early positive block -> negative when weights < 0
+        k_raw[-600:] = torch.abs(k_raw[-600:])
+        k = k_raw.to(torch.float8_e4m3fn)
+        weights = torch.full((m, 32), -0.5, dtype=torch.float32, device=dev)
+        weights[:, :8] = 0.25  # mixed sign -> negative early scores, exact 0.0f middle plateau
+    elif dist_name == "bimodal_unsampled_gap":
+        # Hot 8192-key cluster placed mid-context to trigger online adaptive tau raising & compaction
+        mask = torch.zeros((n,), dtype=torch.bool, device=dev)
+        lo = min(n // 5, max(0, n - 8192))
+        mask[lo:min(n, lo + 8192)] = True
+        _set_hot_mask(mask, 16.0, 132)
+    elif dist_name == "isolated_single_tile_spike":
+        # Single 128-key hot spike landing directly on a sampled body tile (stresses anti-under-sampling)
+        t_total = (n + 127) // 128
+        near_len = min(64, max(4, (t_total - 4) >> 2)) if t_total > 24 else 0
+        body_len = max(16, t_total - 4 - near_len)
+        step_b = max(1, body_len >> 4)
+        spike_t = 1 + ((step_b - 1) >> 1) + 5 * step_b
+        mask = torch.zeros((n,), dtype=torch.bool, device=dev)
+        mask[spike_t * 128 : min(n, (spike_t + 1) * 128)] = True
+        _set_hot_mask(mask, 25.0, 133)
+    elif dist_name == "repeated_segments":
+        # 5 repeated hot paragraphs of 1024 tokens scattered across context
+        mask = torch.zeros((n,), dtype=torch.bool, device=dev)
+        for s in range(5):
+            lo = int(n * (0.12 + 0.19 * s))
+            mask[lo:min(n, lo + 1024)] = True
+        _set_hot_mask(mask, 14.0, 131)
+    elif dist_name == "stride128_single_warp_skew":
+        # Only keys with (k % 128) < 32 are hot -> overloads Warp 0 alone (> 2048), exercising
+        # heavy-to-light cross-warp rebalancing inside `compact_slab_128`.
+        mask = (torch.arange(n, device=dev) % 128) < 32
+        _set_hot_mask(mask, 20.0, 132)
+    else:
+        raise ValueError(f"unknown skewed distribution: {dist_name}")
+
+    return q, k, k_scales, q_scales, weights
+
+
+def test_dsa_fused_mqa_topk_prefill_skewed() -> None:
+    """Verify exact top-K accuracy under realistic LLM skewed & adversarial distributions."""
+    dev = torch.device("cuda")
+
+    # (a) Comprehensive skewed distributions across Short-N (16k), Long-N (40k), Split-N, FP8 & MXFP4
+    skewed_cases = [
+        # (dist_name, M, N, top_k, fmt, scale_mode, require_exact)
+        ("rope_recency_2k", 18, 40960, 2048, KVCacheFormat.FP8_E4M3, "fp32", False),
+        ("rope_recency_8k", 18, 40960, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_k", False),
+        ("rope_recency_2k", 18, 40960, 2048, KVCacheFormat.MXFP4, "mxfp4", False),
+        ("sinks_plus_recency", 18, 40960, 2048, KVCacheFormat.FP8_E4M3, "fp32", False),
+        ("sinks_plus_recency", 18, 40960, 2048, KVCacheFormat.MXFP4, "mxfp4", False),
+        ("zeros_60pct", 18, 40960, 2048, KVCacheFormat.FP8_E4M3, "fp32", False),
+        ("zeros_90pct", 18, 40960, 2048, KVCacheFormat.FP8_E4M3, "fp32", False),
+        ("zeros_99pct", 18, 40960, 2048, KVCacheFormat.FP8_E4M3, "fp32", True),
+        ("zeros_100pct", 18, 40960, 2048, KVCacheFormat.FP8_E4M3, "fp32", True),
+        ("zeros_99pct", 18, 16384, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_k", True),
+        ("zeros_99pct", 18, 40960, 2048, KVCacheFormat.MXFP4, "mxfp4", True),
+        ("zeros_100pct", 18, 40960, 2048, KVCacheFormat.MXFP4, "mxfp4", True),
+        ("mixed_neg_zero_pos", 12, 40960, 2048, KVCacheFormat.FP8_E4M3, "fp32", True),
+        ("bimodal_unsampled_gap", 18, 40960, 2048, KVCacheFormat.FP8_E4M3, "fp32", False),
+        ("bimodal_unsampled_gap", 18, 40960, 2048, KVCacheFormat.MXFP4, "mxfp4", False),
+        ("isolated_single_tile_spike", 18, 40960, 2048, KVCacheFormat.FP8_E4M3, "fp32", False),
+        ("repeated_segments", 18, 40960, 2048, KVCacheFormat.FP8_E4M3, "ue8m0_k", False),
+        ("stride128_single_warp_skew", 12, 40960, 2048, KVCacheFormat.FP8_E4M3, "fp32", False),
+        ("stride128_single_warp_skew", 12, 16384, 2048, KVCacheFormat.MXFP4, "mxfp4", False),
+    ]
+    for ci, (dname, m, n, top_k, fmt, smode, req_exact) in enumerate(skewed_cases):
+        q, k, k_scales, q_scales, weights = _make_skewed_inputs(
+            dname, m, n, dev, fmt=fmt, scale_mode=smode, seed=700 + ci
+        )
+        cu_ks = torch.zeros((m,), dtype=torch.int32, device=dev)
+        cu_ke = torch.full((m,), n, dtype=torch.int32, device=dev)
+        cu_ke[0] = min(top_k // 2, n)   # short bypass row
+        cu_ks[1] = 256                  # non-zero start offset (verifies rel_idx tie-breaking)
+        cu_ke[m - 1] = n - 93           # non-aligned tail
+        _check_fused_mqa_topk(
+            q, k, k_scales, weights, cu_ks, cu_ke,
+            q_scales=q_scales, kv_format=fmt, top_k=top_k,
+            label=f"skewed_{dname}_{fmt.value}_{smode}_N{n}", require_exact_set=req_exact,
+        )
+
+    # (b) 100k PCP8 Causal `cu_ke` Staircase (M=4096, N=100000, chunks 0..3) with recency + sinks + ReLU zeros
+    m_pcp, n_pcp, top_k = 4096, 100000, 2048
+    _, k_pcp, ks_pcp, _, w_pcp = _make_skewed_inputs(
+        "sinks_plus_recency", m_pcp, n_pcp, dev, fmt=KVCacheFormat.FP8_E4M3, scale_mode="fp32", seed=800
+    )
+    # Zero out 60% of early keys to mimic realistic ReLU sparsity + sinks + recency tail
+    gen_z = torch.Generator(device=dev)
+    gen_z.manual_seed(801)
+    q_pos = (torch.rand((m_pcp, 32, 128), generator=gen_z, device=dev) * 1.5 + 0.25).to(torch.float8_e4m3fn)
+    k_raw = k_pcp.float()
+    neg_mask = torch.rand((n_pcp,), generator=gen_z, device=dev) < 0.60
+    neg_mask[:16] = False
+    neg_mask[-4096:] = False
+    k_raw[neg_mask] = -torch.abs(k_raw[neg_mask]) - 0.5
+    k_pcp = k_raw.to(torch.float8_e4m3fn)
+    cu_ks_pcp = torch.zeros((m_pcp,), dtype=torch.int32, device=dev)
+
+    chunk_starts = [1, 25000, 50000, n_pcp - m_pcp + 1]  # PCP8 chunks 0, 1, 2, 3
+    check_rows = [0, 1, 5, 6, 511, 1024, 2047, 2048, 2947, 2948, 4094, 4095]
+    for chunk_id, ke0 in enumerate(chunk_starts):
+        cu_ke_pcp = torch.arange(ke0, ke0 + m_pcp, dtype=torch.int32, device=dev).clamp(max=n_pcp).contiguous()
+        got_pcp = _check_fused_mqa_topk(
+            q_pos, k_pcp, ks_pcp, w_pcp, cu_ks_pcp, cu_ke_pcp,
+            kv_format=KVCacheFormat.FP8_E4M3, top_k=top_k,
+            label=f"pcp8_causal_100k_chunk{chunk_id}", check_rows=check_rows,
+        )
+        # Global bounds sanity across all 4096 rows
+        long_mask = cu_ke_pcp > top_k
+        if long_mask.any():
+            got_long = got_pcp[long_mask]
+            ke_long = cu_ke_pcp[long_mask].unsqueeze(1)
+            assert int(got_long.min().item()) >= 0, f"pcp8_chunk{chunk_id}: negative index in long row"
+            assert bool((got_long < ke_long).all().item()), f"pcp8_chunk{chunk_id}: OOB index >= cu_ke"
+
+    print("[PASS] test_dsa_fused_mqa_topk_prefill_skewed")
 
 
 # ---------------------------------------------------------------------------
@@ -834,6 +938,7 @@ def main() -> None:
     )
     test_dsa_topk_select()
     test_dsa_fused_mqa_topk_prefill()
+    test_dsa_fused_mqa_topk_prefill_skewed()
     test_sparse_mla_index_remap()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
     print("ALL DSA TOPK & INDEX REMAP TESTS PASSED!")
