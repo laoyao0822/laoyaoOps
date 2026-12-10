@@ -341,6 +341,58 @@ def gumbel_noised_argmax(
     return out_buf
 
 
+def _validate_3d_bf16_f32(
+    op_name: str,
+    name: str,
+    tensor: torch.Tensor,
+    dev: torch.device,
+    b: int,
+    valid_steps: tuple[int, ...],
+    expected_v: Optional[int] = None,
+) -> int:
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or not tensor.is_cuda
+        or tensor.device != dev
+        or tensor.ndim != 3
+        or tensor.dtype not in (torch.bfloat16, torch.float32)
+        or tensor.stride(2) != 1
+        or tensor.shape[0] != b
+    ):
+        raise ValueError(f"{op_name}: {name} must be 3D CUDA bf16/fp32 [B, S, V] with stride(2)==1")
+    if tensor.shape[1] not in valid_steps:
+        raise ValueError(f"{op_name}: {name}.shape[1] ({tensor.shape[1]}) must be in {valid_steps}")
+    v = tensor.shape[2]
+    if expected_v is not None:
+        if v != expected_v:
+            raise ValueError(f"{op_name}: {name} must have V={expected_v}, got V={v}")
+    elif v <= 0 or v > _INT32_MAX:
+        raise ValueError(f"{op_name}: requires 0 < V <= {_INT32_MAX}, got V={v}")
+    return v
+
+
+def _validate_uniform_rand(
+    op_name: str,
+    uniform_rand: Optional[torch.Tensor],
+    dev: torch.device,
+    b: int,
+    k_max: int,
+    inps: list[torch.Tensor],
+) -> tuple[torch.Tensor, int]:
+    if uniform_rand is None:
+        return _dummy(torch.float32, (1, 1), dev), 0
+    if (
+        not isinstance(uniform_rand, torch.Tensor)
+        or not uniform_rand.is_cuda
+        or uniform_rand.device != dev
+        or uniform_rand.dtype != torch.float32
+        or uniform_rand.shape != (b, k_max)
+    ):
+        raise ValueError(f"{op_name}: uniform_rand must be CUDA float32 ({b}, {k_max})")
+    inps.append(uniform_rand)
+    return uniform_rand, 1
+
+
 def dspark_rejection_sample(
     draft_token_ids: torch.Tensor,
     *,
@@ -358,6 +410,7 @@ def dspark_rejection_sample(
     pos: Optional[torch.Tensor] = None,
     uniform_rand: Optional[torch.Tensor] = None,
     apply_temperature: bool = True,
+    method: str = "strict",
     out_token_ids: Optional[torch.Tensor] = None,
     out_accepted_counts: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -370,10 +423,12 @@ def dspark_rejection_sample(
        `draft_token_ids[b, k] == target_token_ids[b, k]` (`draft >= 0`), emits recovered
        `target_token_ids[b, k]` at first mismatch or bonus token if all accepted.
     2. **Logits mode** (`target_logits [B, K_max + 1, V]` or `[B, K_max, V]` with
-       `bonus_token_ids`, optional `draft_logits [B, K_max, V]`): zero `[B, K, V]` probability
-       materialization; supports mixed greedy (`temperatures[b] == 0` or `temperatures is None`)
-       and stochastic Leviathan probability-ratio acceptance + Murmur3 Gumbel residual/bonus
-       resampling (`draft_logits=None` uses one-hot draft).
+       `bonus_token_ids`, optional `draft_logits [B, K_max, V]`): zero `[B, S, V]` masked-logit
+       or probability materialization; fused temperature scaling + `top_k`/`top_p` threshold
+       masking; supports mixed greedy (`temperatures[b] == 0` or `temperatures is None`) and
+       stochastic verification with `method="strict"` (Leviathan et al., 2023) or
+       `method="block"` (Sun et al., 2024 joint-prefix block verification), plus Murmur3 Gumbel
+       residual/bonus resampling (`draft_logits=None` uses one-hot draft).
     3. **Probability mode** (`target_probs [B, K_max + 1, V]` or `[B, K_max, V]` with
        `bonus_token_ids`, optional `draft_probs [B, K_max, V]`): probability-ratio acceptance
        `p(d) > u * q(d)` (Murmur3 or explicit `uniform_rand`) + Murmur3 Gumbel residual/bonus
@@ -387,6 +442,8 @@ def dspark_rejection_sample(
     op = "dspark_rejection_sample"
     if not isinstance(apply_temperature, bool):
         raise ValueError(f"{op}: apply_temperature must be bool")
+    if not isinstance(method, str) or method not in ("strict", "block"):
+        raise ValueError(f"{op}: method must be 'strict' or 'block', got {method!r}")
     if not isinstance(draft_token_ids, torch.Tensor) or not draft_token_ids.is_cuda:
         raise ValueError(f"{op}: draft_token_ids must be a CUDA tensor")
     if draft_token_ids.ndim != 2 or draft_token_ids.dtype not in (torch.int32, torch.int64):
@@ -455,6 +512,8 @@ def dspark_rejection_sample(
 
     # Mode 1: Greedy token-ID verification
     if target_token_ids is not None:
+        if method != "strict":
+            raise ValueError(f"{op}: method={method!r} is only supported with target_logits")
         if (
             draft_logits is not None
             or draft_probs is not None
@@ -511,41 +570,12 @@ def dspark_rejection_sample(
     if target_logits is not None:
         if draft_probs is not None:
             raise ValueError(f"{op}: draft_probs cannot be used with target_logits")
-        if (
-            not isinstance(target_logits, torch.Tensor)
-            or not target_logits.is_cuda
-            or target_logits.device != dev
-            or target_logits.ndim != 3
-            or target_logits.dtype not in (torch.bfloat16, torch.float32)
-            or target_logits.stride(2) != 1
-            or target_logits.shape[0] != b
-        ):
-            raise ValueError(
-                f"{op}: target_logits must be 3D CUDA bf16/fp32 [B, S, V] with stride(2)==1"
-            )
         valid_steps = (k_max, k_max + 1) if has_bonus else (k_max + 1,)
-        if target_logits.shape[1] not in valid_steps:
-            raise ValueError(
-                f"{op}: target_logits.shape[1] ({target_logits.shape[1]}) must be in {valid_steps}"
-            )
-        v = target_logits.shape[2]
-        if v <= 0 or v > _INT32_MAX:
-            raise ValueError(f"{op}: requires 0 < V <= {_INT32_MAX}, got V={v}")
+        v = _validate_3d_bf16_f32(op, "target_logits", target_logits, dev, b, valid_steps)
 
         inps: list[torch.Tensor] = [draft_token_ids, target_logits]
         if draft_logits is not None:
-            if (
-                not isinstance(draft_logits, torch.Tensor)
-                or not draft_logits.is_cuda
-                or draft_logits.device != dev
-                or draft_logits.ndim != 3
-                or draft_logits.dtype not in (torch.bfloat16, torch.float32)
-                or draft_logits.stride(2) != 1
-                or draft_logits.shape != (b, k_max, v)
-            ):
-                raise ValueError(
-                    f"{op}: draft_logits must be 3D CUDA bf16/fp32 ({b}, {k_max}, {v}) with stride(2)==1"
-                )
+            _validate_3d_bf16_f32(op, "draft_logits", draft_logits, dev, b, (k_max,), expected_v=v)
             draft_logits_arg, has_draft_logits = draft_logits, 1
             inps.append(draft_logits)
         else:
@@ -574,26 +604,20 @@ def dspark_rejection_sample(
             temp_arg, seeds_arg, pos_arg, has_temperatures = temperatures, seeds, pos, 1
             inps.extend((temperatures, seeds, pos))
 
-        if uniform_rand is not None:
-            if (
-                not isinstance(uniform_rand, torch.Tensor)
-                or not uniform_rand.is_cuda
-                or uniform_rand.device != dev
-                or uniform_rand.dtype != torch.float32
-                or uniform_rand.shape != (b, k_max)
-            ):
-                raise ValueError(f"{op}: uniform_rand must be CUDA float32 ({b}, {k_max})")
-            u_arg, has_u = uniform_rand, 1
-            inps.append(uniform_rand)
-        else:
-            u_arg, has_u = _dummy(torch.float32, (1, 1), dev), 0
+        u_arg, has_u = _validate_uniform_rand(op, uniform_rand, dev, b, k_max, inps)
 
         if top_k is not None:
             _validate_1d_param(op, "top_k", top_k, b, torch.int32, dev)
+            top_k_arg, has_top_k = top_k, 1
             inps.append(top_k)
+        else:
+            top_k_arg, has_top_k = _dummy(torch.int32, (1,), dev), 0
         if top_p is not None:
             _validate_1d_param(op, "top_p", top_p, b, torch.float32, dev)
+            top_p_arg, has_top_p = top_p, 1
             inps.append(top_p)
+        else:
+            top_p_arg, has_top_p = _dummy(torch.float32, (1,), dev), 0
 
         if bonus_token_ids is not None:
             inps.append(bonus_token_ids)
@@ -603,35 +627,40 @@ def dspark_rejection_sample(
             _validate_out_non_overlap(op, uo, *inps)
 
         aot_fn = require_aot_kernel(op, _KEY_REJ_LOGITS, device_index=dev.index)
-        effective_target_logits = target_logits
-        if top_k is not None or top_p is not None:
-            masked_target_logits = get_typed_workspace(
-                "dspark_rej_masked_logits",
-                target_logits.numel(),
-                target_logits.dtype,
-                dev,
-            ).view(target_logits.shape)
-            top_k_top_p_mask_logits(
-                target_logits,
-                top_k=top_k,
-                top_p=top_p,
-                temperatures=temperatures if (temperatures is not None and apply_temperature) else None,
-                out=masked_target_logits,
-            )
-            effective_target_logits = masked_target_logits
-
         if b == 0:
             return out_tok, out_acc
 
-        ws_bytes = dspark_rejection_logits_workspace_bytes(b, k_max, v, has_draft_logits != 0)
+        is_block = method == "block"
+        has_mask = (has_top_k != 0) or (has_top_p != 0)
+        ws_bytes = dspark_rejection_logits_workspace_bytes(
+            b,
+            k_max,
+            v,
+            has_draft_logits != 0,
+            has_mask=has_mask,
+            is_block=is_block,
+            has_bonus=has_bonus != 0,
+            has_temperatures=has_temperatures != 0,
+        )
         ws = (
             get_workspace("dspark_rejection_logits", ws_bytes, dev)
             if ws_bytes > 0
             else _dummy(torch.uint8, (1,), dev)
         )
+        flags = (
+            (has_draft_logits << 0)
+            | (has_bonus << 1)
+            | (has_num_draft << 2)
+            | (has_temperatures << 3)
+            | (has_u << 4)
+            | (int(apply_temperature) << 5)
+            | (has_top_k << 6)
+            | (has_top_p << 7)
+            | (int(is_block) << 8)
+        )
         aot_fn(
             draft_token_ids,
-            effective_target_logits,
+            target_logits,
             draft_logits_arg,
             bonus_arg,
             num_draft_arg,
@@ -639,44 +668,25 @@ def dspark_rejection_sample(
             seeds_arg,
             pos_arg,
             u_arg,
+            top_k_arg,
+            top_p_arg,
             out_tok,
             out_acc,
             ws,
-            has_draft_logits,
-            has_bonus,
-            has_num_draft,
-            has_temperatures,
-            has_u,
-            int(apply_temperature),
+            flags,
         )
         return out_tok, out_acc
 
     # Mode 3: Probability verification
     assert target_probs is not None
+    if method != "strict":
+        raise ValueError(f"{op}: method={method!r} is only supported with target_logits")
     if draft_logits is not None or temperatures is not None or top_k is not None or top_p is not None:
         raise ValueError(
             f"{op}: target_probs mode does not accept draft_logits, temperatures, top_k, or top_p"
         )
-    if (
-        not isinstance(target_probs, torch.Tensor)
-        or not target_probs.is_cuda
-        or target_probs.device != dev
-        or target_probs.ndim != 3
-        or target_probs.dtype not in (torch.bfloat16, torch.float32)
-        or target_probs.stride(2) != 1
-        or target_probs.shape[0] != b
-    ):
-        raise ValueError(
-            f"{op}: target_probs must be 3D CUDA bf16/fp32 [B, S, V] with stride(2)==1"
-        )
     valid_steps = (k_max, k_max + 1) if has_bonus else (k_max + 1,)
-    if target_probs.shape[1] not in valid_steps:
-        raise ValueError(
-            f"{op}: target_probs.shape[1] ({target_probs.shape[1]}) must be in {valid_steps}"
-        )
-    v = target_probs.shape[2]
-    if v <= 0 or v > _INT32_MAX:
-        raise ValueError(f"{op}: requires 0 < V <= {_INT32_MAX}, got V={v}")
+    v = _validate_3d_bf16_f32(op, "target_probs", target_probs, dev, b, valid_steps)
 
     if seeds is None or pos is None:
         raise ValueError(f"{op}: seeds and pos are required for target_probs verification")
@@ -685,36 +695,13 @@ def dspark_rejection_sample(
 
     inps = [draft_token_ids, target_probs, seeds, pos]
     if draft_probs is not None:
-        if (
-            not isinstance(draft_probs, torch.Tensor)
-            or not draft_probs.is_cuda
-            or draft_probs.device != dev
-            or draft_probs.ndim != 3
-            or draft_probs.dtype not in (torch.bfloat16, torch.float32)
-            or draft_probs.stride(2) != 1
-            or draft_probs.shape != (b, k_max, v)
-        ):
-            raise ValueError(
-                f"{op}: draft_probs must be 3D CUDA bf16/fp32 ({b}, {k_max}, {v}) with stride(2)==1"
-            )
+        _validate_3d_bf16_f32(op, "draft_probs", draft_probs, dev, b, (k_max,), expected_v=v)
         draft_probs_arg, has_draft_probs = draft_probs, 1
         inps.append(draft_probs)
     else:
         draft_probs_arg, has_draft_probs = _dummy(torch.float32, (1, 1, 1), dev), 0
 
-    if uniform_rand is not None:
-        if (
-            not isinstance(uniform_rand, torch.Tensor)
-            or not uniform_rand.is_cuda
-            or uniform_rand.device != dev
-            or uniform_rand.dtype != torch.float32
-            or uniform_rand.shape != (b, k_max)
-        ):
-            raise ValueError(f"{op}: uniform_rand must be CUDA float32 ({b}, {k_max})")
-        u_arg, has_u = uniform_rand, 1
-        inps.append(uniform_rand)
-    else:
-        u_arg, has_u = _dummy(torch.float32, (1, 1), dev), 0
+    u_arg, has_u = _validate_uniform_rand(op, uniform_rand, dev, b, k_max, inps)
 
     if bonus_token_ids is not None:
         inps.append(bonus_token_ids)

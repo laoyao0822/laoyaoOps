@@ -326,8 +326,11 @@ def dspark_rejection_sample_ref(
     pos: Optional[torch.Tensor] = None,
     uniform_rand: Optional[torch.Tensor] = None,
     apply_temperature: bool = True,
+    method: str = "strict",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure PyTorch ground-truth reference for `dspark_rejection_sample` (greedy, logits, probs)."""
+    if not isinstance(method, str) or method not in ("strict", "block"):
+        raise ValueError(f"dspark_rejection_sample_ref: method must be 'strict' or 'block', got {method!r}")
     b, k_max = draft_token_ids.shape
     dev = draft_token_ids.device
     out_tok = torch.full((b, k_max + 1), -1, dtype=torch.int32, device=dev)
@@ -337,6 +340,8 @@ def dspark_rejection_sample_ref(
 
     # Mode 1: Greedy token-ID mode
     if target_token_ids is not None:
+        if method != "strict":
+            raise ValueError(f"dspark_rejection_sample_ref: method={method!r} is only supported with target_logits")
         for bi in range(b):
             kb = k_max if num_draft_tokens is None else int(num_draft_tokens[bi].item())
             kb = max(0, min(kb, k_max))
@@ -362,6 +367,18 @@ def dspark_rejection_sample_ref(
             out_acc[bi] = accepted
         return out_tok, out_acc
 
+    def _accept_u(bi: int, step: int, seed_val: int, pos0: int) -> float:
+        if uniform_rand is not None:
+            return float(uniform_rand[bi, step].item())
+        return float(
+            murmur3_uniform32_ref(
+                torch.tensor(seed_val, dtype=torch.int64, device=dev),
+                torch.tensor(pos0 + step, dtype=torch.int64, device=dev),
+                torch.tensor(0, dtype=torch.int64, device=dev),
+                domain=_ACCEPT_DOMAIN,
+            ).item()
+        )
+
     # Mode 2: Logits mode
     if target_logits is not None:
         if top_k is not None or top_p is not None:
@@ -375,6 +392,12 @@ def dspark_rejection_sample_ref(
         offsets = torch.arange(v, dtype=torch.int64, device=dev)
         neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=dev)
 
+        def _prep_logits_row(row_1d: torch.Tensor, do_div: bool, temp: float) -> torch.Tensor:
+            r = torch.where(torch.isnan(row_1d.float()), neg_inf, row_1d.float())
+            if do_div:
+                r = torch.where(torch.isnan(r / temp), neg_inf, r / temp)
+            return r
+
         for bi in range(b):
             kb = k_max if num_draft_tokens is None else int(num_draft_tokens[bi].item())
             kb = max(0, min(kb, k_max))
@@ -387,58 +410,117 @@ def dspark_rejection_sample_ref(
             accepted = 0
             rej_t_lse = float("-inf")
             rej_d_lse = float("-inf")
+            rej_log_p_tau = 0.0
             rejected_greedy_tok = 0
 
-            for k in range(kb):
-                d = int(draft_token_ids[bi, k].item())
-                t_row = target_logits[bi, k].float()
-                t_row = torch.where(torch.isnan(t_row), neg_inf, t_row)
-                if is_greedy:
-                    t_arg = _nan_safe_argmax_1d(t_row)
-                    if d >= 0 and d == t_arg:
-                        out_tok[bi, k] = d
-                        accepted = k + 1
-                    else:
-                        rejected_greedy_tok = t_arg
-                        break
-                else:
+            if method == "block" and not is_greedy:
+                # Joint-prefix block verification (Sun et al., 2024, arXiv:2403.10444)
+                t_rows: list[torch.Tensor] = []
+                d_rows: list[Optional[torch.Tensor]] = []
+                t_lses: list[float] = []
+                d_lses: list[float] = []
+                cum_log_p: list[float] = []
+                valid_k = 0
+                for k in range(kb):
+                    d = int(draft_token_ids[bi, k].item())
                     if d < 0 or d >= v:
                         break
-                    if do_div:
-                        t_row = torch.where(torch.isnan(t_row / temp), neg_inf, t_row / temp)
+                    valid_k = k + 1
+                    t_row = _prep_logits_row(target_logits[bi, k], do_div, temp)
                     t_lse = _logsumexp_nan_safe(t_row)
-                    log_p = _safe_log_prob_scalar(float(t_row[d].item()), t_lse)
+                    t_lp = _safe_log_prob_scalar(float(t_row[d].item()), t_lse)
 
                     if draft_logits is not None:
-                        d_row = draft_logits[bi, k].float()
-                        d_row = torch.where(torch.isnan(d_row), neg_inf, d_row)
-                        if do_div:
-                            d_row = torch.where(torch.isnan(d_row / temp), neg_inf, d_row / temp)
+                        d_row = _prep_logits_row(draft_logits[bi, k], do_div, temp)
                         d_lse = _logsumexp_nan_safe(d_row)
-                        log_q = _safe_log_prob_scalar(float(d_row[d].item()), d_lse)
+                        d_lp = _safe_log_prob_scalar(float(d_row[d].item()), d_lse)
                     else:
-                        d_lse = 0.0
-                        log_q = 0.0
+                        d_row, d_lse, d_lp = None, 0.0, 0.0
 
-                    if uniform_rand is not None:
-                        u_acc = float(uniform_rand[bi, k].item())
+                    prev_lp = cum_log_p[-1] if cum_log_p else 0.0
+                    if not (prev_lp > float("-inf")) or not (t_lp > float("-inf")):
+                        cur_lp = float("-inf")
+                    elif not (d_lp > float("-inf")):
+                        cur_lp = 0.0
                     else:
-                        u_acc = float(
-                            murmur3_uniform32_ref(
-                                torch.tensor(seed_val, dtype=torch.int64, device=dev),
-                                torch.tensor(pos0 + k, dtype=torch.int64, device=dev),
-                                torch.tensor(0, dtype=torch.int64, device=dev),
-                                domain=_ACCEPT_DOMAIN,
-                            ).item()
-                        )
-                    acc_k = (log_p > float("-inf")) if u_acc <= 0.0 else (log_p > math.log(u_acc) + log_q)
-                    if acc_k:
-                        out_tok[bi, k] = d
-                        accepted = k + 1
+                        cur_lp = min(prev_lp + (t_lp - d_lp), 0.0)
+                    t_rows.append(t_row)
+                    d_rows.append(d_row)
+                    t_lses.append(t_lse)
+                    d_lses.append(d_lse)
+                    cum_log_p.append(cur_lp)
+
+                for i in range(valid_k):
+                    p_next = math.exp(cum_log_p[i]) if cum_log_p[i] > float("-inf") else 0.0
+                    if i + 1 < valid_k:
+                        if draft_logits is not None:
+                            if p_next > 0.0 and t_lses[i + 1] > float("-inf"):
+                                mb = torch.exp(_safe_log_prob_vec(t_rows[i + 1], t_lses[i + 1]))
+                                d_row_next = d_rows[i + 1]
+                                assert d_row_next is not None
+                                ms = torch.exp(_safe_log_prob_vec(d_row_next, d_lses[i + 1]))
+                                res_mass = float(torch.clamp(p_next * mb - ms, min=0.0).sum().item())
+                            else:
+                                res_mass = 0.0
+                        else:
+                            if p_next > 0.0 and t_lses[i + 1] > float("-inf"):
+                                d_next = int(draft_token_ids[bi, i + 1].item())
+                                t_lp_next = _safe_log_prob_scalar(
+                                    float(t_rows[i + 1][d_next].item()), t_lses[i + 1]
+                                )
+                                m_b_next = math.exp(t_lp_next) if t_lp_next > float("-inf") else 0.0
+                                res_mass = p_next * max(1.0 - m_b_next, 0.0)
+                            else:
+                                res_mass = 0.0
+                        denom = res_mass + (1.0 - p_next)
+                        h = (res_mass / denom) if denom > 0.0 else 1.0
                     else:
-                        rej_t_lse = t_lse
-                        rej_d_lse = d_lse
-                        break
+                        h = p_next
+
+                    if h > 0.0 and _accept_u(bi, i, seed_val, pos0) <= h:
+                        accepted = i + 1
+
+                for k in range(accepted):
+                    out_tok[bi, k] = int(draft_token_ids[bi, k].item())
+                if accepted < valid_k:
+                    rej_t_lse = t_lses[accepted]
+                    rej_d_lse = d_lses[accepted]
+                    rej_log_p_tau = cum_log_p[accepted - 1] if accepted > 0 else 0.0
+            else:
+                for k in range(kb):
+                    d = int(draft_token_ids[bi, k].item())
+                    if is_greedy:
+                        t_row = _prep_logits_row(target_logits[bi, k], False, temp)
+                        t_arg = _nan_safe_argmax_1d(t_row)
+                        if d >= 0 and d == t_arg:
+                            out_tok[bi, k] = d
+                            accepted = k + 1
+                        else:
+                            rejected_greedy_tok = t_arg
+                            break
+                    else:
+                        if d < 0 or d >= v:
+                            break
+                        t_row = _prep_logits_row(target_logits[bi, k], do_div, temp)
+                        t_lse = _logsumexp_nan_safe(t_row)
+                        log_p = _safe_log_prob_scalar(float(t_row[d].item()), t_lse)
+
+                        if draft_logits is not None:
+                            d_row = _prep_logits_row(draft_logits[bi, k], do_div, temp)
+                            d_lse = _logsumexp_nan_safe(d_row)
+                            log_q = _safe_log_prob_scalar(float(d_row[d].item()), d_lse)
+                        else:
+                            d_lse, log_q = 0.0, 0.0
+
+                        u_acc = _accept_u(bi, k, seed_val, pos0)
+                        acc_k = (log_p > float("-inf")) if u_acc <= 0.0 else (log_p > math.log(u_acc) + log_q)
+                        if acc_k:
+                            out_tok[bi, k] = d
+                            accepted = k + 1
+                        else:
+                            rej_t_lse = t_lse
+                            rej_d_lse = d_lse
+                            break
 
             out_acc[bi] = accepted
             is_bonus = accepted == kb
@@ -447,21 +529,22 @@ def dspark_rejection_sample_ref(
             elif is_greedy and not is_bonus:
                 out_tok[bi, accepted] = rejected_greedy_tok
             else:
-                t_row = target_logits[bi, accepted].float()
-                t_row = torch.where(torch.isnan(t_row), neg_inf, t_row)
+                t_row = _prep_logits_row(target_logits[bi, accepted], (not is_greedy) and do_div, temp)
                 if is_greedy:
                     out_tok[bi, accepted] = _nan_safe_argmax_1d(t_row)
                 else:
-                    if do_div:
-                        t_row = torch.where(torch.isnan(t_row / temp), neg_inf, t_row / temp)
                     rej_d = -1 if is_bonus else int(draft_token_ids[bi, accepted].item())
                     if (not is_bonus) and (0 <= rej_d < v):
                         if draft_logits is not None:
-                            d_row = draft_logits[bi, accepted].float()
-                            d_row = torch.where(torch.isnan(d_row), neg_inf, d_row)
-                            if do_div:
-                                d_row = torch.where(torch.isnan(d_row / temp), neg_inf, d_row / temp)
+                            d_row = _prep_logits_row(draft_logits[bi, accepted], do_div, temp)
                             log_p = _safe_log_prob_vec(t_row, rej_t_lse)
+                            if method == "block":
+                                if rej_log_p_tau > float("-inf"):
+                                    log_p = torch.where(
+                                        log_p > float("-inf"), log_p + rej_log_p_tau, neg_inf
+                                    )
+                                else:
+                                    log_p = torch.full_like(log_p, float("-inf"))
                             log_q = _safe_log_prob_vec(d_row, rej_d_lse)
                             ratio = torch.exp(torch.clamp(log_q - log_p, max=0.0))
                             both_valid = (log_p > float("-inf")) & (log_q > float("-inf"))
@@ -491,6 +574,8 @@ def dspark_rejection_sample_ref(
 
     # Mode 3: Probability mode
     assert target_probs is not None and seeds is not None and pos is not None
+    if method != "strict":
+        raise ValueError(f"dspark_rejection_sample_ref: method={method!r} is only supported with target_logits")
     v = target_probs.shape[2]
     offsets = torch.arange(v, dtype=torch.int64, device=dev)
     neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=dev)
@@ -513,17 +598,7 @@ def dspark_rejection_sample_ref(
                 qv = 0.0 if (math.isnan(qv) or qv < 0.0) else qv
             else:
                 qv = 1.0
-            if uniform_rand is not None:
-                u_acc = float(uniform_rand[bi, k].item())
-            else:
-                u_acc = float(
-                    murmur3_uniform32_ref(
-                        torch.tensor(seed_val, dtype=torch.int64, device=dev),
-                        torch.tensor(pos0 + k, dtype=torch.int64, device=dev),
-                        torch.tensor(0, dtype=torch.int64, device=dev),
-                        domain=_ACCEPT_DOMAIN,
-                    ).item()
-                )
+            u_acc = _accept_u(bi, k, seed_val, pos0)
             acc_k = (pv > 0.0) if u_acc <= 0.0 else (pv > u_acc * qv)
             if acc_k:
                 out_tok[bi, k] = d

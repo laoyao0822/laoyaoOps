@@ -26,38 +26,72 @@ def _align256(n: int) -> int:
     return (n + 255) & ~255
 
 
+def _compute_split_v(num_rows: int, vocab_size: int) -> int:
+    if num_rows <= 0 or num_rows > 512 or vocab_size < 2048:
+        return 1
+    return max(1, min(80, 1024 // num_rows, vocab_size // 2048))
+
+
 def dspark_rejection_logits_workspace_bytes(
     batch_size: int,
     k_max: int,
     vocab_size: int,
     has_draft_logits: bool,
+    *,
+    has_mask: bool = False,
+    is_block: bool = False,
+    has_bonus: bool = False,
+    has_temperatures: bool = True,
 ) -> int:
     """Exact workspace byte requirement matching `dspark_sampling.cu` `RunDsparkRejectionLogits`."""
     if batch_size <= 0:
         return 0
 
-    splits1 = 1
-    bk_eff = batch_size * k_max * (2 if has_draft_logits else 1)
-    if k_max > 0 and bk_eff <= 512 and vocab_size >= 2048:
-        s = min(80, 1024 // bk_eff, vocab_size // 2048)
-        splits1 = max(1, s)
+    pure_greedy = not has_temperatures
+    eff_mask = (not pure_greedy) and has_mask
+    block_stoch = (not pure_greedy) and is_block
 
-    splits3 = 1
-    if batch_size <= 512 and vocab_size >= 2048:
-        s = min(80, 1024 // batch_size, vocab_size // 2048)
-        splits3 = max(1, s)
+    splits1 = (
+        _compute_split_v(batch_size * k_max * (2 if has_draft_logits else 1), vocab_size)
+        if (not eff_mask and k_max > 0)
+        else 1
+    )
+    splits2b = (
+        _compute_split_v(batch_size * (k_max - 1), vocab_size)
+        if (block_stoch and has_draft_logits and k_max > 1)
+        else 1
+    )
+    splits3 = _compute_split_v(batch_size, vocab_size)
 
     off = 0
     if k_max > 0:
-        n_bk_s = batch_size * k_max * splits1
+        n_bk = batch_size * k_max
+        n_bk_s = n_bk * splits1
         off += _align256(n_bk_s * 8)  # ws_argmax (uint64)
-        off += _align256(n_bk_s * 4)  # ws_t_max (f32)
-        off += _align256(n_bk_s * 4)  # ws_t_sum (f32)
-        if has_draft_logits:
-            off += _align256(n_bk_s * 4)  # ws_d_max (f32)
-            off += _align256(n_bk_s * 4)  # ws_d_sum (f32)
+        if eff_mask:
+            off += _align256(n_bk * 4)  # ws_t_thresh (uint32)
+            off += _align256(n_bk * 4)  # ws_t_lse (f32)
+            if has_draft_logits:
+                off += _align256(n_bk * 4)  # ws_d_lse (f32)
+        else:
+            off += _align256(n_bk_s * 4)  # ws_t_max (f32)
+            off += _align256(n_bk_s * 4)  # ws_t_sum (f32)
+            if has_draft_logits:
+                off += _align256(n_bk_s * 4)  # ws_d_max (f32)
+                off += _align256(n_bk_s * 4)  # ws_d_sum (f32)
+        if block_stoch and has_draft_logits:
+            if not eff_mask:
+                off += _align256(n_bk * 4)  # ws_t_lse (f32)
+                off += _align256(n_bk * 4)  # ws_d_lse (f32)
+            off += _align256(n_bk * 4)  # ws_cum_log_p (f32)
+            if k_max > 1:
+                off += _align256(n_bk * splits2b * 4)  # ws_res_mass (f32)
     off += _align256(batch_size * 4)  # ws_rej_t_lse (f32)
     off += _align256(batch_size * 4)  # ws_rej_d_lse (f32)
+    if block_stoch:
+        off += _align256(batch_size * 4)  # ws_rej_log_p_tau (f32)
+    if eff_mask and not has_bonus:
+        off += _align256(batch_size * 4)  # ws_bonus_thresh (uint32)
     if splits3 > 1:
         off += _align256(batch_size * splits3 * 8)  # ws_s3_partials (uint64)
     return off
@@ -70,13 +104,8 @@ def dspark_rejection_probs_workspace_bytes(
     """Exact workspace byte requirement matching `dspark_sampling.cu` `RunDsparkRejectionProbs`."""
     if batch_size <= 0:
         return 0
-    splits = 1
-    if batch_size <= 512 and vocab_size >= 2048:
-        s = min(80, 1024 // batch_size, vocab_size // 2048)
-        splits = max(1, s)
-    if splits <= 1:
-        return 0
-    return _align256(batch_size * splits * 8)
+    splits = _compute_split_v(batch_size, vocab_size)
+    return _align256(batch_size * splits * 8) if splits > 1 else 0
 
 
 def get_dspark_sampling_aot_specs() -> list[CudaAotSpec]:
@@ -122,7 +151,8 @@ def get_dspark_sampling_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_DSPARK_OP=3",),
             description=(
                 "Blackwell SM100/SM103 DSpark logits-based speculative rejection sampler "
-                "(zero probability materialization, PDL online-softmax + Murmur3 Gumbel residual, "
+                "(zero masked-logit/prob materialization, fused 1-pass BF16 top-k/top-p threshold+LSE, "
+                "strict Leviathan & Sun et al. block verification, Murmur3 Gumbel residual, "
                 "mixed greedy/stochastic, BF16/FP32 target & optional draft)"
             ),
         ),
