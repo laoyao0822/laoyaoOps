@@ -313,6 +313,212 @@ def test_fp32_low16_collision_refinement(v: int) -> None:
         _assert_masked_logits_exact(got, ref, f"fp32-low16 V={v} k={use_k} p={use_p}")
 
 
+@pytest.mark.parametrize("shape", [(16, 4096), (16, 16384), (128, 163840)])
+def test_fp32_degenerate_and_extreme_temp_stress(shape: tuple[int, int]) -> None:
+    """Stress degenerate FP32 distributions (ties, narrow hi16, extreme temps, multi-flush)."""
+    torch.manual_seed(707)
+    dev = torch.device("cuda")
+    b, v = shape
+    x = torch.zeros((b, v), dtype=torch.float32, device=dev)
+
+    # Row 0: all-zero
+    # Row 1: all-equal positive
+    x[1].fill_(1.25)
+    # Row 2: all-equal negative
+    x[2].fill_(-3.5)
+    # Row 3: 2-value tie contiguous half-half (exercises 256-elem uniform-warp fast path)
+    x[3, : v // 2] = 1.0
+    # Row 4: 2-value tie alternating (exercises non-uniform 2-value ties)
+    x[4, 0::2] = 1.0
+    # Row 5: 2-value tie near boundary (top cluster ~0.95 mass)
+    x[5, : max(1, v // 20)] = 2.0
+    # Row 6: narrow dynamic range within 1 hi16 bucket (linear)
+    x[6] = 1.0 + torch.linspace(0.0, 1e-4, v, device=dev)
+    # Row 7: narrow dynamic range within 1 hi16 bucket (random)
+    x[7] = 1.0 + torch.rand(v, device=dev) * 1e-4
+    # Row 8: 1-ULP apart values around 1.0
+    base = torch.full((v,), 1.0, dtype=torch.float32, device=dev)
+    hi = torch.nextafter(base, torch.full_like(base, 2.0))
+    x[8] = torch.where((torch.arange(v, device=dev) % 3) == 0, hi, base)
+    # Row 9: extreme tiny temp -> max_scaled overflows +inf (exact radix fallback)
+    x[9] = torch.randn(v, device=dev) * 2.0 + 5.0
+    # Row 10: extreme huge temp -> span <= 1e-30 underflow (exact radix fallback)
+    x[10] = torch.randn(v, device=dev) * 2.0
+    # Row 11: !use_inv temp boundary (1e-32 -> exact radix fallback)
+    x[11] = torch.randn(v, device=dev) * 1e-32
+    # Row 12: high-entropy N(0, 0.5) (exercises adaptive linear bins + mid-loop flush at V=163840)
+    x[12] = torch.randn(v, device=dev) * 0.5
+    # Row 13: peaked LLM-like logits with rare -inf/NaN mixed in
+    x[13] = torch.randn(v, device=dev) * 2.0 - 2.0
+    x[13, :8] = torch.tensor([14.0, 12.5, 11.2, 10.5, 9.8, 9.0, 8.2, 7.5], device=dev)
+    x[13, 100] = float("-inf")
+    x[13, 200] = float("nan")
+    # Remaining rows: dense N(0, 0.5) to stress multi-flush & gather on Single-CTA (N=128, V=163840)
+    if b > 14:
+        x[14:] = torch.randn((b - 14, v), device=dev) * 0.5
+
+    p = torch.full((b,), 0.95, dtype=torch.float32, device=dev)
+    p[3] = 0.5
+    p[4] = 0.5
+    p[6] = 0.7
+    p[7] = 0.6
+    p[8] = 0.5
+    t = torch.full((b,), 0.7, dtype=torch.float32, device=dev)
+    t[6] = 1e-4
+    t[7] = 1e-4
+    t[8] = 1e-6
+    t[9] = 1e-35
+    t[10] = 1e35
+    t[11] = 1e-32
+    k = torch.full((b,), min(50, v), dtype=torch.int32, device=dev)
+    k[0] = 10
+    k[3] = v // 2
+    k[12] = min(5000, v)
+
+    for use_k, use_p in [(False, True), (True, True), (True, False)]:
+        got = top_k_top_p_mask_logits(
+            x,
+            top_k=k if use_k else None,
+            top_p=p if use_p else None,
+            temperatures=t,
+        )
+        ref = top_k_top_p_mask_logits_ref(
+            x,
+            top_k=k if use_k else None,
+            top_p=p if use_p else None,
+            temperatures=t,
+        )
+        _assert_masked_logits_exact(got, ref, f"fp32-degenerate {shape} k={use_k} p={use_p}")
+
+    # In-place check on all-zero & degenerate mix
+    x_ip = x.clone()
+    ref_p = top_k_top_p_mask_logits_ref(x, top_p=p, temperatures=t)
+    top_k_top_p_mask_logits(x_ip, top_p=p, temperatures=t, out=x_ip)
+    _assert_masked_logits_exact(x_ip, ref_p, f"fp32-degenerate-inplace {shape}")
+
+
+def test_fp32_realistic_decode_n192_v163840() -> None:
+    """Realistic B300 decode shape N=192, V=163840, T=0.7, top_p=0.95 (peaked + mixed + ties)."""
+    torch.manual_seed(808)
+    dev = torch.device("cuda")
+    n, v = 192, 163840
+
+    # Mixed realistic batch: peaked LLM logits, N(0,0.5), N(0,1.0), gauss(2.5), all-zero, 2-val-tie
+    x = torch.randn((n, v), dtype=torch.float32, device=dev) * 2.0 - 2.0
+    peaks = torch.tensor([14.0, 12.5, 11.2, 10.5, 9.8, 9.0, 8.2, 7.5], device=dev)
+    for i in range(140):
+        idx = torch.randint(0, v, (8,), device=dev)
+        x[i, idx] = peaks
+    x[140:160] = torch.randn((20, v), device=dev) * 0.5
+    x[160:176] = torch.randn((16, v), device=dev) * 1.0
+    x[176:184] = torch.randn((8, v), device=dev) * 2.5
+    x[184:188].zero_()
+    x[188:192].zero_()
+    x[188:192, : v // 2] = 1.0
+
+    p = torch.full((n,), 0.95, dtype=torch.float32, device=dev)
+    t = torch.full((n,), 0.7, dtype=torch.float32, device=dev)
+    k = torch.full((n,), 50, dtype=torch.int32, device=dev)
+
+    # Top-P only (out-of-place & in-place)
+    got_p = top_k_top_p_mask_logits(x, top_p=p, temperatures=t)
+    ref_p = top_k_top_p_mask_logits_ref(x, top_p=p, temperatures=t)
+    _assert_masked_logits_exact(got_p, ref_p, "n192-v163840 topp-only")
+
+    x_ip = x.clone()
+    top_k_top_p_mask_logits(x_ip, top_p=p, temperatures=t, out=x_ip)
+    _assert_masked_logits_exact(x_ip, ref_p, "n192-v163840 topp-inplace")
+
+    # Combined Top-K + Top-P
+    got_kp = top_k_top_p_mask_logits(x, top_k=k, top_p=p, temperatures=t)
+    ref_kp = top_k_top_p_mask_logits_ref(x, top_k=k, top_p=p, temperatures=t)
+    _assert_masked_logits_exact(got_kp, ref_kp, "n192-v163840 combined")
+
+    # Top-K only
+    got_k = top_k_top_p_mask_logits(x, top_k=k)
+    ref_k = top_k_top_p_mask_logits_ref(x, top_k=k)
+    _assert_masked_logits_exact(got_k, ref_k, "n192-v163840 topk-only")
+
+
+def test_topk_topp_mask_logits_cuda_graph_decode_replay() -> None:
+    """Standalone CUDA Graph capture + mutated replay covering N=192 V=163840 Split-V & Single-CTA."""
+    torch.manual_seed(909)
+    dev = torch.device("cuda")
+    n_split, v_split = 192, 163840
+    n_single, v_single = 128, 16384
+
+    l_fp32 = torch.randn((n_split, v_split), dtype=torch.float32, device=dev) * 2.0
+    out_fp32 = torch.empty_like(l_fp32)
+    l_bf16 = torch.randn((n_split, v_split), dtype=torch.bfloat16, device=dev) * 2.0
+    out_bf16 = torch.empty_like(l_bf16)
+    l_single_ip = torch.randn((n_single, v_single), dtype=torch.float32, device=dev) * 2.0
+
+    p_split = torch.full((n_split,), 0.95, dtype=torch.float32, device=dev)
+    t_split = torch.full((n_split,), 0.7, dtype=torch.float32, device=dev)
+    k_single = torch.full((n_single,), 50, dtype=torch.int32, device=dev)
+    p_single = torch.full((n_single,), 0.9, dtype=torch.float32, device=dev)
+    t_single = torch.full((n_single,), 0.8, dtype=torch.float32, device=dev)
+
+    # Warmup
+    top_k_top_p_mask_logits(l_fp32, top_p=p_split, temperatures=t_split, out=out_fp32)
+    top_k_top_p_mask_logits(l_bf16, top_p=p_split, temperatures=t_split, out=out_bf16)
+    tmp_single_ip = l_single_ip.clone()
+    top_k_top_p_mask_logits(
+        tmp_single_ip, top_k=k_single, top_p=p_single, temperatures=t_single, out=tmp_single_ip
+    )
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        top_k_top_p_mask_logits(l_fp32, top_p=p_split, temperatures=t_split, out=out_fp32)
+        top_k_top_p_mask_logits(l_bf16, top_p=p_split, temperatures=t_split, out=out_bf16)
+        top_k_top_p_mask_logits(
+            l_single_ip, top_k=k_single, top_p=p_single, temperatures=t_single, out=l_single_ip
+        )
+    torch.cuda.synchronize()
+
+    # Replay 0: all-zero degenerate -> Replay 1: N(0, 0.5) high-entropy -> Replay 2: peaked
+    for step in range(3):
+        if step == 0:
+            new_fp32 = torch.zeros_like(l_fp32)
+            new_bf16 = torch.zeros_like(l_bf16)
+            new_single = torch.zeros_like(l_single_ip)
+        elif step == 1:
+            new_fp32 = torch.randn_like(l_fp32) * 0.5
+            new_bf16 = torch.randn_like(l_bf16) * 0.5
+            new_single = torch.randn_like(l_single_ip) * 0.5
+        else:
+            new_fp32 = torch.randn_like(l_fp32) * 2.5
+            new_bf16 = torch.randn_like(l_bf16) * 2.5
+            new_single = torch.randn_like(l_single_ip) * 2.5
+
+        l_fp32.copy_(new_fp32)
+        l_bf16.copy_(new_bf16)
+        l_single_ip.copy_(new_single)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        _assert_masked_logits_exact(
+            out_fp32,
+            top_k_top_p_mask_logits_ref(new_fp32, top_p=p_split, temperatures=t_split),
+            f"decode-graph fp32 step={step}",
+        )
+        _assert_masked_logits_exact(
+            out_bf16,
+            top_k_top_p_mask_logits_ref(new_bf16, top_p=p_split, temperatures=t_split),
+            f"decode-graph bf16 step={step}",
+        )
+        _assert_masked_logits_exact(
+            l_single_ip,
+            top_k_top_p_mask_logits_ref(
+                new_single, top_k=k_single, top_p=p_single, temperatures=t_single
+            ),
+            f"decode-graph single-ip step={step}",
+        )
+
+    assert "cutlass" not in sys.modules, "Runtime top_k_top_p_mask_logits must not import cutlass!"
+
+
 def test_parity_vs_vllm_apply_top_k_top_p_pytorch() -> None:
     """Verify exact match vs vLLM `apply_top_k_top_p_pytorch` on non-tied FP32 & tied checks."""
     torch.manual_seed(404)
@@ -715,7 +921,8 @@ def test_cuda_graph_capture_and_replay_zero_cutlass() -> None:
     # Warmup
     top_k_top_p_mask_logits(l_bf16, top_k=top_k, top_p=top_p, temperatures=temps, out=out_bf16)
     top_k_top_p_mask_logits(l_fp32, top_k=top_k, top_p=top_p, temperatures=temps, out=out_fp32)
-    top_k_top_p_mask_logits(l_ip.clone(), top_k=k_ip, top_p=p_ip, out=l_ip.clone())
+    tmp_ip = l_ip.clone()
+    top_k_top_p_mask_logits(tmp_ip, top_k=k_ip, top_p=p_ip, out=tmp_ip)
     dspark_rejection_sample(
         draft_ids,
         num_draft_tokens=num_draft,
