@@ -513,6 +513,61 @@ def test_cuda_graph_capture_and_replay(head_dim: int) -> None:
         _assert_close(g_outv[:q_active], eo, g_lsev[:q_active], el, f"CUDAGraph varlen D={head_dim} q={q_active} kv={new_len}")
 
 
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_bm64_persistent_multiwave_and_edge_paths(head_dim: int) -> None:
+    """Exercise multi-wave persistent BM=64 cross-item parity, boundary/neg-bt/non-direct TMA & cp.async."""
+    torch.manual_seed(4500 + head_dim)
+    dev = torch.device("cuda")
+    # Exceed single-wave persistent cap (592 for D=64, 296 for D=128) so CTAs loop >= 2 items
+    b_size = 64
+    h_kv = 16 if head_dim == 64 else 8
+    h_q = h_kv * 6
+    q_len = 7
+
+    # 1. Heterogeneous multi-wave persistent loop: mixes seq_len=0, partial/odd tiles, and full tiles
+    pattern = [0, 1, 17, 64, 65, 130, 256, 321]
+    seq_list = [pattern[i % len(pattern)] for i in range(b_size)]
+    sl = torch.tensor(seq_list, dtype=torch.int32, device=dev)
+    max_seq = max(seq_list)
+
+    for ps in (64, 16):
+        max_blocks = (max_seq + ps - 1) // ps
+        num_blocks = 1 + b_size * max_blocks
+        kv = _make_unified_kv_cache(num_blocks, ps, h_kv, head_dim, dev)
+        # Poison block 0 with NaNs; valid requests only reference blocks [1..num_blocks-1]
+        perm = torch.randperm(num_blocks - 1, dtype=torch.int32, device=dev) + 1
+        bt = perm.view(b_size, max_blocks).contiguous()
+        q = torch.randn((b_size, q_len, h_q, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+
+        out, lse = paged_gqa_fwd(q, kv, block_table=bt, seq_lens=sl, causal=True, return_lse=True)
+        # Validate representative subset covering every seq_len bucket (including 0, 1, 17, 64, 65, 130, 256, 321)
+        idx_check = list(range(len(pattern))) + [b_size - 1 - k for k in range(len(pattern))]
+        q_sub = q[idx_check]
+        bt_sub = bt[idx_check]
+        sl_sub = sl[idx_check]
+        eo, el = paged_gqa_fwd_ref(q_sub, kv, block_table=bt_sub, seq_lens=sl_sub, causal=True, return_lse=True)
+        _assert_close(out[idx_check], eo, lse[idx_check], el, f"BM64 persistent D={head_dim} P={ps}")
+
+    # 2. Negative block_table entry + sm_scale=0.0 + non-direct TMA (P=128 > tma_rows=64) + cp.async (P=7)
+    for ps in (16, 128, 7):
+        b_small, q_small = 4, 5
+        sl_s = torch.tensor([0, ps + 3, 2 * ps + 5, 130], dtype=torch.int32, device=dev)
+        mb_s = (int(sl_s.max().item()) + ps - 1) // ps
+        kv_s = _make_unified_kv_cache(1 + b_small * mb_s, ps, 2, head_dim, dev)
+        bt_s = (torch.arange(b_small * mb_s, dtype=torch.int32, device=dev) + 1).view(b_small, mb_s).contiguous()
+        if ps == 16 and mb_s >= 3:
+            bt_s[3, 1] = -1  # negative entry inside active span -> exercises slow TMA path
+        q_s = torch.randn((b_small, q_small, 12, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+        scale = 0.0 if ps == 16 else None
+        out_s, lse_s = paged_gqa_fwd(
+            q_s, kv_s, block_table=bt_s, seq_lens=sl_s, sm_scale=scale, causal=True, return_lse=True,
+        )
+        eo_s, el_s = paged_gqa_fwd_ref(
+            q_s, kv_s, block_table=bt_s, seq_lens=sl_s, sm_scale=scale, causal=True, return_lse=True,
+        )
+        _assert_close(out_s, eo_s, lse_s, el_s, f"BM64 edge D={head_dim} P={ps} scale={scale}")
+
+
 def test_fail_fast_contracts_and_no_cutlass_import() -> None:
     """Verify strict Fail-Fast ValueErrors on invalid contracts and zero cutlass runtime import."""
     dev = torch.device("cuda")

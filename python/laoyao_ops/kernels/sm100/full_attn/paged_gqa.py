@@ -23,7 +23,8 @@ __all__ = [
 ]
 
 _CU_PATH = Path(__file__).resolve().with_name("paged_gqa.cu")
-_BM = 128
+_BM64 = 64
+_BM128 = 128
 _BN = 64
 _MAX_SPLITS = 64
 _VARLEN_HDR_BYTES = 16
@@ -41,7 +42,7 @@ def paged_gqa_workspace_bytes(
     num_q_heads: int,
     num_kv_heads: int,
     head_dim: int,
-    bm: int = _BM,
+    bm: int = _BM128,
     num_splits: int = 1,
     is_varlen: bool = False,
 ) -> int:
@@ -84,32 +85,24 @@ def paged_gqa_launch_config(
     over-split into empty CTAs when `max_blocks * page_size >> sliding_window`.
     """
     if batch_size <= 0 or total_tokens <= 0:
-        return _BM, 1, 0
+        return _BM64, 1, 0
 
-    bm = _BM
     gqa = num_q_heads // num_kv_heads
-
     if not is_varlen:
         m_req = q_len * gqa
-        num_m_tiles = (m_req + bm - 1) // bm
-        base_ctas = batch_size * num_kv_heads * num_m_tiles
-        q_per_cta = min(q_len, (bm + gqa - 1) // gqa + 1)
+        bm = _BM64 if m_req <= _BM64 else _BM128
+        est_q = q_len
+        base_ctas = batch_size * num_kv_heads * ((m_req + bm - 1) // bm)
     else:
-        est_m_tiles = max(batch_size, (total_tokens * gqa + bm - 1) // bm)
-        base_ctas = est_m_tiles * num_kv_heads
-        est_q = (
-            max_q_len
-            if (max_q_len is not None and max_q_len > 0)
-            else max(1, (total_tokens + batch_size - 1) // batch_size)
-        )
-        q_per_cta = min(est_q, (bm + gqa - 1) // gqa + 1)
+        has_max_q = max_q_len is not None and max_q_len > 0
+        est_q = max_q_len if has_max_q else max(1, (total_tokens + batch_size - 1) // batch_size)
+        bm = _BM64 if (has_max_q and max_q_len * gqa <= _BM64) else _BM128
+        base_ctas = max(batch_size, (total_tokens * gqa + bm - 1) // bm) * num_kv_heads
+    q_per_cta = min(est_q, (bm + gqa - 1) // gqa + 1)
 
     max_possible_kv = max_blocks * page_size
     if sliding_window is not None and sliding_window > 0:
-        if causal:
-            win_span = sliding_window + max(0, q_per_cta - 1)
-        else:
-            win_span = 2 * sliding_window - 1 + max(0, q_per_cta - 1)
+        win_span = (sliding_window if causal else 2 * sliding_window - 1) + max(0, q_per_cta - 1)
         eff_kv = min(max_possible_kv, win_span)
     else:
         eff_kv = max_possible_kv
@@ -117,11 +110,15 @@ def paged_gqa_launch_config(
     k_tiles = (eff_kv + _BN - 1) // _BN
     num_splits = 1
 
-    # D=64 runs 2 CTAs/SM (target 2*sm_count CTAs); D=128 runs 1 CTA/SM (target sm_count CTAs).
-    target_ctas = (sm_count * 2) if head_dim == 64 else sm_count
-    if base_ctas < target_ctas and k_tiles >= 2:
-        max_wave_splits = max(1, target_ctas // max(1, base_ctas))
-        min_tiles_per_split = 1 if base_ctas <= max(1, sm_count // 4) else 4
+    # Split-KV occupancy targets & minimum work per split:
+    #   D=64,  BM=64  -> 4 CTAs/SM (128 TMEM cols, 49 KiB SMEM)
+    #   D=64,  BM=128 -> 2 CTAs/SM (256 TMEM cols, 99 KiB SMEM)
+    #   D=128         -> split up to 1 CTA/SM (splitting above sm_count costs more in
+    #                    FP32 D=128 partial_o + combine traffic than it gains in wave fill)
+    split_target = sm_count * (4 if bm == _BM64 else 2) if head_dim == 64 else sm_count
+    if base_ctas < split_target and k_tiles >= 2:
+        max_wave_splits = max(1, split_target // max(1, base_ctas))
+        min_tiles_per_split = 2 if base_ctas <= 8 else 4
         max_by_work = max(1, k_tiles // min_tiles_per_split)
         max_useful = min(_MAX_SPLITS, k_tiles, max_wave_splits, max_by_work)
         if max_useful > 1:
@@ -152,8 +149,9 @@ def get_paged_gqa_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_PAGED_GQA_HEAD_DIM=64",),
             description=(
                 "Blackwell SM100/SM103 Paged GQA & Sliding-Window Attention Forward "
-                "(BF16, head_dim=64: warp-specialized tcgen05.mma M=128 2-CTA/SM 256-col TMEM, "
-                "5-stage SW128 async KV pipeline, double-buffered S/P, window-aware Split-KV + PDL)"
+                "(BF16, head_dim=64: dual tcgen05.mma M=64 zero-bubble persistent 4-CTA/SM "
+                "128-col TMEM + M=128 2-CTA/SM 256-col TMEM, SW128 4D TMA with L2::evict_first, "
+                "window-aware Split-KV + PDL)"
             ),
         ),
         CudaAotSpec(
@@ -163,8 +161,9 @@ def get_paged_gqa_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_PAGED_GQA_HEAD_DIM=128",),
             description=(
                 "Blackwell SM100/SM103 Paged GQA & Sliding-Window Attention Forward "
-                "(BF16, head_dim=128: warp-specialized tcgen05.mma M=128 1-CTA/SM 512-col TMEM, "
-                "5-stage SW128 async KV pipeline, double-buffered S/P, window-aware Split-KV + PDL)"
+                "(BF16, head_dim=128: dual tcgen05.mma M=64 zero-bubble persistent 2-CTA/SM "
+                "256-col TMEM + M=128 1-CTA/SM 512-col TMEM, SW128 4D TMA with L2::evict_first, "
+                "window-aware Split-KV + PDL)"
             ),
         ),
     ]
