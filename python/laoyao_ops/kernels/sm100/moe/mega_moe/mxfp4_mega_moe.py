@@ -27,7 +27,6 @@ _SPLIT_K_MAX_W1 = 128
 _SPLIT_K_MAX_TASKS1 = 256
 _SPLIT_K_MAX_W2 = 128
 _SPLIT_K_MAX_TASKS2 = 256
-_INFO_DEPTH = 6
 _INFO_DEPTH_2SM = 2
 MAX_EP_SIZE = 8
 
@@ -35,7 +34,7 @@ MAX_EP_SIZE = 8
 def _compute_act_ring_blocks(hidden_size: int, inter_size: int, block_n: int) -> int:
     b1 = inter_size // 128
     b2 = ((hidden_size // 128) + 1) // 2
-    target = 64 if block_n == 64 else (32 if block_n == 240 else 48)
+    target = 32 if block_n == 240 else 48
     warmup_fc1 = (b1 + b2 - 1) // b2 + 1
     min_safe = (96 * (warmup_fc1 + 1) + b1 - 1) // b1 + (_INFO_DEPTH_2SM * 96 + b1 + b2 - 1) // (b1 + b2) + 8
     return target if target >= min_safe else min_safe
@@ -105,10 +104,12 @@ def _workspace_bytes_for_block_n(
     h_tiles = hidden_size // 128
 
     if block_n >= 64:
+        wide_bn = 128 if block_n == 64 else block_n
         act_ring_blocks = _compute_act_ring_blocks(hidden_size, inter_size, block_n)
         counter_words = 7 * act_ring_blocks + 4
-        ring_rows = act_ring_blocks * block_n
-        pool_rows = max_v * block_n
+        ring_rows = act_ring_blocks * wide_bn
+        wide_max_v = (min(slots, num_local_experts) + (slots // wide_bn)) if wide_bn != block_n else 0
+        pool_rows = max(max_v * block_n, wide_max_v * wide_bn)
         off = 0
         off = _align_up_256(off + counter_words * 4)
         off = _align_up_1024(off + act_ring_blocks * act_sf_atoms * sfb_atoms * _ATOM_BYTES)
@@ -122,15 +123,10 @@ def _workspace_bytes_for_block_n(
     fc1_tiles = (inter_size // 64) if fused64 else act_sf_atoms
     act_rows = slots + block_n
     enable_splitk = fused64 and (block_n <= 16)
-    w1_cap = _SPLIT_K_MAX_W1 if enable_splitk else 0
-    t1_cap = _SPLIT_K_MAX_TASKS1 if enable_splitk else 0
-    w2_cap = _SPLIT_K_MAX_W2 if enable_splitk else 0
-    t2_cap = _SPLIT_K_MAX_TASKS2 if enable_splitk else 0
-
-    max_w1 = min(max_v * fc1_tiles, w1_cap)
-    max_w2 = min(max_v * h_tiles, w2_cap)
-    max_sk1_slots = min(max_w1 * _SPLIT_K_MAX_SK, t1_cap)
-    max_sk2_slots = min(max_w2 * _SPLIT_K_MAX_SK, t2_cap)
+    max_w1 = min(max_v * fc1_tiles, _SPLIT_K_MAX_W1) if enable_splitk else 0
+    max_w2 = min(max_v * h_tiles, _SPLIT_K_MAX_W2) if enable_splitk else 0
+    max_sk1_slots = min(max_w1 * _SPLIT_K_MAX_SK, _SPLIT_K_MAX_TASKS1)
+    max_sk2_slots = min(max_w2 * _SPLIT_K_MAX_SK, _SPLIT_K_MAX_TASKS2)
     counter_words = max_v + 2 + max_w1 + max_w2 + 2
 
     off = 0

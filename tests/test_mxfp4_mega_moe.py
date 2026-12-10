@@ -61,6 +61,116 @@ def _make_weights(e_local: int, h: int, inter: int, dev: torch.device, seed: int
     return _make_weights_pair(e_local, h, inter, dev, seed)[0]
 
 
+def _assert_parity(out: torch.Tensor, ref: torch.Tensor, label: str, cos_thr: float = 0.9999, l2_thr: float = 8e-3) -> None:
+    cos = _cos_sim(out, ref)
+    err = _rel_l2(out, ref)
+    assert cos > cos_thr and err < l2_thr, f"{label}: cos={cos:.6f} rel_l2={err:.5f}"
+
+
+def _decode_ref(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    ws: torch.Tensor,
+    std_w: tuple[torch.Tensor, ...],
+    *,
+    expert_offset: int = 0,
+    num_global_experts: int | None = None,
+    activation: str = "situ",
+    beta: float = 4.0,
+    linear_beta: float | None = 25.0,
+    routed_scaling_factor: float = 1.0,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor:
+    kw = dict(
+        topk_weights=ws,
+        expert_offset=expert_offset,
+        activation=activation,
+        beta=beta,
+        linear_beta=linear_beta,
+        combine=True,
+        routed_scaling_factor=routed_scaling_factor,
+        residual=residual,
+    )
+    if num_global_experts is not None:
+        kw["num_global_experts"] = num_global_experts
+    return ops.mxfp4_moe_decode(x, ids, *std_w, **kw)
+
+
+def _sample_from_probs(probs: torch.Tensor, t: int, top_k: int, dev: torch.device, seed: int) -> torch.Tensor:
+    g = torch.Generator(device=dev)
+    g.manual_seed(seed)
+    u = torch.rand((t, probs.numel()), device=dev, generator=g).clamp_(1e-6, 1.0 - 1e-6)
+    log_p = torch.where(probs > 0, torch.log(probs.clamp_min(1e-30)), torch.full_like(probs, -1e9))
+    return (log_p.unsqueeze(0) - torch.log(-torch.log(u))).topk(top_k, dim=-1).indices.to(torch.int32).contiguous()
+
+
+def _sample_zipf_topk(
+    t: int, e_total: int, top_k: int, alpha: float, dev: torch.device, seed: int, tail_hot: bool = False
+) -> torch.Tensor:
+    probs = 1.0 / (torch.arange(1, e_total + 1, dtype=torch.float32, device=dev) ** alpha)
+    if tail_hot:
+        probs = torch.flip(probs, dims=[0])
+    return _sample_from_probs(probs / probs.sum(), t, top_k, dev, seed)
+
+
+def _extreme_hot_ids(t: int, e_local: int, top_k: int, dev: torch.device) -> torch.Tensor:
+    return torch.arange(e_local - top_k, e_local, dtype=torch.int32, device=dev).unsqueeze(0).expand(t, top_k).contiguous()
+
+
+def _run_concurrent_stream_stress(
+    cases: tuple[tuple[int, int], ...],
+    mega_w: tuple[torch.Tensor, ...],
+    symm_buf,
+    dev: torch.device,
+    e_global: int,
+    top_k: int,
+    h: int,
+    *,
+    distributed: bool = False,
+    rank: int = 0,
+    ep: int = 1,
+) -> None:
+    aux_stream = torch.cuda.Stream(device=dev)
+    ga = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+    gb = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+    gc = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
+    cos_thr = 0.9999 if distributed else 0.99999
+
+    for t, bn in cases:
+        x = torch.randn((t, h), dtype=torch.bfloat16, device=dev) * 0.4
+        ids = torch.randint(0, e_global, (t, top_k), dtype=torch.int32, device=dev)
+        ws = torch.softmax(torch.randn((t, top_k), dtype=torch.float32, device=dev), dim=-1)
+        out = torch.empty_like(x)
+        ref = ops.mxfp4_mega_moe(x, ids, ws, *mega_w, symm_buf, block_n_override=bn).clone()
+        torch.cuda.synchronize()
+        if distributed:
+            dist.barrier()
+
+        for _ in range(20):
+            with torch.cuda.stream(aux_stream):
+                torch.mm(ga, gb, out=gc)
+            ops.mxfp4_mega_moe(x, ids, ws, *mega_w, symm_buf, out=out, block_n_override=bn)
+        torch.cuda.synchronize()
+        if distributed:
+            dist.barrier()
+        assert _cos_sim(out, ref) > cos_thr, f"EP={ep} rank={rank} eager concurrent bn={bn} cos={_cos_sim(out, ref):.6f}"
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            ops.mxfp4_mega_moe(x, ids, ws, *mega_w, symm_buf, out=out, block_n_override=bn)
+        torch.cuda.synchronize()
+        if distributed:
+            dist.barrier()
+        for _ in range(20):
+            with torch.cuda.stream(aux_stream):
+                torch.mm(ga, gb, out=gc)
+            g.replay()
+        torch.cuda.synchronize()
+        if distributed:
+            dist.barrier()
+        assert _cos_sim(out, ref) > cos_thr, f"EP={ep} rank={rank} graph concurrent bn={bn} cos={_cos_sim(out, ref):.6f}"
+
+
 def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
     torch.manual_seed(2026)
     dev = torch.device("cuda")
@@ -129,27 +239,18 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
         if is_pad is not None:
             ref_ids[is_pad] = -1
             ref_w[is_pad] = 0.0
-        dec = ops.mxfp4_moe_decode(
+        dec = _decode_ref(
             x,
             ref_ids,
-            dw13_q,
-            dw13_sf,
-            dw2_q,
-            dw2_sf,
-            topk_weights=ref_w,
-            expert_offset=0,
+            ref_w,
+            (dw13_q, dw13_sf, dw2_q, dw2_sf),
             activation=act,
             beta=beta,
             linear_beta=lb,
-            combine=True,
             routed_scaling_factor=scale,
             residual=res,
         )
-        cos_d = _cos_sim(out, dec)
-        err_d = _rel_l2(out, dec)
-        assert cos_d > 0.9999 and err_d < 8e-3, (
-            f"EP1 T={t} act={act} bn={bn}: vs decode cos={cos_d:.6f} rel_l2={err_d:.5f}"
-        )
+        _assert_parity(out, dec, f"EP1 T={t} act={act} bn={bn} vs decode")
 
         # Also cross-check against PyTorch reference
         ref = latent_moe_routed_ref(
@@ -199,9 +300,7 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
 
     # Non-512-multiple H (tests fallback 128B dispatch & 1-stage SF gather)
     h_small = 384
-    (w13_q_s, w13_sf_s, w2_q_s, w2_sf_s), (dw13_q_s, dw13_sf_s, dw2_q_s, dw2_sf_s) = _make_weights_pair(
-        4, h_small, 128, dev, seed=303
-    )
+    mega_w_s, std_w_s = _make_weights_pair(4, h_small, 128, dev, seed=303)
     symm_s = ops.create_mxfp4_mega_moe_buffer(
         None, max_num_tokens=64, hidden_size=h_small, intermediate_size=128, num_local_experts=4, top_k=2, device=dev
     )
@@ -209,39 +308,79 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
     ids_s = torch.randint(0, 4, (32, 2), dtype=torch.int32, device=dev)
     w_s = torch.full((32, 2), 0.5, dtype=torch.float32, device=dev)
     for bn_s in (16, 64):
-        out_s = ops.mxfp4_mega_moe(xs, ids_s, w_s, w13_q_s, w13_sf_s, w2_q_s, w2_sf_s, symm_s, block_n_override=bn_s)
-        dec_s = ops.mxfp4_moe_decode(
-            xs,
-            ids_s,
-            dw13_q_s,
-            dw13_sf_s,
-            dw2_q_s,
-            dw2_sf_s,
-            topk_weights=w_s,
-            expert_offset=0,
-            activation="situ",
-            combine=True,
-        )
-        assert _cos_sim(out_s, dec_s) > 0.9999 and _rel_l2(out_s, dec_s) < 8e-3, f"H=384 bn={bn_s} parity failed"
+        out_s = ops.mxfp4_mega_moe(xs, ids_s, w_s, *mega_w_s, symm_s, block_n_override=bn_s)
+        _assert_parity(out_s, _decode_ref(xs, ids_s, w_s, std_w_s), f"H=384 bn={bn_s}")
 
     # Duplicate expert IDs in a single token (tests cnt > 1 within same expert/v-block!)
     x_dup = torch.randn((4, h), dtype=torch.bfloat16, device=dev) * 0.5
     ids_dup = torch.tensor([[3, 3, 3, 5], [0, 1, 0, 1], [7, 7, 7, 7], [2, -1, 2, -1]], dtype=torch.int32, device=dev)
     w_dup = torch.full((4, top_k), 0.25, dtype=torch.float32, device=dev)
     out_dup = ops.mxfp4_mega_moe(x_dup, ids_dup, w_dup, w13_q, w13_sf, w2_q, w2_sf, symm_buf, block_n_override=16)
-    dec_dup = ops.mxfp4_moe_decode(
-        x_dup,
-        ids_dup,
-        dw13_q,
-        dw13_sf,
-        dw2_q,
-        dw2_sf,
-        topk_weights=w_dup,
-        expert_offset=0,
-        activation="situ",
-        combine=True,
+    _assert_parity(out_dup, _decode_ref(x_dup, ids_dup, w_dup, (dw13_q, dw13_sf, dw2_q, dw2_sf)), "Duplicate topk_ids")
+
+
+def test_mxfp4_mega_moe_ep1_zipf_and_extreme_skew() -> None:
+    """Verify 1-SM and 2-SM adaptive <64,128> / LPT parity under Zipf, extreme-skew, and dynamic graph replay."""
+    torch.manual_seed(2027)
+    dev = torch.device("cuda")
+    e_local, h, inter, top_k = 64, 512, 256, 8
+    mega_w, std_w = _make_weights_pair(e_local, h, inter, dev, seed=707)
+    symm_buf = ops.create_mxfp4_mega_moe_buffer(
+        None,
+        max_num_tokens=640,
+        hidden_size=h,
+        intermediate_size=inter,
+        num_local_experts=e_local,
+        top_k=top_k,
+        device=dev,
     )
-    assert _cos_sim(out_dup, dec_dup) > 0.9999 and _rel_l2(out_dup, dec_dup) < 8e-3, "Duplicate topk_ids parity failed"
+
+    def _check_parity(x: torch.Tensor, ids: torch.Tensor, ws: torch.Tensor, act: str, label: str) -> None:
+        lb = 25.0 if act == "situ" else None
+        out = ops.mxfp4_mega_moe(x, ids, ws, *mega_w, symm_buf, activation=act, linear_beta=lb, block_n_override=0)
+        dec = _decode_ref(x, ids, ws, std_w, activation=act, linear_beta=lb)
+        _assert_parity(out, dec, f"EP1 Zipf {label}")
+
+    # 1. 1-SM LPT (T=48 -> slots=384, bn=16/32) & 2-SM adapt<64,128> (T=224 -> slots/E=28) & 2-SM bn=128/192 (T=640)
+    for t in (48, 224, 640):
+        x = torch.randn((t, h), dtype=torch.bfloat16, device=dev) * 0.4
+        ws = torch.full((t, top_k), 1.0 / top_k, dtype=torch.float32, device=dev)
+        ids_zipf = _sample_zipf_topk(t, e_local, top_k, alpha=1.4, dev=dev, seed=100 + t, tail_hot=True)
+        _check_parity(x, ids_zipf, ws, "situ", f"T={t} zipf_tail_1.4 situ")
+        _check_parity(x, ids_zipf, ws, "silu", f"T={t} zipf_tail_1.4 silu")
+        _check_parity(x, _extreme_hot_ids(t, e_local, top_k, dev), ws, "situ", f"T={t} extreme_hot situ")
+
+    # 2. CUDA Graph replay dynamically flipping adapt<64,128> between uniform (bn=64), zipf (bn=128), and all-miss!
+    t_g = 224
+    xg = torch.randn((t_g, h), dtype=torch.bfloat16, device=dev) * 0.4
+    idsg = torch.randint(0, e_local, (t_g, top_k), dtype=torch.int32, device=dev)
+    wsg = torch.full((t_g, top_k), 1.0 / top_k, dtype=torch.float32, device=dev)
+    resg = torch.randn((t_g, h), dtype=torch.bfloat16, device=dev) * 0.2
+    yg = torch.empty_like(xg)
+
+    ops.mxfp4_mega_moe(xg, idsg, wsg, *mega_w, symm_buf, residual=resg, out=yg, block_n_override=0)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        ops.mxfp4_mega_moe(xg, idsg, wsg, *mega_w, symm_buf, residual=resg, out=yg, block_n_override=0)
+
+    patterns = [
+        ("uniform", torch.randint(0, e_local, (t_g, top_k), dtype=torch.int32, device=dev)),
+        ("zipf_1.5", _sample_zipf_topk(t_g, e_local, top_k, alpha=1.5, dev=dev, seed=888, tail_hot=True)),
+        ("all_miss", torch.full((t_g, top_k), -1, dtype=torch.int32, device=dev)),
+        ("extreme_hot", _extreme_hot_ids(t_g, e_local, top_k, dev)),
+        ("uniform_2", torch.randint(0, e_local, (t_g, top_k), dtype=torch.int32, device=dev)),
+    ]
+    for pname, pat_ids in patterns:
+        xg.normal_(0.0, 0.4)
+        idsg.copy_(pat_ids)
+        g.replay()
+        torch.cuda.synchronize()
+        g_out = yg.clone()
+        if pname == "all_miss":
+            assert torch.equal(g_out, resg), "Graph replay all-miss inside adapt<64,128> must equal residual exactly"
+        else:
+            _assert_parity(g_out, _decode_ref(xg, idsg, wsg, std_w, residual=resg), f"EP1 Graph regime flip {pname}")
 
 
 def test_mxfp4_mega_moe_ep1_cuda_graph_and_multilayer() -> None:
@@ -321,7 +460,7 @@ def test_mxfp4_mega_moe_ep1_concurrent_stream_no_deadlock() -> None:
     torch.manual_seed(909)
     dev = torch.device("cuda")
     e_local, h, inter, top_k = 16, 512, 256, 4
-    w13_q, w13_sf, w2_q, w2_sf = _make_weights(e_local, h, inter, dev, seed=909)
+    mega_w = _make_weights(e_local, h, inter, dev, seed=909)
     symm_buf = ops.create_mxfp4_mega_moe_buffer(
         None,
         max_num_tokens=1500,
@@ -331,38 +470,7 @@ def test_mxfp4_mega_moe_ep1_concurrent_stream_no_deadlock() -> None:
         top_k=top_k,
         device=dev,
     )
-    aux_stream = torch.cuda.Stream(device=dev)
-    ga = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
-    gb = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
-    gc = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
-
-    for t, bn in ((16, 16), (512, 128), (1500, 240)):
-        x = torch.randn((t, h), dtype=torch.bfloat16, device=dev) * 0.4
-        ids = torch.randint(0, e_local, (t, top_k), dtype=torch.int32, device=dev)
-        ws = torch.softmax(torch.randn((t, top_k), dtype=torch.float32, device=dev), dim=-1)
-        out = torch.empty_like(x)
-        ref = ops.mxfp4_mega_moe(x, ids, ws, w13_q, w13_sf, w2_q, w2_sf, symm_buf, block_n_override=bn).clone()
-        torch.cuda.synchronize()
-
-        # Eager concurrent stress (20 iterations)
-        for _ in range(20):
-            with torch.cuda.stream(aux_stream):
-                torch.mm(ga, gb, out=gc)
-            ops.mxfp4_mega_moe(x, ids, ws, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=out, block_n_override=bn)
-        torch.cuda.synchronize()
-        assert _cos_sim(out, ref) > 0.99999, f"EP1 eager concurrent bn={bn} cos={_cos_sim(out, ref):.6f}"
-
-        # CUDA Graph concurrent stress (20 iterations)
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            ops.mxfp4_mega_moe(x, ids, ws, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=out, block_n_override=bn)
-        torch.cuda.synchronize()
-        for _ in range(20):
-            with torch.cuda.stream(aux_stream):
-                torch.mm(ga, gb, out=gc)
-            g.replay()
-        torch.cuda.synchronize()
-        assert _cos_sim(out, ref) > 0.99999, f"EP1 graph concurrent bn={bn} cos={_cos_sim(out, ref):.6f}"
+    _run_concurrent_stream_stress(((16, 16), (512, 128), (1500, 240)), mega_w, symm_buf, dev, e_local, top_k, h)
 
 
 def _run_distributed_parity() -> None:
@@ -374,9 +482,44 @@ def _run_distributed_parity() -> None:
 
     e_local, h, inter, top_k = 16, 512, 256, 4
     e_global = ep * e_local
-    (w13_q, w13_sf, w2_q, w2_sf), (dw13_q, dw13_sf, dw2_q, dw2_sf) = _make_weights_pair(
-        e_local, h, inter, dev, seed=500 + rank
-    )
+    mega_w, std_w = _make_weights_pair(e_local, h, inter, dev, seed=500 + rank)
+
+    def _dist_ref(
+        x: torch.Tensor,
+        ids: torch.Tensor,
+        ws: torch.Tensor,
+        res: torch.Tensor,
+        *,
+        is_pad: torch.Tensor | None = None,
+        activation: str = "situ",
+        linear_beta: float | None = 25.0,
+        scale: float = 1.0,
+    ) -> torch.Tensor:
+        ids_eff, w_eff = ids.clone(), ws.clone()
+        if is_pad is not None:
+            ids_eff[is_pad] = -1
+            w_eff[is_pad] = 0.0
+        x_all = [torch.empty_like(x) for _ in range(ep)]
+        ids_all = [torch.empty_like(ids_eff) for _ in range(ep)]
+        w_all = [torch.empty_like(w_eff) for _ in range(ep)]
+        dist.all_gather(x_all, x)
+        dist.all_gather(ids_all, ids_eff)
+        dist.all_gather(w_all, w_eff)
+        local_partial = _decode_ref(
+            torch.cat(x_all, dim=0),
+            torch.cat(ids_all, dim=0),
+            torch.cat(w_all, dim=0),
+            std_w,
+            expert_offset=rank * e_local,
+            num_global_experts=e_global,
+            activation=activation,
+            beta=4.0,
+            linear_beta=linear_beta,
+            routed_scaling_factor=scale,
+        ).float()
+        dist.all_reduce(local_partial, op=dist.ReduceOp.SUM)
+        t_loc = x.shape[0]
+        return (local_partial[rank * t_loc : (rank + 1) * t_loc] + res.float()).to(torch.bfloat16)
 
     for use_mc in (True, False):
         symm_buf = ops.create_mxfp4_mega_moe_buffer(
@@ -410,79 +553,50 @@ def _run_distributed_parity() -> None:
             res = torch.randn((t_local, h), dtype=torch.bfloat16, device=dev) * 0.2
 
             out = ops.mxfp4_mega_moe(
-                x,
-                topk_ids,
-                topk_w,
-                w13_q,
-                w13_sf,
-                w2_q,
-                w2_sf,
-                symm_buf,
-                is_padding=is_pad,
-                activation=act,
-                beta=4.0,
-                linear_beta=lb,
-                routed_scaling_factor=2.0,
-                residual=res,
-                block_n_override=bn,
+                x, topk_ids, topk_w, *mega_w, symm_buf,
+                is_padding=is_pad, activation=act, beta=4.0, linear_beta=lb,
+                routed_scaling_factor=2.0, residual=res, block_n_override=bn,
             )
+            ref = _dist_ref(x, topk_ids, topk_w, res, is_pad=is_pad, activation=act, linear_beta=lb, scale=2.0)
+            _assert_parity(out, ref, f"EP={ep} rank={rank} mc={use_mc} T={t_local} act={act} bn={bn}")
 
-            # Exact distributed reference: all-gather (x, topk_ids, topk_w), run local mxfp4_moe_decode, all-reduce!
-            x_all = [torch.empty_like(x) for _ in range(ep)]
-            ids_eff = topk_ids.clone()
-            w_eff = topk_w.clone()
-            if is_pad is not None:
-                ids_eff[is_pad] = -1
-                w_eff[is_pad] = 0.0
-            ids_all = [torch.empty_like(ids_eff) for _ in range(ep)]
-            w_all = [torch.empty_like(w_eff) for _ in range(ep)]
-            dist.all_gather(x_all, x)
-            dist.all_gather(ids_all, ids_eff)
-            dist.all_gather(w_all, w_eff)
-            x_cat = torch.cat(x_all, dim=0)
-            ids_cat = torch.cat(ids_all, dim=0)
-            w_cat = torch.cat(w_all, dim=0)
+        # Cross-rank asymmetric Zipf skew & extreme skew parity (block_n_override=0):
+        # Rank 0 heavy Zipf (bn=128 in adapt<64,128>), middle ranks uniform (bn=64), last rank 0 tokens (when ep>=3).
+        for t_skew in (24, 128, 512):
+            torch.manual_seed(3000 + t_skew * 13 + rank)
+            xs_k = torch.randn((t_skew, h), dtype=torch.bfloat16, device=dev) * 0.4
+            ws_k = torch.full((t_skew, top_k), 1.0 / top_k, dtype=torch.float32, device=dev)
+            res_k = torch.randn((t_skew, h), dtype=torch.bfloat16, device=dev) * 0.2
+            if ep >= 3:
+                probs = torch.zeros(e_global, dtype=torch.float32, device=dev)
+                probs[e_local - 4 : e_local] = torch.tensor([0.08, 0.12, 0.18, 0.30], device=dev)
+                probs[e_local : (ep - 1) * e_local] = 0.32 / ((ep - 2) * e_local)
+            else:
+                probs = 1.0 / (torch.arange(1, e_global + 1, dtype=torch.float32, device=dev) ** 1.4)
+            ids_k = _sample_from_probs(probs / probs.sum(), t_skew, top_k, dev, 4000 + t_skew * 19 + rank)
 
-            local_partial = ops.mxfp4_moe_decode(
-                x_cat,
-                ids_cat,
-                dw13_q,
-                dw13_sf,
-                dw2_q,
-                dw2_sf,
-                topk_weights=w_cat,
-                expert_offset=rank * e_local,
-                num_global_experts=e_global,
-                activation=act,
-                beta=4.0,
-                linear_beta=lb,
-                combine=True,
-                routed_scaling_factor=2.0,
-            ).float()
-            dist.all_reduce(local_partial, op=dist.ReduceOp.SUM)
-            ref = (local_partial[rank * t_local : (rank + 1) * t_local] + res.float()).to(torch.bfloat16)
-
-            cos = _cos_sim(out, ref)
-            err = _rel_l2(out, ref)
-            assert cos > 0.9999 and err < 8e-3, (
-                f"EP={ep} rank={rank} mc={use_mc} T={t_local} act={act} bn={bn}: cos={cos:.6f} rel_l2={err:.5f}"
+            out_k = ops.mxfp4_mega_moe(
+                xs_k, ids_k, ws_k, *mega_w, symm_buf,
+                activation="situ", beta=4.0, linear_beta=25.0, residual=res_k, block_n_override=0,
             )
+            ref_k = _dist_ref(xs_k, ids_k, ws_k, res_k)
+            _assert_parity(out_k, ref_k, f"EP={ep} rank={rank} mc={use_mc} skewed T={t_skew}")
 
-        # Multi-replay 8-GPU CUDA Graph test
+        # Multi-replay 8-GPU CUDA Graph test (1-SM 2-layer back-to-back)
         t_g = 24
         xg = torch.randn((t_g, h), dtype=torch.bfloat16, device=dev) * 0.4
         idsg = torch.randint(0, e_global, (t_g, top_k), dtype=torch.int32, device=dev)
         wg = torch.softmax(torch.randn((t_g, top_k), dtype=torch.float32, device=dev), dim=-1)
         yg = torch.empty_like(xg)
 
-        ops.mxfp4_mega_moe(xg, idsg, wg, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=yg)
+        ops.mxfp4_mega_moe(xg, idsg, wg, *mega_w, symm_buf, out=yg)
         torch.cuda.synchronize()
         dist.barrier()
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            ops.mxfp4_mega_moe(xg, idsg, wg, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=yg)
-            ops.mxfp4_mega_moe(yg, idsg, wg, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=yg)
+            ops.mxfp4_mega_moe(xg, idsg, wg, *mega_w, symm_buf, out=yg)
+            ops.mxfp4_mega_moe(yg, idsg, wg, *mega_w, symm_buf, out=yg)
 
         for rep in range(6):
             xg.normal_(0.0, 0.4)
@@ -491,59 +605,51 @@ def _run_distributed_parity() -> None:
             torch.cuda.synchronize()
             g_out = yg.clone()
 
-            ops.mxfp4_mega_moe(xg, idsg, wg, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=yg)
-            ops.mxfp4_mega_moe(yg, idsg, wg, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=yg)
+            ops.mxfp4_mega_moe(xg, idsg, wg, *mega_w, symm_buf, out=yg)
+            ops.mxfp4_mega_moe(yg, idsg, wg, *mega_w, symm_buf, out=yg)
             torch.cuda.synchronize()
-            assert _cos_sim(g_out, yg) > 0.99999 and _rel_l2(g_out, yg) < 5e-3, (
-                f"EP={ep} rank={rank} mc={use_mc} CUDA Graph rep={rep} mismatch: "
-                f"cos={_cos_sim(g_out, yg):.7f} rel_l2={_rel_l2(g_out, yg):.6f}"
-            )
+            _assert_parity(g_out, yg, f"EP={ep} rank={rank} mc={use_mc} CUDA Graph rep={rep}", 0.99999, 5e-3)
+
+        # Multi-replay 8-GPU 2-SM CUDA Graph test: 2 back-to-back calls flipping uniform (bn=64) <-> Zipf (bn=128)
+        t_g2 = 128
+        xg2_a = torch.randn((t_g2, h), dtype=torch.bfloat16, device=dev) * 0.4
+        xg2_b = torch.randn((t_g2, h), dtype=torch.bfloat16, device=dev) * 0.4
+        ids2_a = torch.randint(0, e_global, (t_g2, top_k), dtype=torch.int32, device=dev)
+        ids2_b = _sample_zipf_topk(t_g2, e_global, top_k, alpha=1.4, dev=dev, seed=5100 + rank, tail_hot=True)
+        wg2 = torch.softmax(torch.randn((t_g2, top_k), dtype=torch.float32, device=dev), dim=-1)
+        yg2_a, yg2_b = torch.empty_like(xg2_a), torch.empty_like(xg2_b)
+
+        ops.mxfp4_mega_moe(xg2_a, ids2_a, wg2, *mega_w, symm_buf, out=yg2_a, block_n_override=0)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+        g2 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g2):
+            ops.mxfp4_mega_moe(xg2_a, ids2_a, wg2, *mega_w, symm_buf, out=yg2_a, block_n_override=0)
+            ops.mxfp4_mega_moe(xg2_b, ids2_b, wg2, *mega_w, symm_buf, out=yg2_b, block_n_override=0)
+
+        for rep in range(4):
+            xg2_a.normal_(0.0, 0.4)
+            xg2_b.normal_(0.0, 0.4)
+            u_pat = torch.randint(0, e_global, (t_g2, top_k), dtype=torch.int32, device=dev)
+            z_pat = _sample_zipf_topk(t_g2, e_global, top_k, alpha=1.4, dev=dev, seed=5200 + rep * 17 + rank, tail_hot=True)
+            ids2_a.copy_(u_pat if rep % 2 == 0 else z_pat)
+            ids2_b.copy_(z_pat if rep % 2 == 0 else u_pat)
+            g2.replay()
+            torch.cuda.synchronize()
+            ga_out, gb_out = yg2_a.clone(), yg2_b.clone()
+
+            ops.mxfp4_mega_moe(xg2_a, ids2_a, wg2, *mega_w, symm_buf, out=yg2_a, block_n_override=0)
+            ops.mxfp4_mega_moe(xg2_b, ids2_b, wg2, *mega_w, symm_buf, out=yg2_b, block_n_override=0)
+            torch.cuda.synchronize()
+            for tag, go, eo in (("a", ga_out, yg2_a), ("b", gb_out, yg2_b)):
+                _assert_parity(go, eo, f"EP={ep} rank={rank} mc={use_mc} 2-SM Graph rep={rep}/{tag}")
 
         # Distributed concurrent auxiliary-stream deadlock stress test (1-SM Decode + 2-SM Prefill, Eager & Graph)
         if use_mc:
-            aux_stream = torch.cuda.Stream(device=dev)
-            ga = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
-            gb = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
-            gc = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
-            for t_s, bn_s in ((8, 16), (640, 240)):
-                xs = torch.randn((t_s, h), dtype=torch.bfloat16, device=dev) * 0.4
-                idss = torch.randint(0, e_global, (t_s, top_k), dtype=torch.int32, device=dev)
-                ws_s = torch.softmax(torch.randn((t_s, top_k), dtype=torch.float32, device=dev), dim=-1)
-                ys = torch.empty_like(xs)
-                ref_s = ops.mxfp4_mega_moe(
-                    xs, idss, ws_s, w13_q, w13_sf, w2_q, w2_sf, symm_buf, block_n_override=bn_s
-                ).clone()
-                torch.cuda.synchronize()
-                dist.barrier()
-
-                for _ in range(20):
-                    with torch.cuda.stream(aux_stream):
-                        torch.mm(ga, gb, out=gc)
-                    ops.mxfp4_mega_moe(
-                        xs, idss, ws_s, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=ys, block_n_override=bn_s
-                    )
-                torch.cuda.synchronize()
-                dist.barrier()
-                assert _cos_sim(ys, ref_s) > 0.9999, (
-                    f"EP={ep} rank={rank} eager concurrent bn={bn_s} cos={_cos_sim(ys, ref_s):.6f}"
-                )
-
-                gs = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(gs):
-                    ops.mxfp4_mega_moe(
-                        xs, idss, ws_s, w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=ys, block_n_override=bn_s
-                    )
-                torch.cuda.synchronize()
-                dist.barrier()
-                for _ in range(20):
-                    with torch.cuda.stream(aux_stream):
-                        torch.mm(ga, gb, out=gc)
-                    gs.replay()
-                torch.cuda.synchronize()
-                dist.barrier()
-                assert _cos_sim(ys, ref_s) > 0.9999, (
-                    f"EP={ep} rank={rank} graph concurrent bn={bn_s} cos={_cos_sim(ys, ref_s):.6f}"
-                )
+            _run_concurrent_stream_stress(
+                ((8, 16), (640, 240)), mega_w, symm_buf, dev, e_global, top_k, h, distributed=True, rank=rank, ep=ep
+            )
 
     if rank == 0:
         print(
@@ -692,6 +798,7 @@ if __name__ == "__main__":
         _run_ep8_cold_l2_benchmark()
     else:
         test_mxfp4_mega_moe_ep1_parity_and_features()
+        test_mxfp4_mega_moe_ep1_zipf_and_extreme_skew()
         test_mxfp4_mega_moe_ep1_cuda_graph_and_multilayer()
         test_mxfp4_mega_moe_fail_fast_and_zero_cutlass()
         test_mxfp4_mega_moe_ep1_concurrent_stream_no_deadlock()
