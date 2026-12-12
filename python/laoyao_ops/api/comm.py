@@ -1,0 +1,298 @@
+"""Public Blackwell SM100/SM103 MNNVL Lamport Collective APIs (`lamport_all_gather`, `lamport_reduce_scatter`).
+
+Lock-free 3-stage Lamport NVLink/NVSwitch collectives built over PyTorch symmetric memory
+(`torch.distributed._symmetric_memory`), aligned with `MegaMoESymmBuffer`:
+- Zero global barriers and zero CPU sync (100% Full CUDA Graph capture/replay safe).
+- Bounded low-SM CTA occupancy (`<= 32` CTAs) + Blackwell PDL for dual-stream GEMM overlap.
+- Automatic 16B-aligned chunking when payload exceeds `stage_bytes` (no max tensor size limit).
+- Supports `world_size in {2, 4, 6, 8}` and `dtype in {bfloat16, float16, float32}`
+  (non-negative `int32` metadata may reuse `lamport_all_gather` via `.view(torch.float32)`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Optional
+
+import torch
+import torch.distributed as dist
+
+from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.registry import StaticKey, canonicalize_key
+from laoyao_ops.kernels.sm100.comm.lamport_comm import SUPPORTED_WORLD_SIZES
+
+__all__ = [
+    "LamportCommBuffer",
+    "create_lamport_comm_buffer",
+    "lamport_all_gather",
+    "lamport_reduce_scatter",
+]
+
+_ALIGN_BYTES = 256
+_SENTINEL_I32 = -0x80000000  # 0x80000000U
+_MAX_STAGE_PACKS = 0xFFFFFFFF
+
+_AG_KEY: StaticKey = canonicalize_key()
+_RS_DTYPE_KEYS: dict[torch.dtype, StaticKey] = {
+    torch.bfloat16: canonicalize_key(dtype="bf16"),
+    torch.float16: canonicalize_key(dtype="fp16"),
+    torch.float32: canonicalize_key(dtype="fp32"),
+}
+_AOT_FN_CACHE: dict[tuple[str, StaticKey, int], Any] = {}
+
+
+def _get_aot_fn(op_name: str, key: StaticKey, device_index: int) -> Any:
+    cache_key = (op_name, key, device_index)
+    fn = _AOT_FN_CACHE.get(cache_key)
+    if fn is None:
+        fn = require_aot_kernel(op_name, key, device_index=device_index)
+        _AOT_FN_CACHE[cache_key] = fn
+    return fn
+
+
+def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    a0 = a.data_ptr()
+    b0 = b.data_ptr()
+    return a0 < b0 + b.nbytes and b0 < a0 + a.nbytes
+
+
+def _validate_comm_input(
+    op_name: str,
+    x: torch.Tensor,
+    comm_buf: LamportCommBuffer,
+) -> tuple[torch.device, int]:
+    if not isinstance(comm_buf, LamportCommBuffer):
+        raise ValueError(f"{op_name}: comm_buf must be a LamportCommBuffer")
+    if not isinstance(x, torch.Tensor) or not x.is_cuda:
+        raise ValueError(f"{op_name}: x must be a CUDA tensor")
+    dev = x.device
+    if dev != comm_buf.device:
+        raise ValueError(f"{op_name}: x device {dev} != comm_buf.device {comm_buf.device}")
+    if x.dtype not in _RS_DTYPE_KEYS:
+        raise ValueError(
+            f"{op_name}: x.dtype must be bfloat16, float16, or float32, got {x.dtype}"
+        )
+    if x.ndim < 1 or not x.is_contiguous():
+        raise ValueError(
+            f"{op_name}: x must be a contiguous >=1D CUDA tensor, "
+            f"got ndim={x.ndim}, contiguous={x.is_contiguous()}"
+        )
+    if x.numel() > 0 and (x.data_ptr() & 15) != 0:
+        raise ValueError(f"{op_name}: x data_ptr must be 16-byte aligned")
+    return dev, comm_buf.world_size
+
+
+def _prepare_out_tensor(
+    op_name: str,
+    x: torch.Tensor,
+    out_shape: tuple[int, ...],
+    out: Optional[torch.Tensor],
+) -> torch.Tensor:
+    if out is None:
+        return torch.empty(out_shape, dtype=x.dtype, device=x.device)
+    if (
+        not isinstance(out, torch.Tensor)
+        or not out.is_cuda
+        or out.device != x.device
+        or out.dtype != x.dtype
+        or tuple(out.shape) != out_shape
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            f"{op_name}: out must be contiguous CUDA {x.dtype} tensor of shape {out_shape} "
+            f"on {x.device}"
+        )
+    if out.numel() > 0 and (out.data_ptr() & 15) != 0:
+        raise ValueError(f"{op_name}: out data_ptr must be 16-byte aligned")
+    if _buffers_overlap(x, out):
+        raise ValueError(f"{op_name}: out must not overlap x")
+    return out
+
+
+@dataclass
+class LamportCommBuffer:
+    """Reusable 3-stage NVLink/NVSwitch symmetric buffer for Lamport AG / RS.
+
+    A single buffer may be shared across all layers and freely interleaved between
+    `lamport_all_gather` and `lamport_reduce_scatter` (including inside CUDA Graphs).
+    """
+
+    rank: int
+    world_size: int
+    stage_bytes: int
+    device: torch.device
+    peer_ptrs_cpu: torch.Tensor  # CPU int64[world_size], 256B aligned
+    mc_base: int                 # NVSwitch multicast base (256B aligned) or 0
+    epochs: torch.Tensor         # CUDA int32[5]: [cur_stage, cta_done_cnt, dirty[0..2]]
+    _raw_symm: torch.Tensor      # keeps symmetric allocation alive
+    _symm_hdl: Any               # keeps PyTorch symmetric memory handle alive
+
+    @property
+    def use_multicast(self) -> bool:
+        return self.mc_base != 0
+
+    @property
+    def total_bytes(self) -> int:
+        return 3 * self.stage_bytes
+
+
+def create_lamport_comm_buffer(
+    group: dist.ProcessGroup,
+    *,
+    stage_bytes: int = 64 * 1024 * 1024,
+    device: Optional[torch.device] = None,
+    use_multicast: bool = True,
+) -> LamportCommBuffer:
+    """Allocate and rendezvous a 3-stage MNNVL Lamport symmetric communication buffer.
+
+    Args:
+        group: Single-node NVLink process group with `world_size in {2, 4, 6, 8}`.
+        stage_bytes: Capacity in bytes of a single Lamport stage (total `3 * stage_bytes`
+            per rank; must be divisible by 16 and `>= world_size * 16`).
+        device: Target CUDA device (defaults to current CUDA device).
+        use_multicast: Enable NVSwitch `multimem.st` broadcast for AllGather when supported.
+    """
+    if group is None:
+        raise ValueError("create_lamport_comm_buffer: group must be a valid ProcessGroup")
+    if not isinstance(use_multicast, bool):
+        raise ValueError(f"create_lamport_comm_buffer: use_multicast must be bool, got {use_multicast!r}")
+
+    world_size = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    if world_size not in SUPPORTED_WORLD_SIZES:
+        raise ValueError(
+            f"create_lamport_comm_buffer: world_size={world_size} not in {SUPPORTED_WORLD_SIZES}"
+        )
+
+    if isinstance(stage_bytes, bool) or not isinstance(stage_bytes, int):
+        raise ValueError(f"create_lamport_comm_buffer: stage_bytes must be int, got {stage_bytes!r}")
+    if stage_bytes < world_size * 16 or (stage_bytes % 16) != 0 or (stage_bytes // 16) > _MAX_STAGE_PACKS:
+        raise ValueError(
+            f"create_lamport_comm_buffer: stage_bytes ({stage_bytes}) must be divisible by 16 "
+            f"and in [{world_size * 16}, {_MAX_STAGE_PACKS * 16}]"
+        )
+
+    dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError(f"create_lamport_comm_buffer: requires a CUDA device, got {dev}")
+    if dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+
+    import torch.distributed._symmetric_memory as symm_mem
+
+    total_bytes = 3 * stage_bytes
+    raw_symm = symm_mem.empty((total_bytes + _ALIGN_BYTES,), dtype=torch.uint8, device=dev)
+    symm_hdl = symm_mem.rendezvous(raw_symm, group=group)
+
+    raw_ptrs = list(symm_hdl.buffer_ptrs)
+    if len(raw_ptrs) != world_size:
+        raise RuntimeError(
+            f"create_lamport_comm_buffer: expected {world_size} peer buffer_ptrs, got {len(raw_ptrs)}"
+        )
+
+    pad = (_ALIGN_BYTES - (raw_ptrs[0] & (_ALIGN_BYTES - 1))) & (_ALIGN_BYTES - 1)
+    aligned_ptrs = [p + pad for p in raw_ptrs]
+    for r, p in enumerate(aligned_ptrs):
+        if (p & (_ALIGN_BYTES - 1)) != 0:
+            raise RuntimeError(
+                f"create_lamport_comm_buffer: peer rank {r} symmetric ptr {hex(p)} not {_ALIGN_BYTES}B aligned"
+            )
+
+    raw_symm[pad : pad + total_bytes].view(torch.int32).fill_(_SENTINEL_I32)
+    torch.cuda.synchronize(dev)
+    dist.barrier(group=group)
+
+    peer_ptrs_cpu = torch.tensor(aligned_ptrs, dtype=torch.int64, device="cpu")
+    raw_mc = int(symm_hdl.multicast_ptr)
+    mc_base = (raw_mc + pad) if (use_multicast and raw_mc != 0 and ((raw_mc + pad) & (_ALIGN_BYTES - 1)) == 0) else 0
+    epochs = torch.zeros((5,), dtype=torch.int32, device=dev)
+
+    return LamportCommBuffer(
+        rank=rank,
+        world_size=world_size,
+        stage_bytes=stage_bytes,
+        device=dev,
+        peer_ptrs_cpu=peer_ptrs_cpu,
+        mc_base=mc_base,
+        epochs=epochs,
+        _raw_symm=raw_symm,
+        _symm_hdl=symm_hdl,
+    )
+
+
+def lamport_all_gather(
+    x: torch.Tensor,
+    comm_buf: LamportCommBuffer,
+    *,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Lock-free 3-stage MNNVL Lamport AllGather along dim 0 (`[M, ...] -> [W * M, ...]`).
+
+    Automatically chunks payloads larger than `comm_buf.stage_bytes` with zero temporary copies.
+    """
+    op_name = "lamport_all_gather"
+    dev, world_size = _validate_comm_input(op_name, x, comm_buf)
+    if (x.nbytes % 16) != 0:
+        raise ValueError(f"{op_name}: x.nbytes ({x.nbytes}) must be divisible by 16")
+
+    out_shape = (world_size * x.shape[0], *x.shape[1:])
+    out_buf = _prepare_out_tensor(op_name, x, out_shape, out)
+    fn = _get_aot_fn(op_name, _AG_KEY, dev.index)
+    if x.numel() == 0:
+        return out_buf
+
+    fn(
+        x,
+        out_buf,
+        comm_buf.peer_ptrs_cpu,
+        comm_buf.epochs,
+        comm_buf.mc_base,
+        comm_buf.rank,
+        world_size,
+        comm_buf.stage_bytes,
+    )
+    return out_buf
+
+
+def lamport_reduce_scatter(
+    x: torch.Tensor,
+    comm_buf: LamportCommBuffer,
+    *,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Lock-free 3-stage MNNVL Lamport ReduceScatter(SUM) along dim 0 (`[W * M, ...] -> [M, ...]`).
+
+    Accumulates across ranks in FP32 and converts back to `x.dtype`; automatically chunks
+    payloads larger than `comm_buf.stage_bytes` with zero temporary copies.
+    """
+    op_name = "lamport_reduce_scatter"
+    dev, world_size = _validate_comm_input(op_name, x, comm_buf)
+    if (x.shape[0] % world_size) != 0:
+        raise ValueError(
+            f"{op_name}: x.shape[0] ({x.shape[0]}) must be divisible by world_size ({world_size})"
+        )
+    shard_nbytes = x.nbytes // world_size
+    if (shard_nbytes % 16) != 0:
+        raise ValueError(
+            f"{op_name}: shard nbytes ({shard_nbytes}) must be divisible by 16"
+        )
+
+    out_shape = (x.shape[0] // world_size, *x.shape[1:])
+    out_buf = _prepare_out_tensor(op_name, x, out_shape, out)
+    fn = _get_aot_fn(op_name, _RS_DTYPE_KEYS[x.dtype], dev.index)
+    if x.numel() == 0:
+        return out_buf
+
+    fn(
+        x,
+        out_buf,
+        comm_buf.peer_ptrs_cpu,
+        comm_buf.epochs,
+        comm_buf.mc_base,
+        comm_buf.rank,
+        world_size,
+        comm_buf.stage_bytes,
+    )
+    return out_buf

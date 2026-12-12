@@ -22,6 +22,12 @@ from laoyao_ops.api.attention import (
     sparse_mla_fwd_fp8,
     sparse_mla_fwd_fp8_ds,
 )
+from laoyao_ops.api.comm import (
+    LamportCommBuffer,
+    create_lamport_comm_buffer,
+    lamport_all_gather,
+    lamport_reduce_scatter,
+)
 from laoyao_ops.api.dsa import (
     dsa_fused_mqa_topk_prefill,
     dsa_fused_prologue,
@@ -94,9 +100,11 @@ from laoyao_ops.api.sampling import (
 __all__ = [
     "KdaRecoverSsmCommitTable",
     "KdaStateCopyTable",
+    "LamportCommBuffer",
     "MegaMoESymmBuffer",
     "argmax_sample",
     "attn_residual",
+    "create_lamport_comm_buffer",
     "create_mxfp4_mega_moe_buffer",
     "deepgemm_packed_scale_shape",
     "dense_mla_fwd",
@@ -125,6 +133,8 @@ __all__ = [
     "kda_recoverssm_commit",
     "kda_recoverssm_verify",
     "kda_state_copy",
+    "lamport_all_gather",
+    "lamport_reduce_scatter",
     "layernorm_fp32",
     "merge_attn_states",
     "mla_kv_cache_insert",
