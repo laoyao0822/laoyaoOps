@@ -1,7 +1,7 @@
 """GPU E2E verification suite for `paged_gqa_fwd` (Standard Paged GQA & Sliding-Window Attention).
 
 Covers:
-1. Both AOT specializations (`head_dim=64` and `head_dim=128`, BF16 Q/K/V/Out, FP32 LSE).
+1. All 4 AOT specializations (`head_dim in {64, 128}` x `BF16` / `FP8 E4M3` KV, BF16 Q/Out, FP32 LSE).
 2. Hot K3.1p-DSpark shapes (`H_q=96, H_kv=16, gqa=6` and TP=8 `H_q=12, H_kv=2, gqa=6`, `Q=7`,
    `W=2048`, `page_size in {16, 64}`) plus arbitrary MHA/GQA ratios (`gqa in {1, 2, 4, 6, 8, 16}`).
 3. Query layouts: 4D `[B, Q, H_q, D]`, 3D uniform `[B*Q, H_q, D]`, 3D varlen `[T, H_q, D]`
@@ -29,6 +29,7 @@ import torch
 
 from laoyao_ops._core.workspace import clear_workspaces
 from laoyao_ops.api._paged_gqa import paged_gqa_fwd
+from laoyao_ops.api._paged_kv_cache import paged_kv_cache_insert
 from laoyao_ops.kernels.ref.paged_gqa import paged_gqa_fwd_ref
 
 
@@ -46,6 +47,20 @@ def _max_abs(a: torch.Tensor, b: torch.Tensor) -> float:
     return (a.float() - b.float()).abs().max().item()
 
 
+def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
+    af, bf = a.float(), b.float()
+    return (af - bf).norm().item() / max(bf.norm().item(), 1e-12)
+
+
+# Native FP8 E4M3 Q/P `tcgen05.mma.kind::f8f6f4` tolerances against FP32 reference
+_FP8_TOL: dict[str, float] = {
+    "cos_tol": 0.999,
+    "rel_tol": 3.5e-2,
+    "abs_tol": 6.0e-2,
+    "lse_tol": 2.5e-2,
+}
+
+
 def _assert_close(
     got_out: torch.Tensor,
     ref_out: torch.Tensor,
@@ -54,6 +69,7 @@ def _assert_close(
     label: str,
     *,
     cos_tol: float = 0.9995,
+    rel_tol: float | None = None,
     abs_tol: float = 2.0e-2,
     lse_tol: float = 1.5e-2,
 ) -> None:
@@ -63,6 +79,9 @@ def _assert_close(
     cos = _cos_sim(got_out, ref_out)
     err = _max_abs(got_out, ref_out)
     assert cos > cos_tol, f"{label}: cos={cos:.6f} <= {cos_tol}"
+    if rel_tol is not None and got_out.numel() > 0:
+        rel = _rel_l2(got_out, ref_out)
+        assert rel < rel_tol, f"{label}: rel_l2={rel:.6f} >= {rel_tol}"
     assert err < abs_tol, f"{label}: max_abs={err:.6f} >= {abs_tol}"
 
     if got_lse is not None and ref_lse is not None:
@@ -626,5 +645,291 @@ def test_fail_fast_contracts_and_no_cutlass_import() -> None:
             kv, block_table=bt, seq_lens=sl,
         )
 
+    # FP8 fail-fast contracts: scales forbidden on BF16, dtype mismatch, unaligned FP8 block_stride, bad scale tensor
+    with pytest.raises(ValueError):
+        paged_gqa_fwd(q, kv, block_table=bt, seq_lens=sl, k_scale=1.0)
+    with pytest.raises(ValueError):
+        paged_gqa_fwd(q, kv, block_table=bt, seq_lens=sl, v_scale=0.5)
+    kv_fp8 = kv.to(torch.float8_e4m3fn)
+    kc_fp8 = kc.to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError):
+        paged_gqa_fwd(q, k_cache=kc_fp8, v_cache=vc, block_table=bt, seq_lens=sl)
+    with pytest.raises(ValueError):
+        paged_gqa_fwd(q, kv_fp8, block_table=bt, seq_lens=sl, block_stride=kv_fp8.stride(0) + 8)
+    with pytest.raises(ValueError):
+        paged_gqa_fwd(
+            q, kv_fp8, block_table=bt, seq_lens=sl,
+            k_scale=torch.ones((2,), dtype=torch.float32, device=dev),
+        )
+    with pytest.raises(ValueError):
+        paged_gqa_fwd(
+            q, kv_fp8, block_table=bt, seq_lens=sl,
+            v_scale=torch.ones((), dtype=torch.bfloat16, device=dev),
+        )
+
     # Runtime zero-cutlass check
     assert "cutlass" not in sys.modules, "Runtime paged_gqa_fwd must never import cutlass"
+
+
+def _make_unified_kv_cache_fp8(
+    num_blocks: int,
+    page_size: int,
+    h_kv: int,
+    head_dim: int,
+    dev: torch.device,
+    *,
+    block_stride: int | None = None,
+    as_uint8: bool = False,
+) -> torch.Tensor:
+    """Create unified `[num_blocks, 2, page_size, H_kv, D]` FP8 E4M3 cache with NaN-poisoned (0x7F) block 0 & padding."""
+    compact = 2 * page_size * h_kv * head_dim
+    stride_e = compact if block_stride is None else block_stride
+    assert stride_e >= compact and (stride_e % 16) == 0
+
+    data = (torch.randn((num_blocks, 2, page_size, h_kv, head_dim), dtype=torch.float32, device=dev) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    pool = torch.full((num_blocks, stride_e), 0x7F, dtype=torch.uint8, device=dev)
+    pool[:, :compact].copy_(data.view(torch.uint8).reshape(num_blocks, compact))
+    if num_blocks > 0:
+        pool[0].fill_(0x7F)  # FP8 E4M3 NaN in block 0 padding sink!
+    out = pool[:, :compact].view(num_blocks, 2, page_size, h_kv, head_dim)
+    return out if as_uint8 else out.view(torch.float8_e4m3fn)
+
+
+def _make_split_kv_cache_fp8(
+    num_blocks: int,
+    page_size: int,
+    h_kv: int,
+    head_dim: int,
+    dev: torch.device,
+    *,
+    block_stride: int | None = None,
+    as_uint8: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Create separated `(k_cache, v_cache)` FP8 E4M3 pools with NaN-poisoned (0x7F) block 0 & padding."""
+    compact = page_size * h_kv * head_dim
+    stride_e = compact if block_stride is None else block_stride
+    assert stride_e >= compact and (stride_e % 16) == 0
+
+    k_data = (torch.randn((num_blocks, page_size, h_kv, head_dim), dtype=torch.float32, device=dev) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    v_data = (torch.randn((num_blocks, page_size, h_kv, head_dim), dtype=torch.float32, device=dev) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    k_pool = torch.full((num_blocks, stride_e), 0x7F, dtype=torch.uint8, device=dev)
+    v_pool = torch.full((num_blocks, stride_e), 0x7F, dtype=torch.uint8, device=dev)
+    k_pool[:, :compact].copy_(k_data.view(torch.uint8).reshape(num_blocks, compact))
+    v_pool[:, :compact].copy_(v_data.view(torch.uint8).reshape(num_blocks, compact))
+    if num_blocks > 0:
+        k_pool[0].fill_(0x7F)
+        v_pool[0].fill_(0x7F)
+    kc = k_pool[:, :compact].view(num_blocks, page_size, h_kv, head_dim)
+    vc = v_pool[:, :compact].view(num_blocks, page_size, h_kv, head_dim)
+    return (kc, vc) if as_uint8 else (kc.view(torch.float8_e4m3fn), vc.view(torch.float8_e4m3fn))
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_fp8_e4m3_uniform_varlen_splitkv_and_scales(head_dim: int) -> None:
+    """Verify FP8 E4M3 paged_gqa_fwd across BM=64 persistent, BM=128 prefill, varlen, Split-KV,
+    non-pow2 cp.async, neg block_table, NaN window isolation, uint8 views, and float/tensor k_scale & v_scale."""
+    torch.manual_seed(5100 + head_dim)
+    dev = torch.device("cuda")
+
+    # 1. Uniform & DSpark hot shapes + Split-KV + non-pow2 page_size + BM=128 + float/tensor scales + uint8 view
+    cases = [
+        (12, 2, 7, 16, [0, 1, 7, 63, 64, 129, 2500], 2048, True, True, True, False, 1.35, 0.72),
+        (12, 2, 7, 64, [0, 5, 64, 128, 3000], 2048, False, False, True, True, None, None),
+        (96, 16, 7, 64, [0, 1, 65, 2200], 2048, True, True, False, False, 0.85, 1.4),
+        # Split-KV (B=1, large seq_len) with CUDA scalar tensor scales
+        (12, 2, 1, 16, [4096], 2048, True, True, True, False, "tensor_0d", "tensor_1d"),
+        (12, 2, 1, 64, [4096], None, True, False, False, True, "tensor_1d", "tensor_0d"),
+        # BM=128 (Q*gqa > 64) + non-direct TMA (P=128) + cp.async (P=1, 7, 12)
+        (16, 2, 9, 16, [3, 64, 257], 63, True, True, False, False, 0.6, 1.8),
+        (12, 2, 4, 128, [0, 130, 260], 200, True, True, True, False, 1.1, 0.9),
+        (12, 2, 3, 1, [0, 1, 5, 70], 0, True, True, True, False, 0.5, 2.0),
+        (12, 2, 4, 7, [0, 2, 13, 140], -1, False, False, False, False, 1.25, 0.75),
+        (6, 2, 2, 12, [0, 11, 12, 13, 150], 25, True, True, True, True, "tensor_0d", 1.15),
+    ]
+    for h_q, h_kv, q_len, ps, sl_list, sw, causal, use_4d, use_uni, as_u8, ks_spec, vs_spec in cases:
+        bt, num_blocks = _make_block_table(sl_list, ps, dev)
+        sl_t = torch.tensor(sl_list, dtype=torch.int32, device=dev)
+        b_size = len(sl_list)
+        q_4d = torch.randn((b_size, q_len, h_q, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+        q_in = q_4d if use_4d else q_4d.reshape(b_size * q_len, h_q, head_dim)
+
+        def _make_sc(spec, val):
+            if spec == "tensor_0d":
+                return torch.tensor(val, dtype=torch.float32, device=dev)
+            if spec == "tensor_1d":
+                return torch.tensor([val], dtype=torch.float32, device=dev)
+            return spec
+
+        ks = _make_sc(ks_spec, 1.15)
+        vs = _make_sc(vs_spec, 0.82)
+        if use_uni:
+            kv = _make_unified_kv_cache_fp8(num_blocks, ps, h_kv, head_dim, dev, as_uint8=as_u8)
+            out, lse = paged_gqa_fwd(
+                q_in, kv, block_table=bt, seq_lens=sl_t, k_scale=ks, v_scale=vs,
+                sliding_window=sw, causal=causal, return_lse=True,
+            )
+            eo, el = paged_gqa_fwd_ref(
+                q_in, kv, block_table=bt, seq_lens=sl_t, k_scale=ks, v_scale=vs,
+                sliding_window=sw, causal=causal, return_lse=True,
+            )
+        else:
+            kc, vc = _make_split_kv_cache_fp8(num_blocks, ps, h_kv, head_dim, dev, as_uint8=as_u8)
+            out, lse = paged_gqa_fwd(
+                q_in, k_cache=kc, v_cache=vc, block_table=bt, seq_lens=sl_t, k_scale=ks, v_scale=vs,
+                sliding_window=sw, causal=causal, return_lse=True,
+            )
+            eo, el = paged_gqa_fwd_ref(
+                q_in, k_cache=kc, v_cache=vc, block_table=bt, seq_lens=sl_t, k_scale=ks, v_scale=vs,
+                sliding_window=sw, causal=causal, return_lse=True,
+            )
+        tag = f"FP8 D={head_dim} H={h_q}/{h_kv} Q={q_len} P={ps} W={sw} causal={causal} u8={as_u8}"
+        _assert_close(out, eo, lse, el, tag, **_FP8_TOL)
+
+    # 2. Multi-wave persistent BM=64 (B=64 > wave cap) + explicit block_stride padding + negative block_table
+    b_mw, h_kv_mw = 64, (16 if head_dim == 64 else 8)
+    h_q_mw, q_mw, ps_mw = h_kv_mw * 6, 7, 16
+    pat = [0, 1, 17, 64, 65, 130, 256, 321]
+    sl_mw = torch.tensor([pat[i % len(pat)] for i in range(b_mw)], dtype=torch.int32, device=dev)
+    mb_mw = (max(pat) + ps_mw - 1) // ps_mw
+    nb_mw = 1 + b_mw * mb_mw
+    extra_stride = 2 * ps_mw * h_kv_mw * head_dim + 64
+    kv_mw = _make_unified_kv_cache_fp8(nb_mw, ps_mw, h_kv_mw, head_dim, dev, block_stride=extra_stride)
+    bt_mw = (torch.randperm(nb_mw - 1, dtype=torch.int32, device=dev) + 1).view(b_mw, mb_mw).contiguous()
+    bt_mw[7, 2] = -1  # negative entry inside active span
+    q_mw_t = torch.randn((b_mw, q_mw, h_q_mw, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+    out_mw, lse_mw = paged_gqa_fwd(
+        q_mw_t, kv_mw, block_table=bt_mw, seq_lens=sl_mw, k_scale=0.9, v_scale=1.2,
+        block_stride=extra_stride, causal=True, return_lse=True,
+    )
+    idx_chk = list(range(len(pat))) + [b_mw - 1 - k for k in range(len(pat))]
+    eo_mw, el_mw = paged_gqa_fwd_ref(
+        q_mw_t[idx_chk], kv_mw, block_table=bt_mw[idx_chk], seq_lens=sl_mw[idx_chk],
+        k_scale=0.9, v_scale=1.2, block_stride=extra_stride, causal=True, return_lse=True,
+    )
+    _assert_close(out_mw[idx_chk], eo_mw, lse_mw[idx_chk], el_mw, f"FP8 persistent D={head_dim}", **_FP8_TOL)
+
+    # 3. Varlen Prefill + Mixed + out-of-window NaN isolation (seq_len=8192, W=128)
+    cu_q = torch.tensor([0, 0, 7, 7 + 45, 7 + 45 + 1], dtype=torch.int32, device=dev)
+    sl_v = torch.tensor([0, 128, 300, 8192], dtype=torch.int32, device=dev)
+    bt_v, nb_v = _make_block_table([0, 128, 300, 8192], 16, dev)
+    bt_v[3, :500] = 0  # point out-of-window blocks to NaN-poisoned block 0!
+    kv_v = _make_unified_kv_cache_fp8(nb_v, 16, 2, head_dim, dev)
+    q_v = torch.randn((int(cu_q[-1].item()), 12, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+    out_v, lse_v = paged_gqa_fwd(
+        q_v, kv_v, block_table=bt_v, seq_lens=sl_v, cu_seqlens_q=cu_q,
+        k_scale=1.1, v_scale=0.95, sliding_window=128, causal=True, return_lse=True,
+    )
+    eo_v, el_v = paged_gqa_fwd_ref(
+        q_v, kv_v, block_table=bt_v, seq_lens=sl_v, cu_seqlens_q=cu_q,
+        k_scale=1.1, v_scale=0.95, sliding_window=128, causal=True, return_lse=True,
+    )
+    _assert_close(out_v, eo_v, lse_v, el_v, f"FP8 varlen+SWA-NaN D={head_dim}", **_FP8_TOL)
+
+    # 4. Exhaustive finite FP8 E4M3 bit patterns (subnormals 0x01..0x07, +-0.0, normals up to +-448.0)
+    finite_bytes = torch.tensor(
+        [b for b in range(256) if (b & 0x7F) != 0x7F], dtype=torch.uint8, device=dev
+    )
+    kv_bits = torch.zeros((2, 2, 16, 2, head_dim), dtype=torch.uint8, device=dev)
+    n_elems = 16 * 2 * head_dim
+    rep = finite_bytes.repeat((n_elems + finite_bytes.numel() - 1) // finite_bytes.numel())[:n_elems]
+    kv_bits[1, 0].copy_(rep.view(16, 2, head_dim))
+    kv_bits[1, 1].copy_(rep.flip(0).view(16, 2, head_dim))
+    kv_bits[0].fill_(0x7F)
+    q_bits = torch.randn((1, 4, 4, head_dim), dtype=torch.bfloat16, device=dev) * 0.01
+    bt_bits = torch.tensor([[1]], dtype=torch.int32, device=dev)
+    sl_bits = torch.tensor([16], dtype=torch.int32, device=dev)
+    out_b, lse_b = paged_gqa_fwd(
+        q_bits, kv_bits.view(torch.float8_e4m3fn), block_table=bt_bits, seq_lens=sl_bits,
+        k_scale=0.01, v_scale=0.01, causal=True, return_lse=True,
+    )
+    eo_b, el_b = paged_gqa_fwd_ref(
+        q_bits, kv_bits.view(torch.float8_e4m3fn), block_table=bt_bits, seq_lens=sl_bits,
+        k_scale=0.01, v_scale=0.01, causal=True, return_lse=True,
+    )
+    _assert_close(out_b, eo_b, lse_b, el_b, f"FP8 all-254-finite-codes D={head_dim}", **_FP8_TOL)
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_fp8_e4m3_insert_then_paged_gqa_roundtrip_and_cuda_graph(head_dim: int) -> None:
+    """E2E DSpark SWA FP8 roundtrip: write via paged_kv_cache_insert(copy_fp8/fused_fp8)
+    and read via paged_gqa_fwd(fp8_e4m3), plus Full CUDA Graph replay mutating seq_lens & scales."""
+    torch.manual_seed(5200 + head_dim)
+    dev = torch.device("cuda")
+    b_size, q_len, h_q, h_kv, ps = 4, 7, 12, 2, 16
+    ctx_len = 80
+    total_seq = ctx_len + q_len
+    bt, num_blocks = _make_block_table([total_seq] * b_size, ps, dev)
+
+    kv_cache = torch.full((num_blocks, 2, ps, h_kv, head_dim), 0x7F, dtype=torch.uint8, device=dev).view(
+        torch.float8_e4m3fn
+    )
+    ks_t = torch.tensor(0.25, dtype=torch.float32, device=dev)
+    vs_t = torch.tensor(0.35, dtype=torch.float32, device=dev)
+
+    # Write context + query tokens via fused_fp8 (K-RMSNorm + RoPE + FP8 quantize)
+    k_norm_w = torch.randn((head_dim,), dtype=torch.bfloat16, device=dev) * 0.2 + 1.0
+    cos_sin = torch.randn((256, head_dim), dtype=torch.bfloat16, device=dev)
+    cos_sin = cos_sin / (cos_sin.float().norm(dim=-1, keepdim=True).to(torch.bfloat16) + 1e-3)
+
+    all_slots: list[int] = []
+    all_pos: list[int] = []
+    for b in range(b_size):
+        for pos in range(total_seq):
+            pb = int(bt[b, pos // ps].item())
+            all_slots.append(pb * ps + (pos % ps))
+            all_pos.append(pos)
+    slot_t = torch.tensor(all_slots, dtype=torch.int32, device=dev)
+    pos_t = torch.tensor(all_pos, dtype=torch.int32, device=dev)
+    k_src = torch.randn((b_size * total_seq, h_kv, head_dim), dtype=torch.bfloat16, device=dev) * 0.5
+    v_src = torch.randn((b_size * total_seq, h_kv, head_dim), dtype=torch.bfloat16, device=dev) * 0.5
+
+    paged_kv_cache_insert(
+        k_src, v_src, kv_cache, slot_t,
+        k_norm_weight=k_norm_w, rms_norm_eps=1e-6, positions=pos_t, cos_sin_cache=cos_sin,
+        is_neox=True, k_cache_scale=ks_t, v_cache_scale=vs_t,
+    )
+
+    q_buf = torch.randn((b_size, q_len, h_q, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+    sl_buf = torch.full((b_size,), total_seq, dtype=torch.int32, device=dev)
+    out_buf = torch.empty_like(q_buf)
+    lse_buf = torch.empty((b_size, q_len, h_q), dtype=torch.float32, device=dev)
+
+    # Eager check + warmup
+    paged_gqa_fwd(
+        q_buf, kv_cache, block_table=bt, seq_lens=sl_buf, k_scale=ks_t, v_scale=vs_t,
+        sliding_window=2048, causal=True, return_lse=True, out=out_buf, out_lse=lse_buf,
+    )
+    eo, el = paged_gqa_fwd_ref(
+        q_buf, kv_cache, block_table=bt, seq_lens=sl_buf, k_scale=ks_t, v_scale=vs_t,
+        sliding_window=2048, causal=True, return_lse=True,
+    )
+    _assert_close(out_buf, eo, lse_buf, el, f"FP8 insert->read eager D={head_dim}", **_FP8_TOL)
+    torch.cuda.synchronize()
+
+    # Full CUDA Graph capture & replay with in-place mutation of q, seq_lens, k_scale, and v_scale
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        paged_gqa_fwd(
+            q_buf, kv_cache, block_table=bt, seq_lens=sl_buf, k_scale=ks_t, v_scale=vs_t,
+            sliding_window=2048, causal=True, return_lse=True, out=out_buf, out_lse=lse_buf,
+        )
+    clear_workspaces()
+
+    for new_sl, new_ks, new_vs in (([0, 7, 64, total_seq], 0.4, 0.6), ([total_seq, 1, 16, 48], 1.2, 0.25)):
+        q_buf.copy_(torch.randn_like(q_buf) * 0.4)
+        sl_buf.copy_(torch.tensor(new_sl, dtype=torch.int32, device=dev))
+        ks_t.fill_(new_ks)
+        vs_t.fill_(new_vs)
+        g.replay()
+        torch.cuda.synchronize()
+        eo, el = paged_gqa_fwd_ref(
+            q_buf, kv_cache, block_table=bt, seq_lens=sl_buf, k_scale=ks_t, v_scale=vs_t,
+            sliding_window=2048, causal=True, return_lse=True,
+        )
+        _assert_close(out_buf, eo, lse_buf, el, f"FP8 CUDAGraph D={head_dim} sl={new_sl} ks={new_ks}", **_FP8_TOL)

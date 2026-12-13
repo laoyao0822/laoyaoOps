@@ -1,9 +1,9 @@
 """Public `paged_gqa_fwd` API (Standard Paged GQA & Sliding-Window Attention).
 
 Dispatches deterministically to precompiled Blackwell SM100/SM103 offline CUDA AOT
-`.so` symbols via TVM-FFI (`head_dim in {64, 128}`, BF16 Q/K/V/Out, FP32 accumulation & LSE),
-with strict Fail-Fast contract checks, zero silent fallback, zero `cutlass` runtime import,
-zero `.item()` calls, and 100% CUDA Graph compatibility.
+`.so` symbols via TVM-FFI (`head_dim in {64, 128}`, BF16 Q/Out, BF16 or FP8 E4M3 KV cache,
+FP32 accumulation & LSE), with strict Fail-Fast contract checks, zero silent fallback,
+zero `cutlass` runtime import, zero `.item()` calls, and 100% CUDA Graph compatibility.
 """
 
 from __future__ import annotations
@@ -21,9 +21,12 @@ from laoyao_ops.kernels.sm100.full_attn.paged_gqa import paged_gqa_launch_config
 __all__ = ["paged_gqa_fwd"]
 
 _FLT32_MAX: float = 3.4028234e38
-_PAGED_GQA_KEYS: dict[int, StaticKey] = {
-    64: canonicalize_key(dtype="bf16", head_dim=64),
-    128: canonicalize_key(dtype="bf16", head_dim=128),
+_SUPPORTED_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn, torch.uint8)
+_PAGED_GQA_KEYS: dict[tuple[str, int], StaticKey] = {
+    ("bf16", 64): canonicalize_key(dtype="bf16", head_dim=64),
+    ("bf16", 128): canonicalize_key(dtype="bf16", head_dim=128),
+    ("fp8_e4m3", 64): canonicalize_key(dtype="fp8_e4m3", head_dim=64),
+    ("fp8_e4m3", 128): canonicalize_key(dtype="fp8_e4m3", head_dim=128),
 }
 _SM_COUNT_CACHE: dict[int, int] = {}
 
@@ -65,12 +68,43 @@ def _check_align16(op: str, name: str, t: torch.Tensor) -> None:
         raise ValueError(f"{op}: {name} must be 16-byte aligned")
 
 
-def _check_bf16_strides_align16(op: str, name: str, t: torch.Tensor) -> None:
+def _check_strides_align16(op: str, name: str, t: torch.Tensor, elem_bytes: int) -> None:
     for dim_idx in range(t.ndim - 1):
-        if t.size(dim_idx) > 1 and ((t.stride(dim_idx) * 2) & 15) != 0:
+        if t.size(dim_idx) > 1 and ((t.stride(dim_idx) * elem_bytes) & 15) != 0:
             raise ValueError(
                 f"{op}: {name}.stride({dim_idx}) ({t.stride(dim_idx)}) must be 16-byte aligned"
             )
+
+
+def _check_scale_arg(
+    op: str,
+    name: str,
+    scale: Optional[Union[torch.Tensor, float]],
+    dev: torch.device,
+) -> tuple[torch.Tensor, float, int]:
+    """Validate optional static FP8 dequantization scale (0D/1-element CUDA FP32 tensor, float, or None)."""
+    if scale is None:
+        return get_typed_workspace("_paged_gqa_dummy_f32", 1, torch.float32, dev), 1.0, 0
+    if isinstance(scale, torch.Tensor):
+        if (
+            not scale.is_cuda
+            or scale.device != dev
+            or scale.dtype != torch.float32
+            or scale.numel() != 1
+            or not scale.is_contiguous()
+        ):
+            raise ValueError(
+                f"{op}: {name} tensor must be a contiguous 0D or 1-element CUDA float32 tensor on {dev}, "
+                f"got shape={tuple(scale.shape)}, dtype={scale.dtype}, device={scale.device}"
+            )
+        if (scale.data_ptr() & 3) != 0:
+            raise ValueError(f"{op}: {name} must be 4-byte aligned")
+        return scale.reshape(1), 1.0, 1
+    return (
+        get_typed_workspace("_paged_gqa_dummy_f32", 1, torch.float32, dev),
+        _check_f32_scalar(op, name, scale),
+        0,
+    )
 
 
 def paged_gqa_fwd(
@@ -84,6 +118,8 @@ def paged_gqa_fwd(
     cu_seqlens_q: Optional[torch.Tensor] = None,
     max_q_len: Optional[int] = None,
     sm_scale: Optional[float] = None,
+    k_scale: Optional[Union[torch.Tensor, float]] = None,
+    v_scale: Optional[Union[torch.Tensor, float]] = None,
     sliding_window: Optional[int] = None,
     causal: bool = True,
     page_size: Optional[int] = None,
@@ -92,21 +128,25 @@ def paged_gqa_fwd(
     out: Optional[torch.Tensor] = None,
     out_lse: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-    """Standard Paged GQA & Sliding-Window Attention Forward (BF16, `head_dim in {64, 128}`).
+    """Standard Paged GQA & Sliding-Window Attention Forward (BF16 Q/Out, BF16 or FP8 E4M3 KV, `head_dim in {64, 128}`).
 
     Args:
         q: `[B, Q, H_q, D]` (uniform multi-token decode/draft) or `[T, H_q, D]` (uniform `T = B*Q`
             when `cu_seqlens_q is None`, or varlen prefill/mixed when `cu_seqlens_q` is provided),
             BF16 with `stride(-1) == 1` and 16B-aligned inner strides.
-        kv_cache: Unified paged KV pool `[num_blocks, 2, page_size, H_kv, D]` BF16 (mutually
-            exclusive with `k_cache`/`v_cache`).
-        k_cache: Separated K pool `[num_blocks, page_size, H_kv, D]` BF16.
-        v_cache: Separated V pool `[num_blocks, page_size, H_kv, D]` BF16.
+        kv_cache: Unified paged KV pool `[num_blocks, 2, page_size, H_kv, D]` in `bfloat16`,
+            `float8_e4m3fn`, or `uint8` (FP8 E4M3 view); mutually exclusive with `k_cache`/`v_cache`.
+        k_cache: Separated K pool `[num_blocks, page_size, H_kv, D]` in `bfloat16`, `float8_e4m3fn`, or `uint8`.
+        v_cache: Separated V pool `[num_blocks, page_size, H_kv, D]` in matching dtype with `k_cache`.
         block_table: `[B, max_blocks]` int32 physical block IDs (`stride(1) == 1`).
         seq_lens: `[B]` contiguous int32 KV sequence lengths.
         cu_seqlens_q: Optional `[B + 1]` contiguous int32 cumulative query lengths (only with 3D `q`).
         max_q_len: Optional host hint for varlen launch heuristic (never causes GPU-CPU sync).
         sm_scale: Softmax scale (defaults to `head_dim ** -0.5`).
+        k_scale: Optional static per-tensor FP8 K dequantization scale (`float` or 0D/1-element
+            CUDA FP32 tensor; default 1.0 for FP8 KV; must be None for BF16 KV).
+        v_scale: Optional static per-tensor FP8 V dequantization scale (`float` or 0D/1-element
+            CUDA FP32 tensor; default 1.0 for FP8 KV; must be None for BF16 KV).
         sliding_window: `None` or `<= 0` for Full Attention; `W > 0` for sliding window of size `W`
             (`causal=True`: `[q_pos - W + 1, q_pos]`; `causal=False`: symmetric `[q_pos - W + 1, q_pos + W - 1]`).
         causal: Causal masking flag (default True).
@@ -129,10 +169,9 @@ def paged_gqa_fwd(
             f"got shape={tuple(q.shape)}, stride={q.stride()}"
         )
     head_dim = q.size(-1)
-    static_key = _PAGED_GQA_KEYS.get(head_dim)
-    if static_key is None:
+    if head_dim not in (64, 128):
         raise ValueError(f"{op}: head_dim must be 64 or 128, got {head_dim}")
-    _check_bf16_strides_align16(op, "q", q)
+    _check_strides_align16(op, "q", q, 2)
 
     if seq_lens.ndim != 1 or seq_lens.dtype != torch.int32 or not seq_lens.is_contiguous():
         raise ValueError(
@@ -209,19 +248,22 @@ def paged_gqa_fwd(
             raise ValueError(f"{op}: pass either kv_cache or (k_cache, v_cache), not both")
         if (
             kv_cache.ndim != 5
-            or kv_cache.dtype != torch.bfloat16
+            or kv_cache.dtype not in _SUPPORTED_KV_DTYPES
             or kv_cache.size(1) != 2
             or kv_cache.size(4) != head_dim
             or kv_cache.stride(4) != 1
         ):
             raise ValueError(
-                f"{op}: kv_cache must be 5D bfloat16 [num_blocks, 2, page_size, H_kv, {head_dim}] "
-                f"with stride(4)==1, got shape={tuple(kv_cache.shape)}, dtype={kv_cache.dtype}, "
-                f"stride={kv_cache.stride()}"
+                f"{op}: kv_cache must be 5D [num_blocks, 2, page_size, H_kv, {head_dim}] in "
+                f"{_SUPPORTED_KV_DTYPES} with stride(4)==1, got shape={tuple(kv_cache.shape)}, "
+                f"dtype={kv_cache.dtype}, stride={kv_cache.stride()}"
             )
-        _check_bf16_strides_align16(op, "kv_cache", kv_cache)
-        k_view = kv_cache.select(1, 0)
-        v_view = kv_cache.select(1, 1)
+        kv_dtype = kv_cache.dtype
+        is_fp8 = kv_dtype != torch.bfloat16
+        kv_elem_bytes = 1 if is_fp8 else 2
+        _check_strides_align16(op, "kv_cache", kv_cache, kv_elem_bytes)
+        k_raw = kv_cache.select(1, 0)
+        v_raw = kv_cache.select(1, 1)
         cache_page_size = kv_cache.size(2)
         num_kv_heads = kv_cache.size(3)
         min_block_elems = 2 * cache_page_size * num_kv_heads * head_dim
@@ -233,27 +275,42 @@ def paged_gqa_fwd(
         if (
             k_cache.ndim != 4
             or v_cache.ndim != 4
-            or k_cache.dtype != torch.bfloat16
-            or v_cache.dtype != torch.bfloat16
+            or k_cache.dtype not in _SUPPORTED_KV_DTYPES
+            or v_cache.dtype != k_cache.dtype
             or k_cache.shape != v_cache.shape
             or k_cache.size(3) != head_dim
             or k_cache.stride(3) != 1
             or v_cache.stride(3) != 1
         ):
             raise ValueError(
-                f"{op}: k_cache and v_cache must be matching 4D bfloat16 [num_blocks, page_size, H_kv, {head_dim}] "
-                f"with stride(3)==1, got k={tuple(k_cache.shape)}/{k_cache.dtype}/{k_cache.stride()}, "
+                f"{op}: k_cache and v_cache must be matching 4D [num_blocks, page_size, H_kv, {head_dim}] "
+                f"in {_SUPPORTED_KV_DTYPES} with stride(3)==1, got "
+                f"k={tuple(k_cache.shape)}/{k_cache.dtype}/{k_cache.stride()}, "
                 f"v={tuple(v_cache.shape)}/{v_cache.dtype}/{v_cache.stride()}"
             )
-        _check_bf16_strides_align16(op, "k_cache", k_cache)
-        _check_bf16_strides_align16(op, "v_cache", v_cache)
-        k_view = k_cache
-        v_view = v_cache
+        kv_dtype = k_cache.dtype
+        is_fp8 = kv_dtype != torch.bfloat16
+        kv_elem_bytes = 1 if is_fp8 else 2
+        _check_strides_align16(op, "k_cache", k_cache, kv_elem_bytes)
+        _check_strides_align16(op, "v_cache", v_cache, kv_elem_bytes)
+        k_raw = k_cache
+        v_raw = v_cache
         cache_page_size = k_cache.size(1)
         num_kv_heads = k_cache.size(2)
         min_block_elems = cache_page_size * num_kv_heads * head_dim
         default_k_bs = int(k_cache.stride(0))
         default_v_bs = int(v_cache.stride(0))
+
+    if not is_fp8 and (k_scale is not None or v_scale is not None):
+        raise ValueError(
+            f"{op}: k_scale and v_scale are only valid for FP8 KV caches, got {kv_dtype}"
+        )
+
+    k_view = k_raw.view(torch.uint8) if kv_dtype == torch.float8_e4m3fn else k_raw
+    v_view = v_raw.view(torch.uint8) if kv_dtype == torch.float8_e4m3fn else v_raw
+    static_key = _PAGED_GQA_KEYS[("fp8_e4m3" if is_fp8 else "bf16", head_dim)]
+    kv_align_elems = 16 // kv_elem_bytes
+    kv_align_mask = kv_align_elems - 1
 
     if cache_page_size < 1:
         raise ValueError(f"{op}: cache page_size must be >= 1, got {cache_page_size}")
@@ -282,16 +339,17 @@ def paged_gqa_fwd(
             if kv_cache is not None
             else eff_page_size * num_kv_heads * head_dim
         )
-        if bs_val < eff_min_elems or (bs_val & 7) != 0:
+        if bs_val < eff_min_elems or (bs_val & kv_align_mask) != 0:
             raise ValueError(
-                f"{op}: block_stride ({bs_val}) must be >= {eff_min_elems} and 8-element (16B) aligned"
+                f"{op}: block_stride ({bs_val}) must be >= {eff_min_elems} and "
+                f"{kv_align_elems}-element (16B) aligned"
             )
         k_bs = bs_val
         v_bs = bs_val
 
-    if (k_bs & 7) != 0 or (v_bs & 7) != 0:
+    if (k_bs & kv_align_mask) != 0 or (v_bs & kv_align_mask) != 0:
         raise ValueError(
-            f"{op}: effective block strides ({k_bs}, {v_bs}) must be 8-element (16B) aligned"
+            f"{op}: effective block strides ({k_bs}, {v_bs}) must be {kv_align_elems}-element (16B) aligned"
         )
     if k_view.size(0) > 1 and (k_bs < min_block_elems and block_stride is None):
         raise ValueError(
@@ -325,7 +383,7 @@ def paged_gqa_fwd(
             )
         if out.device != dev:
             raise ValueError(f"{op}: out must be on {dev}, got {out.device}")
-        _check_bf16_strides_align16(op, "out", out)
+        _check_strides_align16(op, "out", out, 2)
         out_t = out
 
     if not return_lse and out_lse is not None:
@@ -346,6 +404,12 @@ def paged_gqa_fwd(
     else:
         lse_t = None
         has_lse = 0
+
+    scale_args = (
+        (*_check_scale_arg(op, "k_scale", k_scale, dev), *_check_scale_arg(op, "v_scale", v_scale, dev))
+        if is_fp8
+        else ()
+    )
 
     fn = require_aot_kernel(op, static_key, device_index=dev.index)
     if b_size == 0 or t_total == 0:
@@ -408,5 +472,6 @@ def paged_gqa_fwd(
         has_lse,
         bm,
         num_splits,
+        *scale_args,
     )
     return (out_t, lse_t) if return_lse else out_t

@@ -4,8 +4,8 @@ Provides:
 - `paged_gqa_workspace_bytes(...)`: exact workspace byte requirement matching `paged_gqa.cu`.
 - `paged_gqa_launch_config(...)`: deterministic CUDA-Graph-safe `(bm, num_splits, workspace_bytes)`
   planner (window-aware Split-KV, zero host `.item()`).
-- `get_paged_gqa_aot_specs()`: returns the 2 `CudaAotSpec` build units
-  (`dtype="bf16", head_dim=64` and `dtype="bf16", head_dim=128`) compiled via `nvcc`
+- `get_paged_gqa_aot_specs()`: returns the 4 `CudaAotSpec` build units
+  (`dtype in {"bf16", "fp8_e4m3"}` x `head_dim in {64, 128}`) compiled via `nvcc`
   into `liblaoyao_ops.so` with TVM-FFI exports.
 """
 
@@ -139,31 +139,37 @@ def paged_gqa_launch_config(
 
 
 def get_paged_gqa_aot_specs() -> list[CudaAotSpec]:
-    """Return offline CUDA AOT specs for `paged_gqa_fwd` (BF16 head_dim=64 and head_dim=128)."""
+    """Return offline CUDA AOT specs for `paged_gqa_fwd` (BF16 & FP8 E4M3, head_dim in {64, 128})."""
     src = str(_CU_PATH)
-    return [
-        CudaAotSpec(
-            op_name="paged_gqa_fwd",
-            static_key=canonicalize_key(dtype="bf16", head_dim=64),
-            source_path=src,
-            extra_nvcc_flags=("-DLAOYAO_PAGED_GQA_HEAD_DIM=64",),
-            description=(
-                "Blackwell SM100/SM103 Paged GQA & Sliding-Window Attention Forward "
-                "(BF16, head_dim=64: dual tcgen05.mma M=64 zero-bubble persistent 4-CTA/SM "
-                "128-col TMEM + M=128 2-CTA/SM 256-col TMEM, SW128 4D TMA with L2::evict_first, "
-                "window-aware Split-KV + PDL)"
-            ),
-        ),
-        CudaAotSpec(
-            op_name="paged_gqa_fwd",
-            static_key=canonicalize_key(dtype="bf16", head_dim=128),
-            source_path=src,
-            extra_nvcc_flags=("-DLAOYAO_PAGED_GQA_HEAD_DIM=128",),
-            description=(
-                "Blackwell SM100/SM103 Paged GQA & Sliding-Window Attention Forward "
-                "(BF16, head_dim=128: dual tcgen05.mma M=64 zero-bubble persistent 2-CTA/SM "
-                "256-col TMEM + M=128 1-CTA/SM 512-col TMEM, SW128 4D TMA with L2::evict_first, "
-                "window-aware Split-KV + PDL)"
-            ),
-        ),
-    ]
+    specs: list[CudaAotSpec] = []
+    for kv_dtype, fp8_flag, label in (
+        ("bf16", 0, "BF16"),
+        ("fp8_e4m3", 1, "FP8 E4M3 KV"),
+    ):
+        for head_dim in (64, 128):
+            layout_desc = (
+                "M=64 4-CTA/SM 128-col TMEM + M=128 2-CTA/SM 256-col TMEM"
+                if head_dim == 64
+                else (
+                    "M=64 2-CTA/SM 256-col TMEM + M=128 2-CTA/SM 256-col TMEM"
+                    if fp8_flag
+                    else "M=64 2-CTA/SM 256-col TMEM + M=128 1-CTA/SM 512-col TMEM"
+                )
+            )
+            specs.append(
+                CudaAotSpec(
+                    op_name="paged_gqa_fwd",
+                    static_key=canonicalize_key(dtype=kv_dtype, head_dim=head_dim),
+                    source_path=src,
+                    extra_nvcc_flags=(
+                        f"-DLAOYAO_PAGED_GQA_HEAD_DIM={head_dim}",
+                        f"-DLAOYAO_PAGED_GQA_KV_FP8={fp8_flag}",
+                    ),
+                    description=(
+                        f"Blackwell SM100/SM103 Paged GQA & Sliding-Window Attention Forward "
+                        f"({label}, head_dim={head_dim}: dual tcgen05.mma zero-bubble persistent "
+                        f"{layout_desc}, 4D TMA with L2::evict_first, window-aware Split-KV + PDL)"
+                    ),
+                )
+            )
+    return specs

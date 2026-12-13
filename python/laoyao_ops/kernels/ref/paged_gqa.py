@@ -35,6 +35,8 @@ def paged_gqa_fwd_ref(
     cu_seqlens_q: Optional[torch.Tensor] = None,
     max_q_len: Optional[int] = None,
     sm_scale: Optional[float] = None,
+    k_scale: Optional[Union[torch.Tensor, float]] = None,
+    v_scale: Optional[Union[torch.Tensor, float]] = None,
     sliding_window: Optional[int] = None,
     causal: bool = True,
     page_size: Optional[int] = None,
@@ -87,6 +89,21 @@ def paged_gqa_fwd_ref(
         assert k_cache is not None and v_cache is not None
         k_4d = _as_strided_kv_4d(k_cache, block_stride)
         v_4d = _as_strided_kv_4d(v_cache, block_stride)
+
+    if k_4d.dtype == torch.uint8:
+        k_4d = k_4d.view(torch.float8_e4m3fn)
+    if v_4d.dtype == torch.uint8:
+        v_4d = v_4d.view(torch.float8_e4m3fn)
+    ks_f = (
+        1.0
+        if k_scale is None
+        else (float(k_scale.item()) if isinstance(k_scale, torch.Tensor) else float(k_scale))
+    )
+    vs_f = (
+        1.0
+        if v_scale is None
+        else (float(v_scale.item()) if isinstance(v_scale, torch.Tensor) else float(v_scale))
+    )
 
     eff_page_size = k_4d.size(1) if page_size is None else int(page_size)
     num_kv_heads = k_4d.size(2)
@@ -157,9 +174,9 @@ def paged_gqa_fwd_ref(
         valid_k = p_blk >= 0
         p_blk_safe = p_blk.clamp(min=0)
 
-        # Gather [span, H_kv, D] in FP32 and zero any invalid (-1) slots
-        k_span = k_4d[p_blk_safe, t_off].float()  # [span, H_kv, D]
-        v_span = v_4d[p_blk_safe, t_off].float()  # [span, H_kv, D]
+        # Gather [span, H_kv, D] in FP32, apply FP8 scales, and zero any invalid (-1) slots
+        k_span = k_4d[p_blk_safe, t_off].float() * ks_f  # [span, H_kv, D]
+        v_span = v_4d[p_blk_safe, t_off].float() * vs_f  # [span, H_kv, D]
         if not bool(valid_k.all().item()):
             zero_kv = torch.zeros_like(k_span)
             k_span = torch.where(valid_k[:, None, None], k_span, zero_kv)
