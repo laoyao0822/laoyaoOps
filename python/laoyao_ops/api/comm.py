@@ -3,10 +3,11 @@
 High-bandwidth NVLink/NVSwitch collectives built over PyTorch symmetric memory
 (`torch.distributed._symmetric_memory`), aligned with `MegaMoESymmBuffer`:
 - Two size-specialized regimes sharing the same `3 * stage_bytes` symmetric buffer:
-  1. Direct 3-stage lock-free Lamport for Decode / small-medium payloads (zero entry barrier,
-     bounded SM footprint `<= 32/64` CTAs + Blackwell PDL for dual-stream GEMM overlap).
-  2. Single-launch CTA-major large-payload path (Recursive-Doubling Hypercube AG / 1-Hop
-     Peer-Burst exact-FP32 RS) for prefill / large chunks (`>= 48 MiB` RS or `> stage_bytes` AG).
+  1. Direct 3-stage lock-free Lamport (`total_bytes <= stage_bytes`, Decode & medium payloads):
+     fine-grained 1-pack/thread CTAs (role-specialized RS), zero entry barrier, zero exit system
+     fence (`red.async.release.global.gpu`), early Blackwell PDL trigger, and ready-first polling.
+  2. Single-launch CTA-major large-payload path (`total_bytes > stage_bytes`):
+     Recursive-Doubling Hypercube AG / 1-Hop Peer-Burst exact-FP32 RS.
 - Zero CPU sync (100% Full CUDA Graph capture/replay safe, freely interleaving Direct & Large).
 - Automatic 16B-aligned chunking with no max tensor size limit.
 - Supports `world_size in {2, 4, 6, 8}` and `dtype in {bfloat16, float16, float32}`

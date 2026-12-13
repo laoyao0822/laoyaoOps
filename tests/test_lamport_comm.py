@@ -297,18 +297,31 @@ def _run_distributed_tests() -> None:
                         _ref_reduce_scatter_fp32(x_big_rs, rank, world_size),
                         f"RS large t_ep={t_big}",
                     )
-                    # Interleave Direct immediately after Large (verifies stage-2 clean & dirty[0..1] recovery!)
-                    x_sm_ag = torch.randn((16, 7168), dtype=torch.bfloat16, device=dev)
+                    # Interleave Direct (both tiny 1-CTA metadata AG and role-specialized RS)
+                    # immediately after Large to exercise stage-0 gate & stage-2 recovery.
+                    x_meta_sm = torch.randint(0, 10000, (4,), dtype=torch.int32, device=dev).view(torch.float32)
                     _assert_ag_exact(
-                        lamport_all_gather(x_sm_ag, buf),
-                        _ref_all_gather(x_sm_ag, world_size),
-                        f"AG small after large t_ep={t_big}",
+                        lamport_all_gather(x_meta_sm, buf),
+                        _ref_all_gather(x_meta_sm, world_size),
+                        f"AG meta(4) after large t_ep={t_big}",
+                    )
+                    x_big_rs2 = torch.randn((world_size * t_big, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+                    _assert_rs_parity(
+                        lamport_reduce_scatter(x_big_rs2, buf),
+                        _ref_reduce_scatter_fp32(x_big_rs2, rank, world_size),
+                        f"RS large-2 t_ep={t_big}",
                     )
                     x_sm_rs = torch.randn((world_size * 16, 7168), dtype=torch.bfloat16, device=dev) * 0.25
                     _assert_rs_parity(
                         lamport_reduce_scatter(x_sm_rs, buf),
                         _ref_reduce_scatter_fp32(x_sm_rs, rank, world_size),
-                        f"RS small after large t_ep={t_big}",
+                        f"RS small directly after large t_ep={t_big}",
+                    )
+                    x_sm_ag = torch.randn((16, 7168), dtype=torch.bfloat16, device=dev)
+                    _assert_ag_exact(
+                        lamport_all_gather(x_sm_ag, buf),
+                        _ref_all_gather(x_sm_ag, world_size),
+                        f"AG small after RS t_ep={t_big}",
                     )
 
                 # Rapid alternating Large AG <-> Large RS with varying sizes (verifies CTA-major isolation)
@@ -523,7 +536,7 @@ def _run_benchmarks() -> None:
             )
             print("-" * 86)
 
-        for t_ep in (8, 16, 32, 64, 128, 256, 512, 768, 1024, 1152):
+        for t_ep in (6, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1152):
             x_ag = torch.randn((t_ep, h), dtype=torch.bfloat16, device=dev)
             out_ag = torch.empty((world_size * t_ep, h), dtype=torch.bfloat16, device=dev)
             x_rs = torch.randn((world_size * t_ep, h), dtype=torch.bfloat16, device=dev)
