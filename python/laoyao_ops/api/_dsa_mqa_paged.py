@@ -9,7 +9,6 @@ import torch
 from laoyao_ops._core.dtypes import KVCacheFormat
 from laoyao_ops._core.loader import require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_typed_workspace
 
 __all__ = ["dsa_indexer_mqa_logits_paged"]
 
@@ -20,24 +19,50 @@ _FORMAT_KEYS: dict[KVCacheFormat, StaticKey] = {
     KVCacheFormat.FP8_E4M3: canonicalize_key(kv_format="fp8_e4m3"),
     KVCacheFormat.MXFP4: canonicalize_key(kv_format="mxfp4"),
 }
+_FN_CACHE: dict[tuple[KVCacheFormat, int], object] = {}
+_DUMMY_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_cached_fn(fmt: KVCacheFormat, dev_idx: int):
+    key = (fmt, dev_idx)
+    fn = _FN_CACHE.get(key)
+    if fn is None:
+        fn = require_aot_kernel(_OP_NAME, _FORMAT_KEYS[fmt], device_index=dev_idx)
+        _FN_CACHE[key] = fn
+    return fn
+
+
+def _get_cached_dummies(dev: torch.device, dev_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    pair = _DUMMY_CACHE.get(dev_idx)
+    if pair is None:
+        pair = (
+            torch.empty((1,), dtype=torch.int32, device=dev),
+            torch.empty((1,), dtype=torch.int16, device=dev),
+        )
+        if not torch.cuda.is_current_stream_capturing():
+            _DUMMY_CACHE[dev_idx] = pair
+    return pair
 
 
 def _resolve_kv_format(
     q: torch.Tensor, kv_cache: torch.Tensor, kv_format: Optional[KVCacheFormat | str]
 ) -> KVCacheFormat:
     if kv_format is not None:
+        if kv_format is KVCacheFormat.MXFP4 or kv_format is KVCacheFormat.FP8_E4M3:
+            return kv_format
         fmt = KVCacheFormat(kv_format)
         if fmt not in _FORMAT_KEYS:
             raise ValueError(
                 f"{_OP_NAME}: kv_format must be KVCacheFormat.FP8_E4M3 or KVCacheFormat.MXFP4, got {fmt!r}"
             )
         return fmt
-    if q.dtype == torch.float8_e4m3fn:
+    q_dt = q.dtype
+    if q_dt is torch.float8_e4m3fn:
         return KVCacheFormat.FP8_E4M3
-    if q.dtype == torch.uint8 and kv_cache.shape[-1] == 68:
+    if q_dt is torch.uint8 and kv_cache.shape[-1] == 68:
         return KVCacheFormat.MXFP4
     raise ValueError(
-        f"{_OP_NAME}: cannot infer kv_format from q.dtype={q.dtype} and kv_cache.shape={tuple(kv_cache.shape)}; "
+        f"{_OP_NAME}: cannot infer kv_format from q.dtype={q_dt} and kv_cache.shape={tuple(kv_cache.shape)}; "
         f"pass kv_format explicitly (KVCacheFormat.FP8_E4M3 or KVCacheFormat.MXFP4)"
     )
 
@@ -46,23 +71,28 @@ def _split_bq(t: torch.Tensor, b_size: int, q_len: int) -> torch.Tensor:
     """Zero-copy split of dim 0 `[B*Q, ...]` -> `[B, Q, ...]` preserving arbitrary row stride."""
     if b_size == 0:
         return torch.empty((0, q_len, *t.shape[1:]), dtype=t.dtype, device=t.device)
-    s0 = t.stride(0)
+    st = t.stride()
+    s0 = st[0]
     return torch.as_strided(
         t,
         (b_size, q_len, *t.shape[1:]),
-        (q_len * s0, s0, *t.stride()[1:]),
+        (q_len * s0, s0, *st[1:]),
         storage_offset=t.storage_offset(),
     )
 
 
 def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
     start = t.data_ptr()
-    max_off = sum((sz - 1) * st for sz, st in zip(t.shape, t.stride()))
+    max_off = 0
+    for sz, st in zip(t.shape, t.stride()):
+        max_off += (sz - 1) * st
     return start, start + (max_off + 1) * t.element_size()
 
 
-def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+def _buffers_overlap(a: torch.Tensor, b: torch.Tensor, a_stor: int) -> bool:
     if a.numel() == 0 or b.numel() == 0:
+        return False
+    if a_stor != b.untyped_storage().data_ptr():
         return False
     a_start, a_end = _tensor_byte_span(a)
     b_start, b_end = _tensor_byte_span(b)
@@ -147,34 +177,35 @@ def dsa_indexer_mqa_logits_paged(
     Returns:
         Logits tensor of shape `[B * Q, max_logits_len]` with dtype `out_dtype`.
     """
-    dev = q.device
-    if dev.type != "cuda":
-        raise ValueError(f"{_OP_NAME}: expected CUDA tensors, got device={dev}")
+    dev_idx = q.get_device()
+    if dev_idx < 0:
+        raise ValueError(f"{_OP_NAME}: expected CUDA tensors, got device={q.device}")
 
-    if kv_cache.ndim == 4 and kv_cache.shape[2] == 1:
-        kv_view = kv_cache.squeeze(2)
-    elif kv_cache.ndim == 3:
+    kv_ndim = kv_cache.ndim
+    if kv_ndim == 3:
         kv_view = kv_cache
+    elif kv_ndim == 4 and kv_cache.shape[2] == 1:
+        kv_view = kv_cache.squeeze(2)
     else:
         raise ValueError(
             f"{_OP_NAME}: kv_cache must be 3D [num_blocks, block_size, entry_bytes] "
             f"(or 4D with dim2==1), got shape={tuple(kv_cache.shape)}"
         )
-    if kv_view.dtype != torch.uint8:
+    if kv_view.dtype is not torch.uint8:
         raise ValueError(f"{_OP_NAME}: kv_cache must be uint8, got {kv_view.dtype}")
 
     fmt = _resolve_kv_format(q, kv_view, kv_format)
-    is_fp4 = fmt == KVCacheFormat.MXFP4
-    row_bytes = (_DSA_HEAD_DIM // 2) if is_fp4 else _DSA_HEAD_DIM
-    entry_bytes = row_bytes + 4
+    is_fp4 = fmt is KVCacheFormat.MXFP4
+    row_bytes = 64 if is_fp4 else 128
+    entry_bytes = 68 if is_fp4 else 132
 
     if is_fp4:
-        if q.dtype != torch.uint8:
+        if q.dtype is not torch.uint8:
             raise ValueError(f"{_OP_NAME}: MXFP4 requires uint8 q, got {q.dtype}")
         if q_scales is None:
             raise ValueError(f"{_OP_NAME}: MXFP4 requires q_scales (int32 UE8M0x4)")
     else:
-        if q.dtype != torch.float8_e4m3fn:
+        if q.dtype is not torch.float8_e4m3fn:
             raise ValueError(f"{_OP_NAME}: FP8_E4M3 requires float8_e4m3fn q, got {q.dtype}")
         if q_scales is not None:
             raise ValueError(f"{_OP_NAME}: FP8_E4M3 does not accept q_scales (must be None)")
@@ -184,16 +215,17 @@ def dsa_indexer_mqa_logits_paged(
         raise ValueError(
             f"{_OP_NAME}: kv_cache must have shape [>=1, >=1, {entry_bytes}], got {tuple(kv_view.shape)}"
         )
-    if kv_view.stride(2) != 1 or (block_size > 1 and kv_view.stride(1) != entry_bytes):
+    kv_st = kv_view.stride()
+    if kv_st[2] != 1 or (block_size > 1 and kv_st[1] != entry_bytes):
         raise ValueError(
-            f"{_OP_NAME}: kv_cache inner strides must be (..., {entry_bytes}, 1), got {kv_view.stride()}"
+            f"{_OP_NAME}: kv_cache inner strides must be (..., {entry_bytes}, 1), got {kv_st}"
         )
-    if num_blocks > 1 and kv_view.stride(0) < block_size * entry_bytes:
+    if num_blocks > 1 and kv_st[0] < block_size * entry_bytes:
         raise ValueError(
-            f"{_OP_NAME}: kv_cache.stride(0)={kv_view.stride(0)} < block_size*entry_bytes={block_size * entry_bytes}"
+            f"{_OP_NAME}: kv_cache.stride(0)={kv_st[0]} < block_size*entry_bytes={block_size * entry_bytes}"
         )
 
-    if block_table.ndim != 2 or block_table.dtype != torch.int32:
+    if block_table.ndim != 2 or block_table.dtype is not torch.int32:
         raise ValueError(
             f"{_OP_NAME}: block_table must be 2D int32 [B, max_num_blocks], "
             f"got shape={tuple(block_table.shape)}, dtype={block_table.dtype}"
@@ -203,21 +235,24 @@ def dsa_indexer_mqa_logits_paged(
         raise ValueError(f"{_OP_NAME}: block_table.stride(1) must be 1, got {block_table.stride()}")
 
     # Resolve (B, Q, H) and normalize q to 4D [B, Q, H, row_bytes] uint8 without copies.
-    if q.ndim == 4:
-        if q.shape[0] != b_size or q.shape[3] != row_bytes:
+    q_ndim = q.ndim
+    q_shape = q.shape
+    q_st = q.stride()
+    if q_ndim == 4:
+        if q_shape[0] != b_size or q_shape[3] != row_bytes:
             raise ValueError(
-                f"{_OP_NAME}: 4D q must have shape ({b_size}, Q, H, {row_bytes}), got {tuple(q.shape)}"
+                f"{_OP_NAME}: 4D q must have shape ({b_size}, Q, H, {row_bytes}), got {tuple(q_shape)}"
             )
-        q_len, num_heads = q.shape[1], q.shape[2]
+        q_len, num_heads = q_shape[1], q_shape[2]
         if next_n is not None and next_n != q_len:
             raise ValueError(f"{_OP_NAME}: next_n={next_n} mismatches q.shape[1]={q_len}")
-        if q.stride(3) != 1 or (num_heads > 1 and q.stride(2) != row_bytes):
-            raise ValueError(f"{_OP_NAME}: 4D q inner strides must be (..., {row_bytes}, 1), got {q.stride()}")
-        q_u8_4d = q.view(torch.uint8)
-    elif q.ndim == 3:
-        if q.shape[2] != row_bytes:
-            raise ValueError(f"{_OP_NAME}: 3D q must have last dim {row_bytes}, got {tuple(q.shape)}")
-        total_rows, num_heads = q.shape[0], q.shape[1]
+        if q_st[3] != 1 or (num_heads > 1 and q_st[2] != row_bytes):
+            raise ValueError(f"{_OP_NAME}: 4D q inner strides must be (..., {row_bytes}, 1), got {q_st}")
+        q_u8_4d = q if is_fp4 else q.view(torch.uint8)
+    elif q_ndim == 3:
+        if q_shape[2] != row_bytes:
+            raise ValueError(f"{_OP_NAME}: 3D q must have last dim {row_bytes}, got {tuple(q_shape)}")
+        total_rows, num_heads = q_shape[0], q_shape[1]
         if next_n is not None:
             if next_n < 1:
                 raise ValueError(f"{_OP_NAME}: next_n must be >= 1, got {next_n}")
@@ -236,26 +271,28 @@ def dsa_indexer_mqa_logits_paged(
                     f"{_OP_NAME}: 3D q.shape[0]={total_rows} is not divisible by B={b_size}"
                 )
             q_len = total_rows // b_size
-        if q.stride(2) != 1 or (num_heads > 1 and q.stride(1) != row_bytes):
-            raise ValueError(f"{_OP_NAME}: 3D q inner strides must be (..., {row_bytes}, 1), got {q.stride()}")
-        q_u8_4d = _split_bq(q.view(torch.uint8), b_size, q_len)
+        if q_st[2] != 1 or (num_heads > 1 and q_st[1] != row_bytes):
+            raise ValueError(f"{_OP_NAME}: 3D q inner strides must be (..., {row_bytes}, 1), got {q_st}")
+        q_u8_4d = _split_bq(q if is_fp4 else q.view(torch.uint8), b_size, q_len)
     else:
-        raise ValueError(f"{_OP_NAME}: q must be 3D or 4D, got ndim={q.ndim}")
+        raise ValueError(f"{_OP_NAME}: q must be 3D or 4D, got ndim={q_ndim}")
 
     if q_len < 1 or num_heads < 1:
         raise ValueError(f"{_OP_NAME}: Q and H must be >= 1, got Q={q_len}, H={num_heads}")
 
     # Normalize weights to 3D [B, Q, H].
-    if weights.dtype not in (torch.float32, torch.bfloat16):
-        raise ValueError(f"{_OP_NAME}: weights must be float32 or bfloat16, got {weights.dtype}")
-    if weights.ndim == 3:
+    w_dt = weights.dtype
+    if w_dt is not torch.float32 and w_dt is not torch.bfloat16:
+        raise ValueError(f"{_OP_NAME}: weights must be float32 or bfloat16, got {w_dt}")
+    w_ndim = weights.ndim
+    if w_ndim == 3:
         if weights.shape != (b_size, q_len, num_heads):
             raise ValueError(
                 f"{_OP_NAME}: 3D weights must have shape ({b_size}, {q_len}, {num_heads}), "
                 f"got {tuple(weights.shape)}"
             )
         w_3d = weights
-    elif weights.ndim == 2:
+    elif w_ndim == 2:
         if weights.shape != (b_size * q_len, num_heads):
             raise ValueError(
                 f"{_OP_NAME}: 2D weights must have shape ({b_size * q_len}, {num_heads}), "
@@ -263,23 +300,26 @@ def dsa_indexer_mqa_logits_paged(
             )
         w_3d = _split_bq(weights, b_size, q_len)
     else:
-        raise ValueError(f"{_OP_NAME}: weights must be 2D or 3D, got ndim={weights.ndim}")
+        raise ValueError(f"{_OP_NAME}: weights must be 2D or 3D, got ndim={w_ndim}")
     if num_heads > 1 and w_3d.stride(2) != 1:
         raise ValueError(f"{_OP_NAME}: weights innermost stride must be 1, got {w_3d.stride()}")
+
+    dummy_i32, dummy_i16 = _get_cached_dummies(q.device, dev_idx)
 
     # Normalize q_scales to 3D [B, Q, H] int32 for MXFP4.
     if is_fp4:
         assert q_scales is not None
-        if q_scales.dtype != torch.int32:
+        if q_scales.dtype is not torch.int32:
             raise ValueError(f"{_OP_NAME}: q_scales must be int32, got {q_scales.dtype}")
-        if q_scales.ndim == 3:
+        qsc_ndim = q_scales.ndim
+        if qsc_ndim == 3:
             if q_scales.shape != (b_size, q_len, num_heads):
                 raise ValueError(
                     f"{_OP_NAME}: 3D q_scales must have shape ({b_size}, {q_len}, {num_heads}), "
                     f"got {tuple(q_scales.shape)}"
                 )
             qsc_3d = q_scales
-        elif q_scales.ndim == 2:
+        elif qsc_ndim == 2:
             if q_scales.shape != (b_size * q_len, num_heads):
                 raise ValueError(
                     f"{_OP_NAME}: 2D q_scales must have shape ({b_size * q_len}, {num_heads}), "
@@ -287,21 +327,22 @@ def dsa_indexer_mqa_logits_paged(
                 )
             qsc_3d = _split_bq(q_scales, b_size, q_len)
         else:
-            raise ValueError(f"{_OP_NAME}: q_scales must be 2D or 3D, got ndim={q_scales.ndim}")
+            raise ValueError(f"{_OP_NAME}: q_scales must be 2D or 3D, got ndim={qsc_ndim}")
         if num_heads > 1 and qsc_3d.stride(2) != 1:
             raise ValueError(f"{_OP_NAME}: q_scales innermost stride must be 1, got {qsc_3d.stride()}")
     else:
-        qsc_3d = get_typed_workspace("dsa_mqa_paged_dummy_i32", 1, torch.int32, dev)
+        qsc_3d = dummy_i32
 
     # Normalize context_lens / per_token_seq_lens.
     if per_token_seq_lens is not None:
-        if per_token_seq_lens.dtype != torch.int32:
+        if per_token_seq_lens.dtype is not torch.int32:
             raise ValueError(
                 f"{_OP_NAME}: per_token_seq_lens must be int32, got {per_token_seq_lens.dtype}"
             )
-        if per_token_seq_lens.ndim == 2 and per_token_seq_lens.shape == (b_size, q_len):
+        ptl_ndim = per_token_seq_lens.ndim
+        if ptl_ndim == 2 and per_token_seq_lens.shape == (b_size, q_len):
             ptl_2d = per_token_seq_lens
-        elif per_token_seq_lens.ndim == 1 and per_token_seq_lens.shape == (b_size * q_len,):
+        elif ptl_ndim == 1 and per_token_seq_lens.shape == (b_size * q_len,):
             ptl_2d = _split_bq(per_token_seq_lens, b_size, q_len)
         else:
             raise ValueError(
@@ -310,22 +351,11 @@ def dsa_indexer_mqa_logits_paged(
             )
         if q_len > 1 and ptl_2d.stride(1) != 1:
             raise ValueError(f"{_OP_NAME}: per_token_seq_lens stride(1) must be 1, got {ptl_2d.stride()}")
-        ctx_arg = get_typed_workspace("dsa_mqa_paged_dummy_i32", 1, torch.int32, dev)
+        ctx_arg = dummy_i32
         ptl_arg = ptl_2d
         use_ptl = 1
-    elif context_lens.ndim == 2:
-        if context_lens.dtype != torch.int32 or context_lens.shape != (b_size, q_len):
-            raise ValueError(
-                f"{_OP_NAME}: 2D context_lens must be int32 ({b_size}, {q_len}), "
-                f"got shape={tuple(context_lens.shape)}, dtype={context_lens.dtype}"
-            )
-        if q_len > 1 and context_lens.stride(1) != 1:
-            raise ValueError(f"{_OP_NAME}: 2D context_lens stride(1) must be 1, got {context_lens.stride()}")
-        ctx_arg = get_typed_workspace("dsa_mqa_paged_dummy_i32", 1, torch.int32, dev)
-        ptl_arg = context_lens
-        use_ptl = 1
     elif context_lens.ndim == 1:
-        if context_lens.dtype != torch.int32 or context_lens.shape != (b_size,):
+        if context_lens.dtype is not torch.int32 or context_lens.shape != (b_size,):
             raise ValueError(
                 f"{_OP_NAME}: 1D context_lens must be int32 ({b_size},), "
                 f"got shape={tuple(context_lens.shape)}, dtype={context_lens.dtype}"
@@ -333,88 +363,118 @@ def dsa_indexer_mqa_logits_paged(
         if b_size > 1 and context_lens.stride(0) != 1:
             raise ValueError(f"{_OP_NAME}: context_lens must be contiguous, got stride={context_lens.stride()}")
         ctx_arg = context_lens
-        ptl_arg = get_typed_workspace("dsa_mqa_paged_dummy_i32", 1, torch.int32, dev)
+        ptl_arg = dummy_i32
         use_ptl = 0
+    elif context_lens.ndim == 2:
+        if context_lens.dtype is not torch.int32 or context_lens.shape != (b_size, q_len):
+            raise ValueError(
+                f"{_OP_NAME}: 2D context_lens must be int32 ({b_size}, {q_len}), "
+                f"got shape={tuple(context_lens.shape)}, dtype={context_lens.dtype}"
+            )
+        if q_len > 1 and context_lens.stride(1) != 1:
+            raise ValueError(f"{_OP_NAME}: 2D context_lens stride(1) must be 1, got {context_lens.stride()}")
+        ctx_arg = dummy_i32
+        ptl_arg = context_lens
+        use_ptl = 1
     else:
         raise ValueError(f"{_OP_NAME}: context_lens must be 1D or 2D, got ndim={context_lens.ndim}")
 
+    bq = b_size * q_len
+
     # Resolve out_dtype and max_logits_len.
     if out is not None:
-        if out.ndim != 2 or out.shape[0] != b_size * q_len:
+        out_shape = out.shape
+        out_dt = out.dtype
+        if out.ndim != 2 or out_shape[0] != bq:
             raise ValueError(
-                f"{_OP_NAME}: out must be 2D ({b_size * q_len}, max_logits_len), got {tuple(out.shape)}"
+                f"{_OP_NAME}: out must be 2D ({bq}, max_logits_len), got {tuple(out_shape)}"
             )
-        if out.dtype not in (torch.float32, torch.bfloat16):
-            raise ValueError(f"{_OP_NAME}: out dtype must be float32 or bfloat16, got {out.dtype}")
-        if out_dtype is not None and out.dtype != out_dtype:
-            raise ValueError(f"{_OP_NAME}: out.dtype={out.dtype} mismatches out_dtype={out_dtype}")
-        if max_seqlen_k is not None and out.shape[1] != max_seqlen_k:
+        if out_dt is not torch.float32 and out_dt is not torch.bfloat16:
+            raise ValueError(f"{_OP_NAME}: out dtype must be float32 or bfloat16, got {out_dt}")
+        if out_dtype is not None and out_dt is not out_dtype:
+            raise ValueError(f"{_OP_NAME}: out.dtype={out_dt} mismatches out_dtype={out_dtype}")
+        max_logits_len = out_shape[1]
+        if max_seqlen_k is not None and max_logits_len != max_seqlen_k:
             raise ValueError(
-                f"{_OP_NAME}: out.shape[1]={out.shape[1]} mismatches max_seqlen_k={max_seqlen_k}"
+                f"{_OP_NAME}: out.shape[1]={max_logits_len} mismatches max_seqlen_k={max_seqlen_k}"
             )
-        if (out.shape[1] > 1 and out.stride(1) != 1) or out.stride(0) < 0 or (
-            b_size * q_len > 1 and out.stride(0) < out.shape[1]
+        out_st = out.stride()
+        if (max_logits_len > 1 and out_st[1] != 1) or out_st[0] < 0 or (
+            bq > 1 and out_st[0] < max_logits_len
         ):
-            raise ValueError(f"{_OP_NAME}: out must be row-major with non-overlapping rows, got {out.stride()}")
-        max_logits_len = out.shape[1]
+            raise ValueError(f"{_OP_NAME}: out must be row-major with non-overlapping rows, got {out_st}")
         out_buf = out
     else:
         resolved_dtype = torch.float32 if out_dtype is None else out_dtype
-        if resolved_dtype not in (torch.float32, torch.bfloat16):
+        if resolved_dtype is not torch.float32 and resolved_dtype is not torch.bfloat16:
             raise ValueError(f"{_OP_NAME}: out_dtype must be float32 or bfloat16, got {resolved_dtype}")
         max_logits_len = (max_num_blocks * block_size) if max_seqlen_k is None else int(max_seqlen_k)
         if max_logits_len < 0:
             raise ValueError(f"{_OP_NAME}: max_seqlen_k must be >= 0, got {max_logits_len}")
-        out_buf = torch.empty((b_size * q_len, max_logits_len), dtype=resolved_dtype, device=dev)
+        out_buf = torch.empty((bq, max_logits_len), dtype=resolved_dtype, device=q.device)
 
-    tops_cols = (max_logits_len + 7) // 8
     if out_tops is not None:
-        if out_tops.ndim != 2 or out_tops.dtype != torch.uint16 or out_tops.shape != (b_size * q_len, tops_cols):
+        tops_cols = (max_logits_len + 7) // 8
+        if out_tops.ndim != 2 or out_tops.dtype is not torch.uint16 or out_tops.shape != (bq, tops_cols):
             raise ValueError(
-                f"{_OP_NAME}: out_tops must be uint16 ({b_size * q_len}, {tops_cols}), "
+                f"{_OP_NAME}: out_tops must be uint16 ({bq}, {tops_cols}), "
                 f"got shape={tuple(out_tops.shape)}, dtype={out_tops.dtype}"
             )
-        if (tops_cols > 1 and out_tops.stride(1) != 1) or out_tops.stride(0) < 0 or (
-            b_size * q_len > 1 and out_tops.stride(0) < tops_cols
+        tops_st = out_tops.stride()
+        if (tops_cols > 1 and tops_st[1] != 1) or tops_st[0] < 0 or (
+            bq > 1 and tops_st[0] < tops_cols
         ):
             raise ValueError(
-                f"{_OP_NAME}: out_tops must be row-major with non-overlapping rows, got {out_tops.stride()}"
+                f"{_OP_NAME}: out_tops must be row-major with non-overlapping rows, got {tops_st}"
             )
         tops_arg = out_tops.view(torch.int16)
         has_tops = 1
     else:
-        tops_arg = get_typed_workspace("dsa_mqa_paged_dummy_i16", 1, torch.int16, dev)
+        tops_arg = dummy_i16
         has_tops = 0
 
     if skip_short_threshold < 0:
         raise ValueError(f"{_OP_NAME}: skip_short_threshold must be >= 0, got {skip_short_threshold}")
 
     # Validate same CUDA device across all input/output tensors.
-    inputs = [q_u8_4d, kv_view, w_3d, block_table]
-    if is_fp4:
-        inputs.append(qsc_3d)
-    inputs.append(ptl_arg if use_ptl else ctx_arg)
-
-    for t in inputs:
-        if t.device != dev:
-            raise ValueError(f"{_OP_NAME}: all tensors must be on {dev}, got {t.device}")
-    if out_buf.device != dev:
-        raise ValueError(f"{_OP_NAME}: out must be on {dev}, got {out_buf.device}")
-    if out_tops is not None and out_tops.device != dev:
-        raise ValueError(f"{_OP_NAME}: out_tops must be on {dev}, got {out_tops.device}")
+    len_arg = ptl_arg if use_ptl else ctx_arg
+    if (
+        kv_view.get_device() != dev_idx
+        or w_3d.get_device() != dev_idx
+        or block_table.get_device() != dev_idx
+        or len_arg.get_device() != dev_idx
+        or (is_fp4 and qsc_3d.get_device() != dev_idx)
+        or out_buf.get_device() != dev_idx
+        or (out_tops is not None and out_tops.get_device() != dev_idx)
+    ):
+        raise ValueError(f"{_OP_NAME}: all tensors must be on cuda:{dev_idx}")
 
     if out is not None:
-        for inp in inputs:
-            if _buffers_overlap(out_buf, inp):
-                raise ValueError(f"{_OP_NAME}: out must not alias input tensors")
+        out_stor = out_buf.untyped_storage().data_ptr()
+        if (
+            _buffers_overlap(out_buf, q_u8_4d, out_stor)
+            or _buffers_overlap(out_buf, kv_view, out_stor)
+            or _buffers_overlap(out_buf, w_3d, out_stor)
+            or _buffers_overlap(out_buf, block_table, out_stor)
+            or _buffers_overlap(out_buf, len_arg, out_stor)
+            or (is_fp4 and _buffers_overlap(out_buf, qsc_3d, out_stor))
+        ):
+            raise ValueError(f"{_OP_NAME}: out must not alias input tensors")
     if out_tops is not None:
-        if _buffers_overlap(out_tops, out_buf):
+        tops_stor = out_tops.untyped_storage().data_ptr()
+        if _buffers_overlap(out_tops, out_buf, tops_stor):
             raise ValueError(f"{_OP_NAME}: out_tops must not overlap out")
-        for inp in inputs:
-            if _buffers_overlap(out_tops, inp):
-                raise ValueError(f"{_OP_NAME}: out_tops must not alias input tensors")
+        if (
+            _buffers_overlap(out_tops, q_u8_4d, tops_stor)
+            or _buffers_overlap(out_tops, kv_view, tops_stor)
+            or _buffers_overlap(out_tops, w_3d, tops_stor)
+            or _buffers_overlap(out_tops, block_table, tops_stor)
+            or _buffers_overlap(out_tops, len_arg, tops_stor)
+            or (is_fp4 and _buffers_overlap(out_tops, qsc_3d, tops_stor))
+        ):
+            raise ValueError(f"{_OP_NAME}: out_tops must not alias input tensors")
 
-    fn = require_aot_kernel(_OP_NAME, _FORMAT_KEYS[fmt], device_index=dev.index)
+    fn = _get_cached_fn(fmt, dev_idx)
     if b_size == 0 or max_logits_len == 0:
         return out_buf
 
