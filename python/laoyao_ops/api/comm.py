@@ -1,10 +1,14 @@
 """Public Blackwell SM100/SM103 MNNVL Lamport Collective APIs (`lamport_all_gather`, `lamport_reduce_scatter`).
 
-Lock-free 3-stage Lamport NVLink/NVSwitch collectives built over PyTorch symmetric memory
+High-bandwidth NVLink/NVSwitch collectives built over PyTorch symmetric memory
 (`torch.distributed._symmetric_memory`), aligned with `MegaMoESymmBuffer`:
-- Zero global barriers and zero CPU sync (100% Full CUDA Graph capture/replay safe).
-- Bounded low-SM CTA occupancy (`<= 32` CTAs) + Blackwell PDL for dual-stream GEMM overlap.
-- Automatic 16B-aligned chunking when payload exceeds `stage_bytes` (no max tensor size limit).
+- Two size-specialized regimes sharing the same `3 * stage_bytes` symmetric buffer:
+  1. Direct 3-stage lock-free Lamport for Decode / small-medium payloads (zero entry barrier,
+     bounded SM footprint `<= 32/64` CTAs + Blackwell PDL for dual-stream GEMM overlap).
+  2. Single-launch CTA-major large-payload path (Recursive-Doubling Hypercube AG / 1-Hop
+     Peer-Burst exact-FP32 RS) for prefill / large chunks (`>= 48 MiB` RS or `> stage_bytes` AG).
+- Zero CPU sync (100% Full CUDA Graph capture/replay safe, freely interleaving Direct & Large).
+- Automatic 16B-aligned chunking with no max tensor size limit.
 - Supports `world_size in {2, 4, 6, 8}` and `dtype in {bfloat16, float16, float32}`
   (non-negative `int32` metadata may reuse `lamport_all_gather` via `.view(torch.float32)`).
 """
@@ -31,6 +35,8 @@ __all__ = [
 _ALIGN_BYTES = 256
 _SENTINEL_I32 = -0x80000000  # 0x80000000U
 _MAX_STAGE_PACKS = 0xFFFFFFFF
+_LARGE_FLAG_BYTES = 96 * 24 * 128  # 96 CTAs x 24 128B-isolated uint32 flags (288 KiB)
+_NUM_EPOCH_WORDS = 7               # [cur_stage, cta_done, dirty0..2, large_epoch, last_was_large]
 
 _AG_KEY: StaticKey = canonicalize_key()
 _RS_DTYPE_KEYS: dict[torch.dtype, StaticKey] = {
@@ -125,7 +131,7 @@ class LamportCommBuffer:
     device: torch.device
     peer_ptrs_cpu: torch.Tensor  # CPU int64[world_size], 256B aligned
     mc_base: int                 # NVSwitch multicast base (256B aligned) or 0
-    epochs: torch.Tensor         # CUDA int32[5]: [cur_stage, cta_done_cnt, dirty[0..2]]
+    epochs: torch.Tensor         # CUDA int32[7]: [cur_stage, cta_done, dirty[0..2], large_ep, was_large]
     _raw_symm: torch.Tensor      # keeps symmetric allocation alive
     _symm_hdl: Any               # keeps PyTorch symmetric memory handle alive
 
@@ -183,7 +189,9 @@ def create_lamport_comm_buffer(
     import torch.distributed._symmetric_memory as symm_mem
 
     total_bytes = 3 * stage_bytes
-    raw_symm = symm_mem.empty((total_bytes + _ALIGN_BYTES,), dtype=torch.uint8, device=dev)
+    raw_symm = symm_mem.empty(
+        (total_bytes + _LARGE_FLAG_BYTES + _ALIGN_BYTES,), dtype=torch.uint8, device=dev
+    )
     symm_hdl = symm_mem.rendezvous(raw_symm, group=group)
 
     raw_ptrs = list(symm_hdl.buffer_ptrs)
@@ -201,13 +209,14 @@ def create_lamport_comm_buffer(
             )
 
     raw_symm[pad : pad + total_bytes].view(torch.int32).fill_(_SENTINEL_I32)
+    raw_symm[pad + total_bytes : pad + total_bytes + _LARGE_FLAG_BYTES].zero_()
     torch.cuda.synchronize(dev)
     dist.barrier(group=group)
 
     peer_ptrs_cpu = torch.tensor(aligned_ptrs, dtype=torch.int64, device="cpu")
     raw_mc = int(symm_hdl.multicast_ptr)
     mc_base = (raw_mc + pad) if (use_multicast and raw_mc != 0 and ((raw_mc + pad) & (_ALIGN_BYTES - 1)) == 0) else 0
-    epochs = torch.zeros((5,), dtype=torch.int32, device=dev)
+    epochs = torch.zeros((_NUM_EPOCH_WORDS,), dtype=torch.int32, device=dev)
 
     return LamportCommBuffer(
         rank=rank,

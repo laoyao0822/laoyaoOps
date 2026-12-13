@@ -31,7 +31,7 @@ from laoyao_ops import (
 
 
 def _dummy_buf(dev: torch.device, world_size: int = 8, stage_bytes: int = 64 * 1024) -> LamportCommBuffer:
-    raw = torch.zeros((3 * stage_bytes + 256,), dtype=torch.uint8, device=dev)
+    raw = torch.zeros((3 * stage_bytes + 96 * 24 * 128 + 256,), dtype=torch.uint8, device=dev)
     base = (raw.data_ptr() + 255) & ~255
     return LamportCommBuffer(
         rank=0,
@@ -40,7 +40,7 @@ def _dummy_buf(dev: torch.device, world_size: int = 8, stage_bytes: int = 64 * 1
         device=dev,
         peer_ptrs_cpu=torch.tensor([base] * world_size, dtype=torch.int64, device="cpu"),
         mc_base=0,
-        epochs=torch.zeros((5,), dtype=torch.int32, device=dev),
+        epochs=torch.zeros((7,), dtype=torch.int32, device=dev),
         _raw_symm=raw,
         _symm_hdl=None,
     )
@@ -133,12 +133,12 @@ def _assert_ag_exact(actual: torch.Tensor, ref: torch.Tensor, label: str) -> Non
     assert actual.shape == ref.shape and actual.dtype == ref.dtype, f"{label}: meta mismatch"
     if actual.numel() == 0:
         return
-    # Exact numeric equality (0.0 diff; -0.0 == +0.0) and bit-exact after 0x80000000U -> 0x00000000U
+    # Bit-exact, allowing Direct Lamport's -0.0 (0x80000000U) -> +0.0 sanitization (never +0.0 -> -0.0)
     a_u32 = actual.view(torch.uint8).view(torch.int32)
-    r_u32 = ref.view(torch.uint8).view(torch.int32).clone()
-    r_u32 = torch.where(r_u32 == -0x80000000, torch.zeros_like(r_u32), r_u32)
-    mismatch = (a_u32 != r_u32).sum().item()
-    assert mismatch == 0, f"{label}: {mismatch} uint32 words differ after -0.0 normalization"
+    r_u32 = ref.view(torch.uint8).view(torch.int32)
+    bad = (a_u32 != r_u32) & ~((r_u32 == -0x80000000) & (a_u32 == 0))
+    mismatch = bad.sum().item()
+    assert mismatch == 0, f"{label}: {mismatch} uint32 words differ"
 
 
 def _assert_rs_parity(actual: torch.Tensor, ref: torch.Tensor, label: str) -> None:
@@ -277,25 +277,60 @@ def _run_distributed_tests() -> None:
                             out, _ref_reduce_scatter_fp32(x, rank, world_size), f"wrap RS it={it}"
                         )
 
-            # 3. Large Prefill auto-chunking (t_ep=1152, H=7168 BF16 -> 126 MiB > 64 MiB stage)
+            # 3. Large Prefill paths (512..1536) + Direct <-> Large & AG <-> RS transitions
             if use_mc:
-                x_big_ag = torch.randn((1152, 7168), dtype=torch.bfloat16, device=dev)
-                ref_big_ag = _ref_all_gather(x_big_ag, world_size)
-                out_big_ag = lamport_all_gather(x_big_ag, buf)
-                _assert_ag_exact(out_big_ag, ref_big_ag, "AG large chunked t_ep=1152")
-
-                x_big_rs = torch.randn((world_size * 1152, 7168), dtype=torch.bfloat16, device=dev) * 0.25
-                ref_big_rs = _ref_reduce_scatter_fp32(x_big_rs, rank, world_size)
-                out_big_rs = lamport_reduce_scatter(x_big_rs, buf)
-                _assert_rs_parity(out_big_rs, ref_big_rs, "RS large chunked t_ep=1152")
-
-                # Small call immediately after 126 MiB chunked call (verifies full dirty clear!)
-                x_small = torch.randn((8, 7168), dtype=torch.bfloat16, device=dev)
-                _assert_ag_exact(
-                    lamport_all_gather(x_small, buf),
-                    _ref_all_gather(x_small, world_size),
-                    "AG small after large chunked",
+                large_t_list = (
+                    [512, 768, 1024, 1152, 1536]
+                    if world_size == 8
+                    else [5120 // world_size, 9216 // world_size]
                 )
+                for t_big in large_t_list:
+                    x_big_ag = torch.randn((t_big, 7168), dtype=torch.bfloat16, device=dev)
+                    _assert_ag_exact(
+                        lamport_all_gather(x_big_ag, buf),
+                        _ref_all_gather(x_big_ag, world_size),
+                        f"AG large t_ep={t_big}",
+                    )
+                    x_big_rs = torch.randn((world_size * t_big, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+                    _assert_rs_parity(
+                        lamport_reduce_scatter(x_big_rs, buf),
+                        _ref_reduce_scatter_fp32(x_big_rs, rank, world_size),
+                        f"RS large t_ep={t_big}",
+                    )
+                    # Interleave Direct immediately after Large (verifies stage-2 clean & dirty[0..1] recovery!)
+                    x_sm_ag = torch.randn((16, 7168), dtype=torch.bfloat16, device=dev)
+                    _assert_ag_exact(
+                        lamport_all_gather(x_sm_ag, buf),
+                        _ref_all_gather(x_sm_ag, world_size),
+                        f"AG small after large t_ep={t_big}",
+                    )
+                    x_sm_rs = torch.randn((world_size * 16, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+                    _assert_rs_parity(
+                        lamport_reduce_scatter(x_sm_rs, buf),
+                        _ref_reduce_scatter_fp32(x_sm_rs, rank, world_size),
+                        f"RS small after large t_ep={t_big}",
+                    )
+
+                # Rapid alternating Large AG <-> Large RS with varying sizes (verifies CTA-major isolation)
+                alt_sizes = (
+                    [1152, 768, 1024, 512, 1152, 16, 1024, 32, 768, 1152]
+                    if world_size == 8
+                    else [9216 // world_size, 32, 5120 // world_size, 16]
+                )
+                for idx_a, t_a in enumerate(alt_sizes):
+                    torch.manual_seed(7700 + idx_a * 29 + rank)
+                    if idx_a % 2 == 0:
+                        xa = torch.randn((t_a, 7168), dtype=torch.bfloat16, device=dev)
+                        _assert_ag_exact(
+                            lamport_all_gather(xa, buf), _ref_all_gather(xa, world_size), f"alt AG {idx_a} t={t_a}"
+                        )
+                    else:
+                        xr = torch.randn((world_size * t_a, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+                        _assert_rs_parity(
+                            lamport_reduce_scatter(xr, buf),
+                            _ref_reduce_scatter_fp32(xr, rank, world_size),
+                            f"alt RS {idx_a} t={t_a}",
+                        )
 
             del buf
             torch.cuda.synchronize(dev)
@@ -360,6 +395,41 @@ def _run_distributed_tests() -> None:
                     _assert_rs_parity(
                         out_rs_2, _ref_reduce_scatter_fp32(x_rs_in, rank, world_size), f"CG2 RS it={it}"
                     )
+
+        # 5b. CUDA Graph capture + 20 replays mixing Direct + Large (t_ep=1024) AG & RS
+        t_cg_big = 8192 // world_size
+        x_big_ag_cg = torch.randn((t_cg_big, 7168), dtype=torch.bfloat16, device=dev)
+        x_big_rs_cg = torch.randn((world_size * t_cg_big, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+        out_big_ag_cg = torch.empty((world_size * t_cg_big, 7168), dtype=torch.bfloat16, device=dev)
+        out_big_rs_cg = torch.empty((t_cg_big, 7168), dtype=torch.bfloat16, device=dev)
+        lamport_all_gather(x_big_ag_cg, cg_buf, out=out_big_ag_cg)
+        lamport_reduce_scatter(x_big_rs_cg, cg_buf, out=out_big_rs_cg)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+
+        g_mix = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_mix):
+            lamport_all_gather(x_big_ag_cg, cg_buf, out=out_big_ag_cg)
+            lamport_reduce_scatter(x_big_rs_cg, cg_buf, out=out_big_rs_cg)
+            lamport_all_gather(x_ag_in, cg_buf, out=out_ag_1)
+            lamport_reduce_scatter(x_rs_in, cg_buf, out=out_rs_1)
+
+        for it in range(20):
+            torch.manual_seed(12000 + it * 19 + rank)
+            x_big_ag_cg.copy_(torch.randn_like(x_big_ag_cg))
+            x_big_rs_cg.copy_(torch.randn_like(x_big_rs_cg) * 0.25)
+            x_ag_in.copy_(torch.randn_like(x_ag_in))
+            x_rs_in.copy_(torch.randn_like(x_rs_in) * 0.25)
+            g_mix.replay()
+            if it in (0, 10, 19):
+                _assert_ag_exact(out_big_ag_cg, _ref_all_gather(x_big_ag_cg, world_size), f"CG_mix big AG it={it}")
+                _assert_rs_parity(
+                    out_big_rs_cg, _ref_reduce_scatter_fp32(x_big_rs_cg, rank, world_size), f"CG_mix big RS it={it}"
+                )
+                _assert_ag_exact(out_ag_1, _ref_all_gather(x_ag_in, world_size), f"CG_mix sm AG it={it}")
+                _assert_rs_parity(
+                    out_rs_1, _ref_reduce_scatter_fp32(x_rs_in, rank, world_size), f"CG_mix sm RS it={it}"
+                )
 
         # 6. Dual-stream concurrent GEMM + Lamport AG/RS stress (zero deadlock, exact output)
         gemm_stream = torch.cuda.Stream(device=dev)
@@ -453,7 +523,7 @@ def _run_benchmarks() -> None:
             )
             print("-" * 86)
 
-        for t_ep in (8, 16, 32, 64, 128, 256, 512, 1152):
+        for t_ep in (8, 16, 32, 64, 128, 256, 512, 768, 1024, 1152):
             x_ag = torch.randn((t_ep, h), dtype=torch.bfloat16, device=dev)
             out_ag = torch.empty((world_size * t_ep, h), dtype=torch.bfloat16, device=dev)
             x_rs = torch.randn((world_size * t_ep, h), dtype=torch.bfloat16, device=dev)
