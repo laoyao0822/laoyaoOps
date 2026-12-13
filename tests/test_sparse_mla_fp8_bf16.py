@@ -174,13 +174,34 @@ def test_aot_specs_and_workspace() -> None:
     assert len(bf16_specs) == 1 and bf16_specs[0].manifest_key == "sparse_mla_fwd[kv_format=bf16]"
     assert fp8_specs[0].symbol_name != bf16_specs[0].symbol_name
 
-    # Decode T=1 H=96 K=2048 uses Split-KV (>0 workspace); Prefill T=256 H=96 uses S=1 (0 workspace).
+    # Surgical Tail-Split workspace contract (sm_count=148, H=96, K=2048):
+    #   - Exact full-wave / large-T prefill (T=0, 148, 288, 4096) -> 0 bytes (unsplit)
+    #   - Decode & wave-cliff partial tails (T=1, 6, 160, 192, 512) -> >0 bytes (L2-hot tail-split)
     assert sparse_mla_fp8_workspace_bytes(0, 96, 2048, sm_count=148) == 0
     assert sparse_mla_fp8_workspace_bytes(1, 96, 2048, sm_count=148) > 0
     assert sparse_mla_fp8_workspace_bytes(6, 96, 2048, sm_count=148) > 0
+    assert sparse_mla_fp8_workspace_bytes(148, 96, 2048, sm_count=148) == 0
+    assert sparse_mla_fp8_workspace_bytes(160, 96, 2048, sm_count=148) > 0
+    assert sparse_mla_fp8_workspace_bytes(192, 96, 2048, sm_count=148) > 0
     assert sparse_mla_fp8_workspace_bytes(256, 96, 2048, sm_count=148) == 0
+    assert sparse_mla_fp8_workspace_bytes(288, 96, 2048, sm_count=148) == 0
+    assert sparse_mla_fp8_workspace_bytes(512, 96, 2048, sm_count=148) > 0
+    assert sparse_mla_fp8_workspace_bytes(4096, 96, 2048, sm_count=148) == 0
+
+    assert sparse_mla_bf16_workspace_bytes(0, 96, 2048, sm_count=148) == 0
     assert sparse_mla_bf16_workspace_bytes(1, 96, 2048, sm_count=148) > 0
-    assert sparse_mla_bf16_workspace_bytes(256, 96, 2048, sm_count=148) == 0
+    assert sparse_mla_bf16_workspace_bytes(6, 96, 2048, sm_count=148) > 0
+    assert sparse_mla_bf16_workspace_bytes(96, 96, 2048, sm_count=148) > 0
+    assert sparse_mla_bf16_workspace_bytes(128, 96, 2048, sm_count=148) == 0
+    assert sparse_mla_bf16_workspace_bytes(148, 96, 2048, sm_count=148) == 0
+    assert sparse_mla_bf16_workspace_bytes(160, 96, 2048, sm_count=148) > 0
+    assert sparse_mla_bf16_workspace_bytes(192, 96, 2048, sm_count=148) > 0
+    assert sparse_mla_bf16_workspace_bytes(224, 96, 2048, sm_count=148) > 0
+    assert sparse_mla_bf16_workspace_bytes(256, 96, 2048, sm_count=148) > 0
+    assert sparse_mla_bf16_workspace_bytes(288, 96, 2048, sm_count=148) == 0
+    assert sparse_mla_bf16_workspace_bytes(384, 96, 2048, sm_count=148) > 0
+    assert sparse_mla_bf16_workspace_bytes(512, 96, 2048, sm_count=148) > 0
+    assert sparse_mla_bf16_workspace_bytes(4096, 96, 2048, sm_count=148) == 0
     print("[PASS] test_aot_specs_and_workspace")
 
 
@@ -481,6 +502,94 @@ def test_sparse_mla_bf16() -> None:
     print("[PASS] test_sparse_mla_bf16")
 
 
+def test_wave_cliff_tail_split() -> None:
+    """Verify Surgical Tail-Split across 148-SM wave cliffs, mixed valid_counts, all--1 rows, and H=128."""
+    torch.manual_seed(1104)
+    dev = torch.device("cuda")
+    block_size = 64
+    num_blocks = 48
+
+    # Covers Way-1 3-part boundary (T=75), Way-1 (T=96, 224), 1-token tail (T=149),
+    # flagship Way-2 cliffs (T=160, 192), unsplit 2-wave (T=288), and multi-head-block H=128 (T=192).
+    cliff_cases = [
+        (75, 96, 2048),
+        (96, 96, 2048),
+        (149, 96, 2048),
+        (160, 96, 2048),
+        (192, 96, 2048),
+        (224, 96, 2048),
+        (288, 96, 2048),
+        (192, 128, 512),
+    ]
+    for t, h, topk in cliff_cases:
+        vc = torch.full((t,), topk, dtype=torch.int32, device=dev)
+        vc[0] = 0
+        vc[1] = min(13, topk)
+        vc[2] = min(300, topk)
+        if t > 148:
+            vc[148] = 0
+        if t > 149:
+            vc[149] = min(13, topk)
+        if t > 150:
+            vc[150] = min(300, topk)
+        if t > 151:
+            vc[151] = min(700, topk)
+
+        spot_rows = sorted(
+            set(
+                list(range(min(t, 6)))
+                + [x for x in range(max(0, 146), min(t, 156))]
+                + list(range(max(0, t - 4), t))
+            )
+        )
+        spot_t = torch.tensor(spot_rows, dtype=torch.long, device=dev)
+
+        # --- FP8 ---
+        q_f8, kv_f8, ptopk_f8 = _make_fp8_inputs(t, h, topk, num_blocks, block_size, dev)
+        ptopk_f8[3, ::3] = -1
+        ptopk_f8[4, :] = -1
+        if t > 152:
+            ptopk_f8[152, ::3] = -1
+        if t > 153:
+            ptopk_f8[153, :] = -1
+        q_sc = torch.tensor([0.55], dtype=torch.float32, device=dev)
+        k_sc = torch.tensor([1.35], dtype=torch.float32, device=dev)
+        go_f8, gl_f8 = sparse_mla_fwd_fp8(
+            q_f8, kv_f8, ptopk_f8, valid_counts=vc, sm_scale=_SM_SCALE,
+            q_scale=q_sc, k_scale=k_sc, block_size=block_size, return_lse=True,
+        )
+        ro_f8, rl_f8 = sparse_mla_fwd_ref(
+            q_f8[spot_t], kv_f8, ptopk_f8[spot_t], valid_counts=vc[spot_t], sm_scale=_SM_SCALE,
+            q_scale=q_sc, k_scale=k_sc, kv_format=KVCacheFormat.FP8_E4M3, block_size=block_size, return_lse=True,
+        )
+        _check_out_and_lse(
+            go_f8[spot_t], gl_f8[spot_t], ro_f8, rl_f8,
+            is_fp8=True, label=f"wave_cliff fp8 T={t} H={h} K={topk}",
+        )
+
+        # --- BF16 ---
+        q_b16, kv_b16, ptopk_b16 = _make_bf16_inputs(t, h, topk, num_blocks, block_size, dev)
+        ptopk_b16[3, ::3] = -1
+        ptopk_b16[4, :] = -1
+        if t > 152:
+            ptopk_b16[152, ::3] = -1
+        if t > 153:
+            ptopk_b16[153, :] = -1
+        go_b16, gl_b16 = sparse_mla_fwd_bf16(
+            q_b16, kv_b16, ptopk_b16, valid_counts=vc, sm_scale=_SM_SCALE,
+            block_size=block_size, return_lse=True,
+        )
+        ro_b16, rl_b16 = sparse_mla_fwd_ref(
+            q_b16[spot_t], kv_b16, ptopk_b16[spot_t], valid_counts=vc[spot_t], sm_scale=_SM_SCALE,
+            kv_format=KVCacheFormat.BF16, block_size=block_size, return_lse=True,
+        )
+        _check_out_and_lse(
+            go_b16[spot_t], gl_b16[spot_t], ro_b16, rl_b16,
+            is_fp8=False, label=f"wave_cliff bf16 T={t} H={h} K={topk}",
+        )
+    print("[PASS] test_wave_cliff_tail_split")
+
+
 def test_cuda_graphs() -> None:
     torch.manual_seed(1103)
     dev = torch.device("cuda")
@@ -489,11 +598,12 @@ def test_cuda_graphs() -> None:
     h = 96
     topk = 2048
 
-    # Capture Split-KV decode/verify (T=6, H=96) + No-Split prefill (T=128, H=96) for both FP8 and BF16.
+    # Capture Split-KV decode (T=6), No-Split prefill (T=128), and Flagship Wave-Cliff Tail-Split (T=192)
+    # for both FP8 and BF16.
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
 
-    for t in (6, 128):
+    for t in (6, 128, 192):
         # --- FP8 ---
         q_f8, kv_f8, ptopk_f8 = _make_fp8_inputs(
             t, h, topk, num_blocks, block_size, dev, packed_extra_bytes_per_block=block_size * 132
@@ -544,6 +654,9 @@ def test_cuda_graphs() -> None:
         ptopk_f8.copy_(ptopk_f8_new)
         vc_f8.copy_(torch.randint(0, topk + 1, (t,), dtype=torch.int32, device=dev))
         vc_f8[0] = 0
+        if t > 149:
+            vc_f8[148] = 0
+            vc_f8[149] = 13
         q_sc.fill_(0.82)
         k_sc.fill_(0.63)
 
@@ -552,6 +665,9 @@ def test_cuda_graphs() -> None:
         ptopk_b16.copy_(ptopk_b16_new)
         vc_b16.copy_(torch.randint(0, topk + 1, (t,), dtype=torch.int32, device=dev))
         vc_b16[0] = 0
+        if t > 149:
+            vc_b16[148] = 0
+            vc_b16[149] = 13
 
         g.replay()
         torch.cuda.synchronize()
@@ -622,6 +738,7 @@ def main() -> None:
 
     test_sparse_mla_fp8()
     test_sparse_mla_bf16()
+    test_wave_cliff_tail_split()
     test_cuda_graphs()
     test_fail_fast_contracts()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"

@@ -18,7 +18,6 @@ from laoyao_ops._core.registry import CudaAotSpec, canonicalize_key
 _CU_PATH = Path(__file__).resolve().with_name("sparse_mla_bf16.cu")
 _LATENT_DIM = 512
 _CHUNK = 128
-_MAX_SPLITS = 64
 
 __all__ = ["get_sparse_mla_bf16_aot_specs", "sparse_mla_bf16_workspace_bytes"]
 
@@ -41,17 +40,35 @@ def _select_head_tile(num_heads: int) -> int:
     return 64
 
 
-def _select_num_splits(num_tokens: int, num_heads: int, topk: int, sm_count: int) -> int:
+def _compute_split_slots(num_tokens: int, num_heads: int, topk: int, sm_count: int) -> tuple[int, int]:
+    """Return `(num_slots, bh)` matching C++ `compute_split_schedule` (`num_slots == 0` when unsplit)."""
     bh = _select_head_tile(num_heads)
     num_h_blocks = (num_heads + bh - 1) // bh
-    base_ctas = num_tokens * num_h_blocks
-    if base_ctas == 0 or base_ctas * 4 >= sm_count * 3:
-        return 1
-    max_useful = (topk + _CHUNK - 1) // _CHUNK
-    if max_useful <= 1:
-        return 1
-    target = sm_count // base_ctas
-    return max(1, min(target, max_useful, _MAX_SPLITS))
+    max_chunks = (topk + _CHUNK - 1) // _CHUNK
+    total_tasks = num_tokens * num_h_blocks
+    if total_tasks == 0 or max_chunks <= 1:
+        return 0, bh
+    full_waves, rem_tasks = divmod(total_tasks, sm_count)
+    if rem_tasks == 0 or full_waves > 0xFFFFFFFF:
+        return 0, bh
+    w_tail = rem_tasks * max_chunks
+    if w_tail > 0xFFFFFFFF:
+        return 0, bh
+    tail_ctas = min(w_tail, sm_count)
+    if rem_tasks * 2 <= sm_count:
+        q_sm = tail_ctas // rem_tasks
+        tail_max_chunks = (max_chunks + q_sm - 1) // q_sm
+        min_saved = 2
+    else:
+        tail_max_chunks = (w_tail + tail_ctas - 1) // tail_ctas
+        min_saved = 3
+    if tail_max_chunks >= max_chunks:
+        return 0, bh
+    nosplit_chunks = (full_waves + 1) * max_chunks
+    saved = max_chunks - tail_max_chunks
+    if saved < min_saved or saved * 16 < nosplit_chunks:
+        return 0, bh
+    return tail_ctas + rem_tasks - 1, bh
 
 
 def sparse_mla_bf16_workspace_bytes(
@@ -73,11 +90,11 @@ def sparse_mla_bf16_workspace_bytes(
     if num_tokens == 0:
         return 0
 
-    num_splits = _select_num_splits(num_tokens, num_heads, topk, sm_count)
-    if num_splits <= 1:
+    num_slots, bh = _compute_split_slots(num_tokens, num_heads, topk, sm_count)
+    if num_slots == 0:
         return 0
 
-    rows = num_tokens * num_heads * num_splits
+    rows = num_slots * bh
     off = 0
     off = _align_up_256(off + rows * _LATENT_DIM * 2)  # partial_out BF16
     off = _align_up_256(off + rows * 4)                # partial_m FP32
@@ -95,10 +112,10 @@ def get_sparse_mla_bf16_aot_specs() -> list[CudaAotSpec]:
             source_path=str(_CU_PATH),
             description=(
                 "Blackwell SM100/SM103 BF16 (1152B) Sparse MLA forward "
-                "(native H=96 N=96 single-CTA zero head-padding, 7-WG setmaxnreg warp-specialized "
-                "2-WG 1-pass per-thread-l_acc Softmax, 16-warp 4x32KiB wait_group<3> cp.async.cg KV + "
-                "kv_pe/pt union, 4-stage L2::evict_last 3D TMA Q_v, tcgen05 M=128 N=96 QK & PV, "
-                "normalized BF16 Split-KV + PDL combine)"
+                "(native H=96 N=96 single-CTA zero head-padding, persistent 7-WG setmaxnreg "
+                "warp-specialized 2-WG 1-pass Softmax + zero-SMEM direct STG.32 epilogue, 16-warp "
+                "4x32KiB wait_group<3> cp.async.cg KV + kv_pe/pt union, 4-stage L2::evict_last 3D TMA Q, "
+                "tcgen05 M=128 N=96 QK & PV, unified Surgical Tail-Split + 4x-MLP PDL combine)"
             ),
         ),
     ]
