@@ -751,6 +751,9 @@ def test_fp8_e4m3_uniform_varlen_splitkv_and_scales(head_dim: int) -> None:
         (12, 2, 3, 1, [0, 1, 5, 70], 0, True, True, True, False, 0.5, 2.0),
         (12, 2, 4, 7, [0, 2, 13, 140], -1, False, False, False, False, 1.25, 0.75),
         (6, 2, 2, 12, [0, 11, 12, 13, 150], 25, True, True, True, True, "tensor_0d", 1.15),
+        # Q=6 (M=36, kHasHi=false on Warp 2) with B=1 Split-KV & W=2048 disjoint partial tail
+        (96, 16, 6, 16, [4096], 2048, True, True, True, False, 1.0, 1.0),
+        (96, 16, 6, 64, [4096], 2048, True, True, True, False, 0.9, 1.1),
     ]
     for h_q, h_kv, q_len, ps, sl_list, sw, causal, use_4d, use_uni, as_u8, ks_spec, vs_spec in cases:
         bt, num_blocks = _make_block_table(sl_list, ps, dev)
@@ -853,6 +856,25 @@ def test_fp8_e4m3_uniform_varlen_splitkv_and_scales(head_dim: int) -> None:
         k_scale=0.01, v_scale=0.01, causal=True, return_lse=True,
     )
     _assert_close(out_b, eo_b, lse_b, el_b, f"FP8 all-254-finite-codes D={head_dim}", **_FP8_TOL)
+
+    # 5. Spiky late-tile logits (exercises delta=3.0 delayed rescale & deferred alpha without E4M3 overflow)
+    b_sp, q_sp, h_q_sp, h_kv_sp, ps_sp = 2, 6, 12, 2, 16
+    sl_sp = torch.tensor([512, 320], dtype=torch.int32, device=dev)
+    bt_sp, nb_sp = _make_block_table([512, 320], ps_sp, dev)
+    kv_sp = _make_unified_kv_cache_fp8(nb_sp, ps_sp, h_kv_sp, head_dim, dev)
+    q_sp_t = torch.randn((b_sp, q_sp, h_q_sp, head_dim), dtype=torch.bfloat16, device=dev) * 0.5
+    # Align a late-tile key vector with q_sp_t[0, 0, 0] so the dot product jumps > +3 log2 units mid-sequence
+    late_blk = int(bt_sp[0, 24].item())
+    kv_sp_f = kv_sp.to(torch.float32)
+    kv_sp_f[late_blk, 0, 3, 0, :] = q_sp_t[0, 0, 0].float() * 2.5
+    kv_sp = kv_sp_f.to(torch.float8_e4m3fn)
+    out_sp, lse_sp = paged_gqa_fwd(
+        q_sp_t, kv_sp, block_table=bt_sp, seq_lens=sl_sp, causal=True, return_lse=True,
+    )
+    eo_sp, el_sp = paged_gqa_fwd_ref(
+        q_sp_t, kv_sp, block_table=bt_sp, seq_lens=sl_sp, causal=True, return_lse=True,
+    )
+    _assert_close(out_sp, eo_sp, lse_sp, el_sp, f"FP8 spiky delayed-rescale D={head_dim}", **_FP8_TOL)
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])

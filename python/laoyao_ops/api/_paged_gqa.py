@@ -15,7 +15,7 @@ import torch
 
 from laoyao_ops._core.loader import require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_typed_workspace, get_workspace
+from laoyao_ops._core.workspace import get_workspace
 from laoyao_ops.kernels.sm100.full_attn.paged_gqa import paged_gqa_launch_config
 
 __all__ = ["paged_gqa_fwd"]
@@ -29,6 +29,21 @@ _PAGED_GQA_KEYS: dict[tuple[str, int], StaticKey] = {
     ("fp8_e4m3", 128): canonicalize_key(dtype="fp8_e4m3", head_dim=128),
 }
 _SM_COUNT_CACHE: dict[int, int] = {}
+_DUMMY_TENSORS: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_dummies(dev: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    entry = _DUMMY_TENSORS.get(idx)
+    if entry is None:
+        d_i32 = torch.empty((1,), dtype=torch.int32, device=dev)
+        d_f32 = torch.empty((1,), dtype=torch.float32, device=dev)
+        d_f32_2d = d_f32.view(1, 1)
+        d_u8 = torch.empty((1,), dtype=torch.uint8, device=dev)
+        entry = (d_i32, d_f32, d_f32_2d, d_u8)
+        if not torch.cuda.is_current_stream_capturing():
+            _DUMMY_TENSORS[idx] = entry
+    return entry
 
 
 def _get_sm_count(dev: torch.device) -> int:
@@ -81,10 +96,11 @@ def _check_scale_arg(
     name: str,
     scale: Optional[Union[torch.Tensor, float]],
     dev: torch.device,
+    dummy_f32: torch.Tensor,
 ) -> tuple[torch.Tensor, float, int]:
     """Validate optional static FP8 dequantization scale (0D/1-element CUDA FP32 tensor, float, or None)."""
     if scale is None:
-        return get_typed_workspace("_paged_gqa_dummy_f32", 1, torch.float32, dev), 1.0, 0
+        return dummy_f32, 1.0, 0
     if isinstance(scale, torch.Tensor):
         if (
             not scale.is_cuda
@@ -100,11 +116,7 @@ def _check_scale_arg(
         if (scale.data_ptr() & 3) != 0:
             raise ValueError(f"{op}: {name} must be 4-byte aligned")
         return scale.reshape(1), 1.0, 1
-    return (
-        get_typed_workspace("_paged_gqa_dummy_f32", 1, torch.float32, dev),
-        _check_f32_scalar(op, name, scale),
-        0,
-    )
+    return dummy_f32, _check_f32_scalar(op, name, scale), 0
 
 
 def paged_gqa_fwd(
@@ -405,8 +417,12 @@ def paged_gqa_fwd(
         lse_t = None
         has_lse = 0
 
+    d_i32, d_f32, d_f32_2d, d_u8 = _get_dummies(dev)
     scale_args = (
-        (*_check_scale_arg(op, "k_scale", k_scale, dev), *_check_scale_arg(op, "v_scale", v_scale, dev))
+        (
+            *_check_scale_arg(op, "k_scale", k_scale, dev, d_f32),
+            *_check_scale_arg(op, "v_scale", v_scale, dev, d_f32),
+        )
         if is_fp8
         else ()
     )
@@ -420,16 +436,8 @@ def paged_gqa_fwd(
     _check_align16(op, "v_cache", v_view)
     _check_align16(op, "out", out_t)
 
-    cu_arg = (
-        cu_seqlens_q
-        if is_varlen
-        else get_typed_workspace("_paged_gqa_dummy_i32", 1, torch.int32, dev)
-    )
-    lse_arg = (
-        lse_t
-        if has_lse
-        else get_typed_workspace("_paged_gqa_dummy_f32", 1, torch.float32, dev).view(1, 1)
-    )
+    cu_arg = cu_seqlens_q if is_varlen else d_i32
+    lse_arg = lse_t if has_lse else d_f32_2d
 
     bm, num_splits, ws_bytes = paged_gqa_launch_config(
         batch_size=b_size,
@@ -446,11 +454,7 @@ def paged_gqa_fwd(
         max_q_len=max_q_len,
         sm_count=_get_sm_count(dev),
     )
-    ws = (
-        get_workspace("paged_gqa_fwd", ws_bytes, dev)
-        if ws_bytes > 0
-        else get_typed_workspace("_paged_gqa_dummy_u8", 1, torch.uint8, dev)
-    )
+    ws = get_workspace("paged_gqa_fwd", ws_bytes, dev) if ws_bytes > 0 else d_u8
 
     fn(
         q,

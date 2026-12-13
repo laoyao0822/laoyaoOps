@@ -111,8 +111,8 @@ def paged_gqa_launch_config(
     num_splits = 1
 
     # Split-KV occupancy targets & minimum work per split:
-    #   D=64,  BM=64  -> 4 CTAs/SM (128 TMEM cols, 49 KiB SMEM)
-    #   D=64,  BM=128 -> 2 CTAs/SM (256 TMEM cols, 99 KiB SMEM)
+    #   D=64,  BM=64  -> 4 CTAs/SM (128 TMEM cols, 50/53 KiB SMEM)
+    #   D=64,  BM=128 -> 2 CTAs/SM (256 TMEM cols, 99/65 KiB SMEM)
     #   D=128         -> split up to 1 CTA/SM (splitting above sm_count costs more in
     #                    FP32 D=128 partial_o + combine traffic than it gains in wave fill)
     split_target = sm_count * (4 if bm == _BM64 else 2) if head_dim == 64 else sm_count
