@@ -645,6 +645,159 @@ def test_kda_recoverssm_verify_and_commit() -> None:
     print("[PASS] test_kda_recoverssm_verify_and_commit")
 
 
+def test_kda_recoverssm_commit_ds() -> None:
+    """Comprehensive DS conv_state compaction & fused commit verification."""
+    torch.manual_seed(907)
+    dev = torch.device("cuda")
+
+    # (state_dtype, conv_dtype, H, max_q, conv_width, num_layers, align, lower_bound, unaligned_slot)
+    cases = [
+        # Fused DS fast path (`max_q <= 8`, `3 <= W <= 10`) across widths {3, 4, 9, 10}, BF16 & FP32
+        (torch.bfloat16, torch.bfloat16, 12, 1, 3, 2, False, -5.0, False),
+        (torch.bfloat16, torch.bfloat16, 12, 1, 3, 2, True, -5.0, False),
+        (torch.bfloat16, torch.float32, 7, 2, 4, 2, False, None, False),
+        (torch.float32, torch.bfloat16, 7, 7, 9, 2, True, -5.0, False),
+        (torch.bfloat16, torch.bfloat16, 12, 8, 10, 4, False, -5.0, False),
+        (torch.bfloat16, torch.bfloat16, 12, 8, 10, 4, True, -5.0, False),
+        (torch.bfloat16, torch.float32, 12, 8, 10, 2, True, None, False),
+        (torch.float32, torch.float32, 1, 8, 10, 2, True, -5.0, False),
+        # Unaligned DS pointer / padded slot stride in fused DS path (exercises scalar fallback)
+        (torch.bfloat16, torch.bfloat16, 3, 6, 9, 2, True, -5.0, True),
+        (torch.float32, torch.float32, 3, 6, 9, 2, False, -5.0, True),
+        # Standalone TMA DS path (`max_q > 8` or `11 <= W <= 21`) & unaligned standalone DS
+        (torch.bfloat16, torch.bfloat16, 4, 10, 13, 2, True, -5.0, False),
+        (torch.float32, torch.float32, 4, 10, 13, 2, False, None, False),
+        (torch.bfloat16, torch.bfloat16, 3, 10, 13, 2, True, -5.0, True),
+        # Wide DS (`W > 21`) -> general strided compaction + fast SSM fold
+        (torch.bfloat16, torch.bfloat16, 4, 8, 24, 2, True, -5.0, False),
+        (torch.float32, torch.float32, 4, 8, 24, 2, False, -5.0, False),
+    ]
+
+    for s_dtype, c_dtype, h, max_q, conv_width, num_layers, align, lb, unaligned_slot in cases:
+        dim3 = 3 * h * 128
+        b_size = 10
+        num_slots = 24
+        if unaligned_slot:
+            # Slice off 1 element in dim 0 after padding slot stride so slot pointers are NOT 16B aligned
+            raw_slots = [
+                torch.randn((num_slots, dim3 * conv_width + 3), dtype=c_dtype, device=dev) * 0.3
+                for _ in range(num_layers)
+            ]
+            conv_states = []
+            for r in raw_slots:
+                r[0].fill_(float("nan"))
+                # Offset start by +1 element (2B or 4B -> guaranteed misaligned for 16B TMA!)
+                cs = r[:, 1 : 1 + dim3 * conv_width].view(num_slots, dim3, conv_width)
+                conv_states.append(cs)
+        else:
+            conv_states = [
+                _make_conv_state(num_slots, conv_width, dim3, c_dtype, "DS", dev)
+                for _ in range(num_layers)
+            ]
+        ssm_states = [_make_ssm_state(num_slots, h, s_dtype, dev) for _ in range(num_layers)]
+        corr_caches = [
+            torch.randn((b_size, h, max_q, 128), dtype=torch.float32, device=dev) * 0.1
+            for _ in range(num_layers)
+        ]
+        kg_caches = [
+            torch.randn((b_size, h, max_q, 256), dtype=torch.bfloat16, device=dev) * 0.3
+            for _ in range(num_layers)
+        ]
+        a_logs = [torch.randn((h,), dtype=torch.float32, device=dev) * 0.5 - 1.0 for _ in range(num_layers)]
+        dt_biases = [torch.randn((h, 128), dtype=torch.float32, device=dev) * 0.2 for _ in range(num_layers)]
+
+        cs_refs = [t.clone() for t in conv_states]
+        ss_refs = [t.clone() for t in ssm_states]
+
+        # Exercise every aliasing & edge combination in one batch:
+        # 0: in-place (dst==src), clen=max_q, distinct bnd
+        # 1: in-place (dst==src), clen=1 (no-op main), distinct bnd (must still write bnd!)
+        # 2: in-place (dst==src), clen=1 (no-op main), no bnd
+        # 3: out-of-place COW (dst!=src), preserve src and dst[:, 3:]
+        # 4: bnd==src while dst!=src (bnd mutates src, dst must still read ORIGINAL src!)
+        # 5: bnd==dst (final overwrites boundary cleanly)
+        # 6: dst==0 with active bnd (boundary-only write)
+        # 7: clen==0 (inactive)
+        # 8: src==0 (slot-0 sink inactive)
+        # 9: rec==-1 (inactive)
+        src_idx = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 0, 9], dtype=torch.int32, device=dev)
+        dst_idx = torch.tensor([1, 2, 3, 11, 12, 13, 0, 14, 15, 9], dtype=torch.int32, device=dev)
+        rec_rows = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, -1], dtype=torch.int32, device=dev)
+        c_mid = max(1, min(3, max_q))
+        c_hi = max(1, max_q - 1)
+        commit_lens = torch.tensor([max_q, 1, 1, c_mid, max_q, c_hi, c_mid, 0, c_mid, c_mid], dtype=torch.int32, device=dev)
+        bnd_idx = (
+            torch.tensor([16, 17, 0, 18, 5, 13, 19, 20, 21, 22], dtype=torch.int32, device=dev)
+            if align
+            else None
+        )
+        bnd_lens = (
+            torch.tensor([max(1, max_q - 2), 1, 0, 1, max(1, c_mid - 1), 1, 1, 0, 1, 1], dtype=torch.int32, device=dev)
+            if align
+            else None
+        )
+
+        tbl = ops.pack_kda_recoverssm_commit_table(
+            conv_states, ssm_states, corr_caches, kg_caches, a_logs, dt_biases, conv_layout="DS"
+        )
+        ops.kda_recoverssm_commit(
+            src_idx,
+            dst_idx,
+            rec_rows,
+            commit_lens,
+            table=tbl,
+            boundary_state_indices=bnd_idx,
+            boundary_recovery_lens=bnd_lens,
+            lower_bound=lb,
+        )
+        kda_recoverssm_commit_ref(
+            cs_refs,
+            ss_refs,
+            corr_caches,
+            kg_caches,
+            a_logs,
+            dt_biases,
+            src_idx,
+            dst_idx,
+            rec_rows,
+            commit_lens,
+            boundary_state_indices=bnd_idx,
+            boundary_recovery_lens=bnd_lens,
+            lower_bound=lb,
+            conv_layout="DS",
+        )
+        tag = f"DS {s_dtype}/{c_dtype} H={h} Q={max_q} W={conv_width} align={align} lb={lb} unal={unaligned_slot}"
+        for l_idx in range(num_layers):
+            assert torch.equal(conv_states[l_idx][1:], cs_refs[l_idx][1:]), f"{tag} L={l_idx} conv mismatch"
+            err = _max_abs(ssm_states[l_idx][1:], ss_refs[l_idx][1:])
+            assert err < (1e-4 if s_dtype == torch.float32 else 5e-3), f"{tag} L={l_idx} ssm err={err}"
+            _assert_slot0_nan_untouched(conv_states[l_idx], f"{tag} cs L={l_idx}")
+            _assert_slot0_nan_untouched(ssm_states[l_idx], f"{tag} ss L={l_idx}")
+
+    # Back-to-back stream ordering check (verifies TMA bulk_store visibility to immediate consumer on same stream)
+    h = 12
+    dim3 = 3 * h * 128
+    cs_seq = [_make_conv_state(12, 10, dim3, torch.bfloat16, "DS", dev) for _ in range(4)]
+    ss_seq = [_make_ssm_state(12, h, torch.bfloat16, dev) for _ in range(4)]
+    uc_seq = [torch.randn((8, h, 8, 128), dtype=torch.float32, device=dev) * 0.1 for _ in range(4)]
+    kg_seq = [torch.randn((8, h, 8, 256), dtype=torch.bfloat16, device=dev) * 0.3 for _ in range(4)]
+    al_seq = [torch.randn((h,), dtype=torch.float32, device=dev) * 0.5 - 1.0 for _ in range(4)]
+    db_seq = [torch.randn((h, 128), dtype=torch.float32, device=dev) * 0.2 for _ in range(4)]
+    cs_seq_ref = [t.clone() for t in cs_seq]
+    ss_seq_ref = [t.clone() for t in ss_seq]
+    tbl_seq = ops.pack_kda_recoverssm_commit_table(cs_seq, ss_seq, uc_seq, kg_seq, al_seq, db_seq, conv_layout="DS")
+    s_idx = torch.arange(1, 9, dtype=torch.int32, device=dev)
+    r_idx = torch.arange(8, dtype=torch.int32, device=dev)
+    for step_clen in (3, 2, 4, 2):
+        cl = torch.full((8,), step_clen, dtype=torch.int32, device=dev)
+        ops.kda_recoverssm_commit(s_idx, s_idx, r_idx, cl, table=tbl_seq)
+        kda_recoverssm_commit_ref(cs_seq_ref, ss_seq_ref, uc_seq, kg_seq, al_seq, db_seq, s_idx, s_idx, r_idx, cl, conv_layout="DS")
+    for l_idx in range(4):
+        assert torch.equal(cs_seq[l_idx][1:], cs_seq_ref[l_idx][1:]), f"DS back-to-back L={l_idx} conv mismatch"
+
+    print("[PASS] test_kda_recoverssm_commit_ds")
+
+
 def test_kda_state_copy() -> None:
     torch.manual_seed(904)
     dev = torch.device("cuda")
@@ -1099,6 +1252,53 @@ def test_kda_cuda_graphs() -> None:
     assert torch.equal(ss_g[1:], ss_e[1:])
     _assert_slot0_nan_untouched(cs_g, "graph cs")
     _assert_slot0_nan_untouched(ss_g, "graph ss")
+
+    # --- Graph 3: DS conv_state RecoverSSM Commit (BF16 & FP32 conv, align=False & align=True) ---
+    for c_dtype, align in ((torch.bfloat16, False), (torch.bfloat16, True), (torch.float32, True)):
+        cs_ds = _make_conv_state(12, 10, dim3, c_dtype, "DS", dev)
+        ss_ds = _make_ssm_state(12, h, torch.bfloat16, dev)
+        corr_ds = torch.randn((b_g, h, 8, 128), dtype=torch.float32, device=dev) * 0.1
+        kg_ds = torch.randn((b_g, h, 8, 256), dtype=torch.bfloat16, device=dev) * 0.3
+        clen_ds = torch.tensor([8, 3, 1, 5], dtype=torch.int32, device=dev)
+        bnd_ds = torch.tensor([6, 7, 0, 8], dtype=torch.int32, device=dev) if align else None
+        blen_ds = torch.tensor([4, 2, 0, 3], dtype=torch.int32, device=dev) if align else None
+        tbl_ds = ops.pack_kda_recoverssm_commit_table(
+            [cs_ds], [ss_ds], [corr_ds], [kg_ds], [a_log], [dt_bias], conv_layout="DS"
+        )
+        with torch.cuda.stream(s):
+            ops.kda_recoverssm_commit(
+                idx_d, idx_d, rec_v, clen_ds, table=tbl_ds,
+                boundary_state_indices=bnd_ds, boundary_recovery_lens=blen_ds,
+            )
+        torch.cuda.current_stream().wait_stream(s)
+        g_ds = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_ds, stream=s):
+            ops.kda_recoverssm_commit(
+                idx_d, idx_d, rec_v, clen_ds, table=tbl_ds,
+                boundary_state_indices=bnd_ds, boundary_recovery_lens=blen_ds,
+            )
+        # Mutate state & lengths (respecting 0 <= bnd_len <= commit_len), replay graph, compare bit-exact
+        cs_ds[1:].copy_(torch.randn_like(cs_ds[1:]) * 0.3)
+        ss_ds[1:].copy_(torch.randn_like(ss_ds[1:]) * 0.05)
+        clen_ds.copy_(torch.tensor([6, 1, 2, 7], dtype=torch.int32, device=dev))
+        if blen_ds is not None:
+            blen_ds.copy_(torch.tensor([3, 1, 0, 4], dtype=torch.int32, device=dev))
+        cs_ds_ref, ss_ds_ref = cs_ds.clone(), ss_ds.clone()
+        g_ds.replay()
+        torch.cuda.synchronize()
+        ops.kda_recoverssm_commit(
+            idx_d, idx_d, rec_v, clen_ds,
+            conv_states=[cs_ds_ref], ssm_states=[ss_ds_ref],
+            correction_caches=[corr_ds], key_gate_caches=[kg_ds],
+            a_logs=[a_log], dt_biases=[dt_bias],
+            boundary_state_indices=bnd_ds, boundary_recovery_lens=blen_ds,
+            conv_layout="DS",
+        )
+        assert torch.equal(cs_ds[1:], cs_ds_ref[1:]), f"DS graph {c_dtype}/align={align} conv mismatch"
+        assert torch.equal(ss_ds[1:], ss_ds_ref[1:]), f"DS graph {c_dtype}/align={align} ssm mismatch"
+        _assert_slot0_nan_untouched(cs_ds, f"DS graph {c_dtype}/align={align} cs")
+        _assert_slot0_nan_untouched(ss_ds, f"DS graph {c_dtype}/align={align} ss")
+
     print("[PASS] test_kda_cuda_graphs")
 
 
@@ -1125,6 +1325,7 @@ def main() -> None:
     test_kda_chunk_prefill()
     test_kda_fused_decode()
     test_kda_recoverssm_verify_and_commit()
+    test_kda_recoverssm_commit_ds()
     test_kda_state_copy()
     test_full_kimi_k31p_kda_layer_cross_consistency()
     test_kda_cuda_graphs()

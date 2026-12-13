@@ -1,9 +1,15 @@
 // Blackwell SM100/SM103 Offline-Compiled CUDA AOT Kernel for KDA RecoverSSM Multi-Layer Commit:
 //   `kda_recoverssm_commit`
 //
-// Commits all L KDA layers in two PDL-chained GPU launches:
-//   1. Multi-layer 3-tap `conv_state` compaction (`BF16` or `FP32`, `SD` or `DS` layout),
-//      reading all source taps into registers before writing optional boundary then final slots.
+// Commits all L KDA layers in 1 launch (fused DS fast path, `max_q <= 8`) or 2 PDL-chained launches:
+//   1. Multi-layer 3-tap `conv_state` compaction (`BF16` or `FP32`, `SD` or `DS` layout):
+//      - SD (`conv_dim_stride == 1`): 128-bit coalesced `compact_conv_sd_kernel`.
+//      - DS (`conv_tap_stride == 1`, `max_q <= 8`, `W <= 10`): fused directly into
+//        `commit_ssm_fast_kernel` via 1D TMA `cp.async.bulk` + `L2::evict_first`, overlapping
+//        conv load underneath `prepare_chunk_256` + SSM fold and async conv store at CTA tail.
+//      - DS (`max_q > 8` or `11 <= W <= max_ds_w`): 2-stage double-buffered TMA 1D
+//        `compact_conv_ds_kernel` with `L2::evict_first` stores.
+//      - General strided fallback: `compact_conv_general_kernel`.
 //   2. Multi-layer closed-form `ssm_state` fold:
 //        S_m = S_0 * diag(D_m) + sum_{t=0}^{m-1} u_t * (k_hat_t * P_t^{(m)})^T
 //      with per-head L2-normalized keys, bounded or unbounded KDA gate, reverse-accumulated
@@ -77,6 +83,108 @@ __device__ __forceinline__ void pdl_trigger_secondary() {
 
 __device__ __forceinline__ void bar_sync_128() {
   asm volatile("bar.sync 1, 128;" ::: "memory");
+}
+
+__device__ __forceinline__ uint32_t to_shared_u32(const void* ptr) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(to_shared_u32(bar)), "r"(count) : "memory");
+#else
+  (void)bar;
+  (void)count;
+#endif
+}
+
+__device__ __forceinline__ void fence_barrier_init() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+               ::"r"(to_shared_u32(bar)), "r"(bytes)
+               : "memory");
+#else
+  (void)bar;
+  (void)bytes;
+#endif
+}
+
+__device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "WAIT_CTA_%=:\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
+      "@!p bra WAIT_CTA_%=;\n\t"
+      "}"
+      ::"r"(to_shared_u32(bar)), "r"(parity)
+      : "memory");
+#else
+  (void)bar;
+  (void)parity;
+#endif
+}
+
+__device__ __forceinline__ void fence_proxy_async_shared() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void bulk_load_1d(void* smem_dst, const void* gmem_src, uint32_t bytes, uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile(
+      "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+      ::"r"(to_shared_u32(smem_dst)), "l"(gmem_src), "r"(bytes), "r"(to_shared_u32(bar))
+      : "memory");
+#else
+  (void)smem_dst;
+  (void)gmem_src;
+  (void)bytes;
+  (void)bar;
+#endif
+}
+
+__device__ __forceinline__ void bulk_store_1d_evict_first(void* gmem_dst, const void* smem_src, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile(
+      "{\n\t"
+      ".reg .b64 pol;\n\t"
+      "createpolicy.fractional.L2::evict_first.b64 pol, 1.0;\n\t"
+      "cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [%0], [%1], %2, pol;\n\t"
+      "}"
+      ::"l"(gmem_dst), "r"(to_shared_u32(smem_src)), "r"(bytes)
+      : "memory");
+#else
+  (void)gmem_dst;
+  (void)smem_src;
+  (void)bytes;
+#endif
+}
+
+__device__ __forceinline__ void bulk_store_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void bulk_store_wait_read0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void bulk_store_wait_all() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
+#endif
 }
 
 #if LAOYAO_KDA_STATE_BF16
@@ -293,6 +401,24 @@ __device__ __forceinline__ CommitPlan load_commit_plan(
 // Kernel 1: Multi-Layer `conv_state` 3-Tap Compaction
 // ---------------------------------------------------------------------------
 
+template <typename ElemT>
+__device__ __forceinline__ void store_ds_3_taps(ElemT* dst_d, ElemT t0, ElemT t1, ElemT t2) {
+  if constexpr (sizeof(ElemT) == 2) {
+    if ((reinterpret_cast<uintptr_t>(dst_d) & 3u) == 0u) {
+      *reinterpret_cast<uint32_t*>(dst_d) = uint32_t(t0) | (uint32_t(t1) << 16);
+      dst_d[2] = t2;
+    } else {
+      dst_d[0] = t0;
+      dst_d[1] = t1;
+      dst_d[2] = t2;
+    }
+  } else {
+    dst_d[0] = t0;
+    dst_d[1] = t1;
+    dst_d[2] = t2;
+  }
+}
+
 struct ConvCompactParams {
   const int64_t* conv_ptrs;
   const int64_t* conv_slot_strides;
@@ -318,6 +444,14 @@ __global__ void __launch_bounds__(256) compact_conv_sd_kernel(ConvCompactParams 
   const CommitPlan plan = load_commit_plan<kAlign>(
       p.src_indices, p.dst_indices, p.record_rows, p.commit_lens, p.bnd_indices, p.bnd_lens, req, p.max_q);
   if (!plan.do_main) {
+    pdl_trigger_secondary();
+    return;
+  }
+
+  const bool do_bnd = kAlign && plan.do_bnd;
+  const bool skip_main =
+      (plan.main_slot == plan.src_slot) && (plan.main_len == 1) && (!do_bnd || plan.bnd_slot != plan.src_slot);
+  if (!do_bnd && skip_main) {
     pdl_trigger_secondary();
     return;
   }
@@ -353,12 +487,14 @@ __global__ void __launch_bounds__(256) compact_conv_sd_kernel(ConvCompactParams 
     uint4 m0{}, m1{}, m2{};
     uint4 b0{}, b1{}, b2{};
     if (in_bounds) {
-      const int64_t mo = int64_t(plan.main_len - 1) * tap_stride;
-      m0 = ld_global_u32x4(src_ptr + mo);
-      m1 = ld_global_u32x4(src_ptr + mo + tap_stride);
-      m2 = ld_global_u32x4(src_ptr + mo + 2 * tap_stride);
+      if (!skip_main) {
+        const int64_t mo = int64_t(plan.main_len - 1) * tap_stride;
+        m0 = ld_global_u32x4(src_ptr + mo);
+        m1 = ld_global_u32x4(src_ptr + mo + tap_stride);
+        m2 = ld_global_u32x4(src_ptr + mo + 2 * tap_stride);
+      }
       if constexpr (kAlign) {
-        if (plan.do_bnd) {
+        if (do_bnd) {
           const int64_t bo = int64_t(plan.bnd_len - 1) * tap_stride;
           b0 = ld_global_u32x4(src_ptr + bo);
           b1 = ld_global_u32x4(src_ptr + bo + tap_stride);
@@ -369,30 +505,34 @@ __global__ void __launch_bounds__(256) compact_conv_sd_kernel(ConvCompactParams 
     pdl_trigger_secondary();
     if (in_bounds) {
       if constexpr (kAlign) {
-        if (plan.do_bnd) {
+        if (do_bnd) {
           st_global_u32x4(bnd_ptr, b0);
           st_global_u32x4(bnd_ptr + tap_stride, b1);
           st_global_u32x4(bnd_ptr + 2 * tap_stride, b2);
         }
       }
-      st_global_u32x4(main_ptr, m0);
-      st_global_u32x4(main_ptr + tap_stride, m1);
-      st_global_u32x4(main_ptr + 2 * tap_stride, m2);
+      if (!skip_main) {
+        st_global_u32x4(main_ptr, m0);
+        st_global_u32x4(main_ptr + tap_stride, m1);
+        st_global_u32x4(main_ptr + 2 * tap_stride, m2);
+      }
     }
   } else {
     ElemT mf[3][kVecElems];
     ElemT mb[3][kVecElems];
     if (in_bounds) {
-      const int64_t mo = int64_t(plan.main_len - 1) * tap_stride;
+      if (!skip_main) {
+        const int64_t mo = int64_t(plan.main_len - 1) * tap_stride;
 #pragma unroll
-      for (int tap = 0; tap < 3; ++tap) {
+        for (int tap = 0; tap < 3; ++tap) {
 #pragma unroll
-        for (uint32_t i = 0; i < kVecElems; ++i) {
-          mf[tap][i] = src_ptr[mo + tap * tap_stride + i];
+          for (uint32_t i = 0; i < kVecElems; ++i) {
+            mf[tap][i] = src_ptr[mo + tap * tap_stride + i];
+          }
         }
       }
       if constexpr (kAlign) {
-        if (plan.do_bnd) {
+        if (do_bnd) {
           const int64_t bo = int64_t(plan.bnd_len - 1) * tap_stride;
 #pragma unroll
           for (int tap = 0; tap < 3; ++tap) {
@@ -407,7 +547,7 @@ __global__ void __launch_bounds__(256) compact_conv_sd_kernel(ConvCompactParams 
     pdl_trigger_secondary();
     if (in_bounds) {
       if constexpr (kAlign) {
-        if (plan.do_bnd) {
+        if (do_bnd) {
 #pragma unroll
           for (int tap = 0; tap < 3; ++tap) {
 #pragma unroll
@@ -417,18 +557,193 @@ __global__ void __launch_bounds__(256) compact_conv_sd_kernel(ConvCompactParams 
           }
         }
       }
+      if (!skip_main) {
 #pragma unroll
-      for (int tap = 0; tap < 3; ++tap) {
+        for (int tap = 0; tap < 3; ++tap) {
 #pragma unroll
-        for (uint32_t i = 0; i < kVecElems; ++i) {
-          main_ptr[tap * tap_stride + i] = mf[tap][i];
+          for (uint32_t i = 0; i < kVecElems; ++i) {
+            main_ptr[tap * tap_stride + i] = mf[tap][i];
+          }
         }
       }
     }
   }
 }
 
-// General/DS compaction (`conv_dim_stride != 1`, e.g. DS with `conv_tap_stride == 1`):
+// Vectorized DS compaction (`conv_tap_stride == 1`, `3 <= conv_dim_stride <= max_ds_w`):
+// Variant 2C: Double-buffered TMA 1D `cp.async.bulk` GMEM<->SMEM with L2::evict_first stores
+// for in-place `main_slot == src_slot` (and W==3), plus direct packed 3-tap stores for cold slots.
+template <typename ElemT, bool kAlign>
+__global__ void __launch_bounds__(256, 6) compact_conv_ds_kernel(ConvCompactParams p) {
+  constexpr uint32_t kStageBytes = 8192u;
+  __shared__ alignas(128) uint8_t smem_buf[2][kStageBytes];
+  __shared__ alignas(8) uint64_t smem_bar[2];
+
+  pdl_wait_primary();
+
+  const uint32_t req = blockIdx.y;
+  const uint32_t layer = blockIdx.z;
+  const CommitPlan plan = load_commit_plan<kAlign>(
+      p.src_indices, p.dst_indices, p.record_rows, p.commit_lens, p.bnd_indices, p.bnd_lens, req, p.max_q);
+  if (!plan.do_main) {
+    pdl_trigger_secondary();
+    return;
+  }
+
+  const bool do_bnd = kAlign && plan.do_bnd;
+  const bool main_is_src = (plan.main_slot == plan.src_slot);
+  const bool skip_main = main_is_src && (plan.main_len == 1) && (!do_bnd || plan.bnd_slot != plan.src_slot);
+  if (!do_bnd && skip_main) {
+    pdl_trigger_secondary();
+    return;
+  }
+
+  auto* base = reinterpret_cast<ElemT*>(static_cast<uintptr_t>(p.conv_ptrs[layer]));
+  const int64_t slot_stride = p.conv_slot_strides[layer];
+  const uint32_t W = static_cast<uint32_t>(p.conv_dim_stride);
+
+  const ElemT* src_slot_ptr = base + int64_t(plan.src_slot) * slot_stride;
+  ElemT* main_slot_ptr = base + int64_t(plan.main_slot) * slot_stride;
+  ElemT* bnd_slot_ptr = do_bnd ? (base + int64_t(plan.bnd_slot) * slot_stride) : nullptr;
+
+  const uint32_t mo = static_cast<uint32_t>(plan.main_len - 1);
+  const uint32_t bo = do_bnd ? static_cast<uint32_t>(plan.bnd_len - 1) : 0u;
+
+  const uint32_t row_bytes = W * static_cast<uint32_t>(sizeof(ElemT));
+  const uint32_t d_tile =
+      (384u * row_bytes <= kStageBytes) ? 384u : ((192u * row_bytes <= kStageBytes) ? 192u : 128u);
+  const uint32_t tile_elems = d_tile * W;
+  const uint32_t tile_bytes = tile_elems * static_cast<uint32_t>(sizeof(ElemT));
+  const uint32_t num_tiles = p.conv_dim / d_tile;
+
+  if (blockIdx.x >= num_tiles) {
+    pdl_trigger_secondary();
+    return;
+  }
+  const uint32_t n_iter = 1u + (num_tiles - 1u - blockIdx.x) / gridDim.x;
+  const bool src_aligned16 = ((reinterpret_cast<uintptr_t>(src_slot_ptr) & 15u) == 0u);
+  const bool main_bulk_ok =
+      !skip_main && (main_is_src || W == 3u) && ((reinterpret_cast<uintptr_t>(main_slot_ptr) & 15u) == 0u);
+
+  if (src_aligned16) {
+    if (threadIdx.x == 0u) {
+      mbar_init(&smem_bar[0], 1u);
+      mbar_init(&smem_bar[1], 1u);
+      fence_barrier_init();
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+      const uint64_t off0 = uint64_t(blockIdx.x) * tile_elems;
+      mbar_arrive_expect_tx(&smem_bar[0], tile_bytes);
+      bulk_load_1d(smem_buf[0], src_slot_ptr + off0, tile_bytes, &smem_bar[0]);
+      if (n_iter > 1u) {
+        const uint64_t off1 = uint64_t(blockIdx.x + gridDim.x) * tile_elems;
+        mbar_arrive_expect_tx(&smem_bar[1], tile_bytes);
+        bulk_load_1d(smem_buf[1], src_slot_ptr + off1, tile_bytes, &smem_bar[1]);
+      }
+    }
+
+    for (uint32_t iter = 0u; iter < n_iter; ++iter) {
+      const uint32_t stage = iter & 1u;
+      const uint32_t phase = (iter >> 1u) & 1u;
+      const uint32_t tile = blockIdx.x + iter * gridDim.x;
+      const uint64_t off_elems = uint64_t(tile) * tile_elems;
+      ElemT* buf = reinterpret_cast<ElemT*>(smem_buf[stage]);
+
+      mbar_wait_cta(&smem_bar[stage], phase);
+
+      if constexpr (kAlign) {
+        if (do_bnd) {
+          ElemT* bnd_base = bnd_slot_ptr + off_elems;
+          for (uint32_t d = threadIdx.x; d < d_tile; d += 256u) {
+            const ElemT* row = buf + d * W;
+            store_ds_3_taps(bnd_base + d * W, row[bo], row[bo + 1u], row[bo + 2u]);
+          }
+        }
+      }
+
+      if (main_bulk_ok) {
+        for (uint32_t d = threadIdx.x; d < d_tile; d += 256u) {
+          ElemT* row = buf + d * W;
+          const ElemT t0 = row[mo];
+          const ElemT t1 = row[mo + 1u];
+          const ElemT t2 = row[mo + 2u];
+          row[0] = t0;
+          row[1] = t1;
+          row[2] = t2;
+        }
+        fence_proxy_async_shared();
+        __syncthreads();
+        if (iter + 1u == n_iter) {
+          pdl_trigger_secondary();
+        }
+        if (threadIdx.x == 0u) {
+          bulk_store_1d_evict_first(main_slot_ptr + off_elems, smem_buf[stage], tile_bytes);
+          bulk_store_commit();
+        }
+      } else {
+        if (iter + 1u == n_iter) {
+          pdl_trigger_secondary();
+        }
+        if (!skip_main) {
+          ElemT* main_base = main_slot_ptr + off_elems;
+          for (uint32_t d = threadIdx.x; d < d_tile; d += 256u) {
+            const ElemT* row = buf + d * W;
+            store_ds_3_taps(main_base + d * W, row[mo], row[mo + 1u], row[mo + 2u]);
+          }
+        }
+        __syncthreads();
+      }
+
+      if (iter + 2u < n_iter) {
+        if (threadIdx.x == 0u) {
+          if (main_bulk_ok) {
+            bulk_store_wait_read0();
+          }
+          const uint64_t off_next = uint64_t(blockIdx.x + (iter + 2u) * gridDim.x) * tile_elems;
+          mbar_arrive_expect_tx(&smem_bar[stage], tile_bytes);
+          bulk_load_1d(smem_buf[stage], src_slot_ptr + off_next, tile_bytes, &smem_bar[stage]);
+        }
+      }
+    }
+
+    if (main_bulk_ok && threadIdx.x == 0u) {
+      bulk_store_wait_all();
+    }
+    return;
+  }
+
+  // Unaligned DS scalar path (channels are disjoint, so 1-channel register buffering is exact)
+  for (uint32_t tile = blockIdx.x; tile < num_tiles; tile += gridDim.x) {
+    const uint32_t d0 = tile * d_tile;
+    for (uint32_t d = threadIdx.x; d < d_tile; d += 256u) {
+      const ElemT* src_d = src_slot_ptr + int64_t(d0 + d) * W;
+      const ElemT f0 = src_d[mo];
+      const ElemT f1 = src_d[mo + 1u];
+      const ElemT f2 = src_d[mo + 2u];
+      ElemT b0{}, b1{}, b2{};
+      if constexpr (kAlign) {
+        if (do_bnd) {
+          b0 = src_d[bo];
+          b1 = src_d[bo + 1u];
+          b2 = src_d[bo + 2u];
+        }
+      }
+      if constexpr (kAlign) {
+        if (do_bnd) {
+          store_ds_3_taps(bnd_slot_ptr + int64_t(d0 + d) * W, b0, b1, b2);
+        }
+      }
+      if (!skip_main) {
+        store_ds_3_taps(main_slot_ptr + int64_t(d0 + d) * W, f0, f1, f2);
+      }
+    }
+  }
+  pdl_trigger_secondary();
+}
+
+// General compaction (`conv_dim_stride != 1` and non-DS or wide DS):
 // 256 threads x 4 channels/thread = 1024 channels/CTA, full register buffering before writes.
 template <typename ElemT, bool kAlign>
 __global__ void __launch_bounds__(256) compact_conv_general_kernel(ConvCompactParams p) {
@@ -509,7 +824,15 @@ __global__ void __launch_bounds__(256) compact_conv_general_kernel(ConvCompactPa
 // Kernel 2: Multi-Layer Closed-Form `ssm_state` Fold
 // ---------------------------------------------------------------------------
 
+enum ConvFuseMode : int {
+  kConvNone = 0,
+  kConvDsBf16 = 1,
+  kConvDsFp32 = 2,
+};
+
 struct SsmCommitParams {
+  const int64_t* conv_ptrs;
+  const int64_t* conv_slot_strides;
   const int64_t* ssm_ptrs;
   const int64_t* ssm_slot_strides;
   const int64_t* u_ptrs;
@@ -522,6 +845,8 @@ struct SsmCommitParams {
   const int32_t* commit_lens;
   const int32_t* bnd_indices;
   const int32_t* bnd_lens;
+  int64_t conv_dim_stride;
+  int64_t conv_tap_stride;
   float lower_bound;
   uint32_t num_heads;
   uint32_t max_q;
@@ -634,11 +959,11 @@ __device__ __forceinline__ void prepare_chunk_256(
 // Fast Path (`max_q <= 8`, unified 1-warp-per-row 4-row streaming for FP32 & BF16)
 // ---------------------------------------------------------------------------
 
-template <bool kAlign>
+template <bool kAlign, uint32_t kConvBufBytes>
 struct SmemFast;
 
 template <>
-struct SmemFast<false> {
+struct SmemFast<false, 0u> {
   alignas(16) float scaled[kFastMaxQ][128];
   alignas(16) float d_tot[128];
   alignas(16) float u_smem[kFastMaxQ][128];
@@ -646,7 +971,7 @@ struct SmemFast<false> {
 };
 
 template <>
-struct SmemFast<true> {
+struct SmemFast<true, 0u> {
   alignas(16) float scaled[kFastMaxQ][128];
   alignas(16) float d_tot[128];
   alignas(16) float scaled_b[kFastMaxQ][128];
@@ -655,9 +980,173 @@ struct SmemFast<true> {
   float norms[kFastMaxQ][4];
 };
 
-template <bool kAlign, bool kBounded>
+template <bool kAlign>
+struct ConvPlanSmem;
+
+template <>
+struct ConvPlanSmem<false> {
+  uint64_t src_addr;
+  uint64_t main_addr;
+  uint32_t mo;
+  uint32_t flags;  // bit 0: tma_loaded, bit 2: main_bulk_ok, bit 3: skip_main
+};
+
+template <>
+struct ConvPlanSmem<true> {
+  int32_t src_slot;
+  int32_t main_slot;
+  int32_t main_len;
+  int32_t bnd_slot;
+  int32_t bnd_len;
+  uint32_t flags;  // bit 0: tma_loaded, bit 1: do_bnd
+};
+
+template <uint32_t kConvBufBytes>
+struct SmemFast<false, kConvBufBytes> {
+  alignas(16) float scaled[kFastMaxQ][128];
+  alignas(16) float d_tot[128];
+  alignas(16) float u_smem[kFastMaxQ][128];
+  float norms[kFastMaxQ][4];
+  alignas(8) uint64_t conv_bar;
+  alignas(8) ConvPlanSmem<false> conv_plan;
+  alignas(128) uint8_t conv_buf[kConvBufBytes];
+};
+
+template <uint32_t kConvBufBytes>
+struct SmemFast<true, kConvBufBytes> {
+  alignas(16) float scaled[kFastMaxQ][128];
+  alignas(16) float d_tot[128];
+  alignas(16) float scaled_b[kFastMaxQ][128];
+  alignas(16) float d_tot_b[128];
+  alignas(16) float u_smem[kFastMaxQ][128];
+  float norms[kFastMaxQ][4];
+  alignas(8) uint64_t conv_bar;
+  alignas(8) ConvPlanSmem<true> conv_plan;
+  alignas(128) uint8_t conv_buf[kConvBufBytes];
+};
+
+template <typename ConvElemT, bool kAlign>
+__device__ __forceinline__ void compact_conv_ds_head_finish(
+    const SsmCommitParams& p,
+    uint8_t* conv_buf,
+    uint64_t* conv_bar,
+    const volatile ConvPlanSmem<kAlign>* cplan) {
+  constexpr uint32_t kHeadChans = 3u * kHeadDim;  // 384
+  const uint32_t W = static_cast<uint32_t>(p.conv_dim_stride);
+  const uint32_t slice_bytes = kHeadChans * W * static_cast<uint32_t>(sizeof(ConvElemT));
+  const uint32_t flags = cplan->flags;
+
+  bool do_bnd = false;
+  bool skip_main = false;
+  bool main_bulk_ok = false;
+  uint32_t mo = 0u;
+  uint32_t bo = 0u;
+  const ConvElemT* src_ptr = nullptr;
+  ConvElemT* main_ptr = nullptr;
+  ConvElemT* bnd_ptr = nullptr;
+
+  if constexpr (!kAlign) {
+    skip_main = ((flags & 8u) != 0u);
+    if (skip_main) {
+      return;
+    }
+    main_bulk_ok = ((flags & 4u) != 0u);
+    mo = cplan->mo;
+    src_ptr = reinterpret_cast<const ConvElemT*>(static_cast<uintptr_t>(cplan->src_addr));
+    main_ptr = reinterpret_cast<ConvElemT*>(static_cast<uintptr_t>(cplan->main_addr));
+  } else {
+    do_bnd = ((flags & 2u) != 0u);
+    const int32_t src_slot = cplan->src_slot;
+    const int32_t main_slot = cplan->main_slot;
+    const int32_t main_len = cplan->main_len;
+    const int32_t bnd_slot = cplan->bnd_slot;
+    const int32_t bnd_len = cplan->bnd_len;
+    const bool main_is_src = (main_slot == src_slot);
+    skip_main = main_is_src && (main_len == 1) && (!do_bnd || bnd_slot != src_slot);
+    if (!do_bnd && skip_main) {
+      return;
+    }
+    const uint32_t head = blockIdx.x;
+    const uint32_t layer = blockIdx.z;
+    auto* base = reinterpret_cast<ConvElemT*>(static_cast<uintptr_t>(p.conv_ptrs[layer]));
+    const int64_t slot_stride = p.conv_slot_strides[layer];
+    const uint64_t head_off_elems = uint64_t(head) * kHeadChans * W;
+    src_ptr = base + int64_t(src_slot) * slot_stride + head_off_elems;
+    main_ptr = base + int64_t(main_slot) * slot_stride + head_off_elems;
+    bnd_ptr = do_bnd ? (base + int64_t(bnd_slot) * slot_stride + head_off_elems) : nullptr;
+    mo = static_cast<uint32_t>(main_len - 1);
+    bo = do_bnd ? static_cast<uint32_t>(bnd_len - 1) : 0u;
+    main_bulk_ok = !skip_main && (main_is_src || W == 3u) && ((reinterpret_cast<uintptr_t>(main_ptr) & 15u) == 0u);
+  }
+
+  if ((flags & 1u) != 0u) {
+    mbar_wait_cta(conv_bar, 0u);
+    auto* buf = reinterpret_cast<ConvElemT*>(conv_buf);
+    if constexpr (kAlign) {
+      if (do_bnd) {
+        for (uint32_t d = threadIdx.x; d < kHeadChans; d += 256u) {
+          const ConvElemT* row = buf + d * W;
+          store_ds_3_taps(bnd_ptr + d * W, row[bo], row[bo + 1u], row[bo + 2u]);
+        }
+      }
+    }
+    if (main_bulk_ok) {
+      for (uint32_t d = threadIdx.x; d < kHeadChans; d += 256u) {
+        ConvElemT* row = buf + d * W;
+        const ConvElemT t0 = row[mo];
+        const ConvElemT t1 = row[mo + 1u];
+        const ConvElemT t2 = row[mo + 2u];
+        row[0] = t0;
+        row[1] = t1;
+        row[2] = t2;
+      }
+      fence_proxy_async_shared();
+      __syncthreads();
+      if (threadIdx.x == 0u) {
+        bulk_store_1d_evict_first(main_ptr, conv_buf, slice_bytes);
+        bulk_store_commit();
+        bulk_store_wait_read0();
+      }
+    } else if (!skip_main) {
+      for (uint32_t d = threadIdx.x; d < kHeadChans; d += 256u) {
+        const ConvElemT* row = buf + d * W;
+        store_ds_3_taps(main_ptr + d * W, row[mo], row[mo + 1u], row[mo + 2u]);
+      }
+    }
+    return;
+  }
+
+  // Unaligned rare DS scalar path (channels are disjoint -> 1-channel buffering is exact)
+  for (uint32_t d = threadIdx.x; d < kHeadChans; d += 256u) {
+    const ConvElemT* src_d = src_ptr + int64_t(d) * W;
+    const ConvElemT f0 = src_d[mo];
+    const ConvElemT f1 = src_d[mo + 1u];
+    const ConvElemT f2 = src_d[mo + 2u];
+    ConvElemT b0{}, b1{}, b2{};
+    if constexpr (kAlign) {
+      if (do_bnd) {
+        b0 = src_d[bo];
+        b1 = src_d[bo + 1u];
+        b2 = src_d[bo + 2u];
+      }
+    }
+    if constexpr (kAlign) {
+      if (do_bnd) {
+        store_ds_3_taps(bnd_ptr + int64_t(d) * W, b0, b1, b2);
+      }
+    }
+    if (!skip_main) {
+      store_ds_3_taps(main_ptr + int64_t(d) * W, f0, f1, f2);
+    }
+  }
+}
+
+template <bool kAlign, bool kBounded, ConvFuseMode kConvMode = kConvNone>
 __global__ void __launch_bounds__(256, kAlign ? 4 : 5) commit_ssm_fast_kernel(SsmCommitParams p) {
-  __shared__ SmemFast<kAlign> smem;
+  constexpr bool kHasDsConv = (kConvMode == kConvDsBf16 || kConvMode == kConvDsFp32);
+  constexpr uint32_t kConvBufBytes =
+      (kConvMode == kConvDsBf16) ? 8192u : ((kConvMode == kConvDsFp32) ? 16384u : 0u);
+  __shared__ SmemFast<kAlign, kConvBufBytes> smem;
 
   pdl_wait_primary();
 
@@ -679,12 +1168,70 @@ __global__ void __launch_bounds__(256, kAlign ? 4 : 5) commit_ssm_fast_kernel(Ss
   const uint64_t head_bytes = static_cast<uint64_t>(head) * kPageBytes;
   const uint64_t src_head_addr = state_base + static_cast<uint64_t>(plan.src_slot) * slot_bytes + head_bytes;
 
+  if (threadIdx.x == 0u) {
 #if LAOYAO_KDA_STATE_BF16
-  // Prefetch this head's 32 KiB BF16 page into L2 while warps compute gate/norm/suffix & load u.
-  if (threadIdx.x == 0u && ((src_head_addr & 15ull) == 0ull)) {
-    prefetch_l2_bulk(reinterpret_cast<const void*>(src_head_addr), kPageBytes);
-  }
+    if ((src_head_addr & 15ull) == 0ull) {
+      prefetch_l2_bulk(reinterpret_cast<const void*>(src_head_addr), kPageBytes);
+    }
 #endif
+    if constexpr (kHasDsConv) {
+      constexpr uint32_t kConvElemBytes = (kConvMode == kConvDsFp32) ? 4u : 2u;
+      const bool do_bnd = kAlign && plan.do_bnd;
+      const bool main_is_src = (plan.main_slot == plan.src_slot);
+      const bool skip_main = main_is_src && (plan.main_len == 1) && (!do_bnd || plan.bnd_slot != plan.src_slot);
+      if constexpr (!kAlign) {
+        uint32_t flags = skip_main ? 8u : 0u;
+        uint64_t src_conv_addr = 0ull;
+        uint64_t main_conv_addr = 0ull;
+        if (!skip_main) {
+          const uint32_t W = static_cast<uint32_t>(p.conv_dim_stride);
+          const uint64_t conv_base = static_cast<uint64_t>(p.conv_ptrs[layer]);
+          const uint64_t conv_slot_bytes = static_cast<uint64_t>(p.conv_slot_strides[layer]) * kConvElemBytes;
+          const uint32_t slice_bytes = (3u * kHeadDim) * W * kConvElemBytes;
+          const uint64_t head_conv_bytes = uint64_t(head) * slice_bytes;
+          src_conv_addr = conv_base + static_cast<uint64_t>(plan.src_slot) * conv_slot_bytes + head_conv_bytes;
+          main_conv_addr = conv_base + static_cast<uint64_t>(plan.main_slot) * conv_slot_bytes + head_conv_bytes;
+          if ((src_conv_addr & 15ull) == 0ull) {
+            mbar_init(&smem.conv_bar, 1u);
+            fence_barrier_init();
+            mbar_arrive_expect_tx(&smem.conv_bar, slice_bytes);
+            bulk_load_1d(smem.conv_buf, reinterpret_cast<const void*>(src_conv_addr), slice_bytes, &smem.conv_bar);
+            flags |= 1u;
+            if ((main_is_src || W == 3u) && ((main_conv_addr & 15ull) == 0ull)) {
+              flags |= 4u;
+            }
+          }
+        }
+        smem.conv_plan.src_addr = src_conv_addr;
+        smem.conv_plan.main_addr = main_conv_addr;
+        smem.conv_plan.mo = static_cast<uint32_t>(plan.main_len - 1);
+        smem.conv_plan.flags = flags;
+      } else {
+        uint32_t flags = do_bnd ? 2u : 0u;
+        if (do_bnd || !skip_main) {
+          const uint32_t W = static_cast<uint32_t>(p.conv_dim_stride);
+          const uint64_t conv_base = static_cast<uint64_t>(p.conv_ptrs[layer]);
+          const uint64_t conv_slot_bytes = static_cast<uint64_t>(p.conv_slot_strides[layer]) * kConvElemBytes;
+          const uint32_t slice_bytes = (3u * kHeadDim) * W * kConvElemBytes;
+          const uint64_t src_conv_addr =
+              conv_base + static_cast<uint64_t>(plan.src_slot) * conv_slot_bytes + uint64_t(head) * slice_bytes;
+          if ((src_conv_addr & 15ull) == 0ull) {
+            mbar_init(&smem.conv_bar, 1u);
+            fence_barrier_init();
+            mbar_arrive_expect_tx(&smem.conv_bar, slice_bytes);
+            bulk_load_1d(smem.conv_buf, reinterpret_cast<const void*>(src_conv_addr), slice_bytes, &smem.conv_bar);
+            flags |= 1u;
+          }
+        }
+        smem.conv_plan.src_slot = plan.src_slot;
+        smem.conv_plan.main_slot = plan.main_slot;
+        smem.conv_plan.main_len = plan.main_len;
+        smem.conv_plan.bnd_slot = plan.bnd_slot;
+        smem.conv_plan.bnd_len = plan.bnd_len;
+        smem.conv_plan.flags = flags;
+      }
+    }
+  }
 
   const int64_t lh = int64_t(layer) * p.num_heads + head;
   const int64_t rec_head = int64_t(plan.rec) * p.num_heads + head;
@@ -842,6 +1389,11 @@ __global__ void __launch_bounds__(256, kAlign ? 4 : 5) commit_ssm_fast_kernel(Ss
     }
   }
 
+  if constexpr (kConvMode == kConvDsBf16) {
+    compact_conv_ds_head_finish<uint16_t, kAlign>(p, smem.conv_buf, &smem.conv_bar, &smem.conv_plan);
+  } else if constexpr (kConvMode == kConvDsFp32) {
+    compact_conv_ds_head_finish<float, kAlign>(p, smem.conv_buf, &smem.conv_bar, &smem.conv_plan);
+  }
   pdl_trigger_secondary();
 }
 
@@ -1061,6 +1613,20 @@ inline void launch_conv_compact(
       cfg.gridDim = dim3(div_ceil_u32(cp.conv_dim, 256u * 8u), B, L);
       TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&cfg, compact_conv_sd_kernel<uint16_t, kAlign>, cp));
     }
+  } else if (cp.conv_tap_stride == 1 && cp.conv_dim_stride >= 3 &&
+             cp.conv_dim_stride <= (conv_is_fp32 ? 16 : 21)) {
+    const uint32_t row_bytes = static_cast<uint32_t>(cp.conv_dim_stride) * (conv_is_fp32 ? 4u : 2u);
+    const uint32_t d_tile =
+        (384u * row_bytes <= 8192u) ? 384u : ((192u * row_bytes <= 8192u) ? 192u : 128u);
+    const uint32_t num_tiles = cp.conv_dim / d_tile;
+    const uint32_t bl = B * L;
+    const uint32_t gx = (bl >= 592u) ? 1u : ((div_ceil_u32(592u, bl) < num_tiles) ? div_ceil_u32(592u, bl) : num_tiles);
+    cfg.gridDim = dim3(gx, B, L);
+    if (conv_is_fp32) {
+      TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&cfg, compact_conv_ds_kernel<float, kAlign>, cp));
+    } else {
+      TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&cfg, compact_conv_ds_kernel<uint16_t, kAlign>, cp));
+    }
   } else {
     cfg.gridDim = dim3(div_ceil_u32(cp.conv_dim, 256u * 4u), B, L);
     if (conv_is_fp32) {
@@ -1077,6 +1643,7 @@ inline void launch_ssm_commit(
     uint32_t H,
     uint32_t B,
     uint32_t L,
+    ConvFuseMode fuse_mode,
     int dev_id,
     cudaStream_t stream,
     cudaLaunchAttribute* pdl_attr) {
@@ -1089,7 +1656,20 @@ inline void launch_ssm_commit(
 
   if (sp.max_q <= kFastMaxQ) {
     cfg.dynamicSmemBytes = 0u;
-    TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&cfg, commit_ssm_fast_kernel<kAlign, kBounded>, sp));
+    switch (fuse_mode) {
+      case kConvDsBf16:
+        TVM_FFI_CHECK_CUDA_ERROR(
+            cudaLaunchKernelEx(&cfg, commit_ssm_fast_kernel<kAlign, kBounded, kConvDsBf16>, sp));
+        break;
+      case kConvDsFp32:
+        TVM_FFI_CHECK_CUDA_ERROR(
+            cudaLaunchKernelEx(&cfg, commit_ssm_fast_kernel<kAlign, kBounded, kConvDsFp32>, sp));
+        break;
+      default:
+        TVM_FFI_CHECK_CUDA_ERROR(
+            cudaLaunchKernelEx(&cfg, commit_ssm_fast_kernel<kAlign, kBounded, kConvNone>, sp));
+        break;
+    }
   } else {
     constexpr uint32_t kSmemBytes = static_cast<uint32_t>(sizeof(SmemGeneral));
     ensure_smem_configured<commit_ssm_general_kernel<kAlign, kBounded>>(dev_id, kSmemBytes);
@@ -1231,6 +1811,8 @@ void RunKdaRecoverSsmCommit(
   cp.max_q = static_cast<uint32_t>(max_q);
 
   SsmCommitParams sp{};
+  sp.conv_ptrs = static_cast<const int64_t*>(conv_ptrs.data_ptr());
+  sp.conv_slot_strides = static_cast<const int64_t*>(conv_slot_strides_elems.data_ptr());
   sp.ssm_ptrs = static_cast<const int64_t*>(ssm_ptrs.data_ptr());
   sp.ssm_slot_strides = static_cast<const int64_t*>(ssm_slot_strides_elems.data_ptr());
   sp.u_ptrs = static_cast<const int64_t*>(u_ptrs.data_ptr());
@@ -1243,6 +1825,8 @@ void RunKdaRecoverSsmCommit(
   sp.commit_lens = static_cast<const int32_t*>(commit_lens.data_ptr());
   sp.bnd_indices = static_cast<const int32_t*>(boundary_state_indices.data_ptr());
   sp.bnd_lens = static_cast<const int32_t*>(boundary_recovery_lens.data_ptr());
+  sp.conv_dim_stride = conv_dim_stride;
+  sp.conv_tap_stride = conv_tap_stride;
   sp.lower_bound = static_cast<float>(lower_bound);
   sp.num_heads = H;
   sp.max_q = static_cast<uint32_t>(max_q);
@@ -1251,19 +1835,30 @@ void RunKdaRecoverSsmCommit(
   const bool bounded = (use_lower_bound != 0);
   const bool conv_fp32 = (conv_is_fp32 != 0);
 
+  ConvFuseMode fuse_mode = kConvNone;
+  if (sp.max_q <= kFastMaxQ) {
+    if (conv_tap_stride == 1 && conv_dim_stride >= 3 && conv_dim_stride <= 10) {
+      fuse_mode = conv_fp32 ? kConvDsFp32 : kConvDsBf16;
+    }
+  }
+
   if (align) {
-    launch_conv_compact<true>(cp, B, L, conv_fp32, stream, &pdl_attr);
+    if (fuse_mode == kConvNone) {
+      launch_conv_compact<true>(cp, B, L, conv_fp32, stream, &pdl_attr);
+    }
     if (bounded) {
-      launch_ssm_commit<true, true>(sp, H, B, L, dev_id, stream, &pdl_attr);
+      launch_ssm_commit<true, true>(sp, H, B, L, fuse_mode, dev_id, stream, &pdl_attr);
     } else {
-      launch_ssm_commit<true, false>(sp, H, B, L, dev_id, stream, &pdl_attr);
+      launch_ssm_commit<true, false>(sp, H, B, L, fuse_mode, dev_id, stream, &pdl_attr);
     }
   } else {
-    launch_conv_compact<false>(cp, B, L, conv_fp32, stream, &pdl_attr);
+    if (fuse_mode == kConvNone) {
+      launch_conv_compact<false>(cp, B, L, conv_fp32, stream, &pdl_attr);
+    }
     if (bounded) {
-      launch_ssm_commit<false, true>(sp, H, B, L, dev_id, stream, &pdl_attr);
+      launch_ssm_commit<false, true>(sp, H, B, L, fuse_mode, dev_id, stream, &pdl_attr);
     } else {
-      launch_ssm_commit<false, false>(sp, H, B, L, dev_id, stream, &pdl_attr);
+      launch_ssm_commit<false, false>(sp, H, B, L, fuse_mode, dev_id, stream, &pdl_attr);
     }
   }
 }
