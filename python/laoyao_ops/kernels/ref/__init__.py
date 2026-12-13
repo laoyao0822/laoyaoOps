@@ -33,6 +33,12 @@ from laoyao_ops.kernels.ref.dspark_sampling import (
     gumbel_noised_argmax_ref,
 )
 from laoyao_ops.kernels.ref.gemm import skinny_bf16_gemm_ref
+from laoyao_ops.kernels.ref.hisparse import (
+    hisparse_gather_compact_ref,
+    hisparse_gather_plan_ref,
+    hisparse_invalidate_written_slots_ref,
+    hisparse_resolve_residency_ref,
+)
 from laoyao_ops.kernels.ref.kda import (
     kda_causal_conv1d_prefill_ref,
     kda_chunk_prefill_ref,
@@ -106,6 +112,10 @@ __all__ = [
     "fused_q_kv_rmsnorm_ref",
     "fused_rmsnorm_gated_ref",
     "gumbel_noised_argmax_ref",
+    "hisparse_gather_compact_ref",
+    "hisparse_gather_plan_ref",
+    "hisparse_invalidate_written_slots_ref",
+    "hisparse_resolve_residency_ref",
     "index_rope_ref",
     "kda_causal_conv1d_prefill_ref",
     "kda_chunk_prefill_ref",

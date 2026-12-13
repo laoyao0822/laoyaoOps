@@ -40,6 +40,12 @@ from laoyao_ops.api.dsa import (
     sparse_mla_index_remap,
 )
 from laoyao_ops.api.gemm import skinny_bf16_gemm
+from laoyao_ops.api.hisparse import (
+    hisparse_gather_compact,
+    hisparse_gather_plan,
+    hisparse_invalidate_written_slots,
+    hisparse_resolve_residency,
+)
 from laoyao_ops.api.kda import (
     KdaRecoverSsmCommitTable,
     KdaStateCopyTable,
@@ -125,6 +131,10 @@ __all__ = [
     "fused_q_kv_rmsnorm",
     "fused_rmsnorm_gated",
     "gumbel_noised_argmax",
+    "hisparse_gather_compact",
+    "hisparse_gather_plan",
+    "hisparse_invalidate_written_slots",
+    "hisparse_resolve_residency",
     "index_rope",
     "kda_causal_conv1d_prefill",
     "kda_chunk_prefill",
