@@ -1302,6 +1302,175 @@ def test_kda_cuda_graphs() -> None:
     print("[PASS] test_kda_cuda_graphs")
 
 
+def test_kda_deferred_jit_commit_verify() -> None:
+    """Multi-step Deferred JIT Commit + Verify vs Verify+Commit parity & CUDA Graph replay.
+
+    Covers BF16 & FP32 ssm_state, DS & SD conv_state with exact `conv_state_len == max_Q + 2`,
+    `token_indx` (None, int32, int64), mixed `n_pend in [0..max_Q]`, `B_pad > B_active`
+    padding slots (`slot=0, rec=-1`), and mutated CUDA Graph replay.
+    """
+    torch.manual_seed(911)
+    dev = torch.device("cuda")
+    h = 12
+    d_proj = h * 128
+    dim3 = 3 * d_proj
+
+    cases = [
+        # (state_dtype, layout, max_q, b_pad, b_act, tok_dtype)
+        (torch.bfloat16, "DS", 6, 48, 32, torch.int32),
+        (torch.bfloat16, "DS", 8, 36, 24, torch.int64),
+        (torch.bfloat16, "SD", 6, 24, 16, torch.int32),
+        (torch.float32, "DS", 6, 48, 32, torch.int32),
+        (torch.float32, "DS", 8, 36, 24, torch.int64),
+        (torch.float32, "SD", 6, 24, 16, None),
+    ]
+    for s_dtype, layout, max_q, b_pad, b_act, tok_dtype in cases:
+        t_real = b_pad * max_q
+        t_total = t_real + (12 if tok_dtype is not None else 0)
+        num_slots = b_act + 4
+
+        w_conv = torch.randn((dim3, 4), dtype=torch.float32, device=dev) * 0.25
+        f_b_w = torch.randn((d_proj, 128), dtype=torch.bfloat16, device=dev) * (128 ** -0.5)
+        a_log = torch.randn((h,), dtype=torch.float32, device=dev) * 0.4 - 1.0
+        dt_bias = torch.randn((h, 128), dtype=torch.float32, device=dev) * 0.2
+        nw = torch.randn((128,), dtype=torch.float32, device=dev) * 0.25 + 1.0
+
+        # Exact conv_state_len == max_Q + 2 exercises `first_tap == max_Q - 1` boundary.
+        cs_def = _make_conv_state(num_slots, max_q + 2, dim3, torch.bfloat16, layout, dev)
+        ss_def = _make_ssm_state(num_slots, h, s_dtype, dev)
+        cs_sep, ss_sep = cs_def.clone(), ss_def.clone()
+
+        corr_def = torch.zeros((b_pad, h, max_q, 128), dtype=torch.float32, device=dev)
+        kg_def = torch.zeros((b_pad, h, max_q, 256), dtype=torch.bfloat16, device=dev)
+        corr_sep, kg_sep = corr_def.clone(), kg_def.clone()
+
+        state_idx = torch.zeros((b_pad,), dtype=torch.int32, device=dev)
+        state_idx[:b_act] = torch.arange(1, b_act + 1, dtype=torch.int32, device=dev)
+        rec_rows = torch.full((b_pad,), -1, dtype=torch.int32, device=dev)
+        rec_rows[:b_act] = torch.arange(b_act, dtype=torch.int32, device=dev)
+        qsl = torch.arange(0, t_real + 1, max_q, dtype=torch.int32, device=dev)
+        tok = torch.randperm(t_total, dtype=tok_dtype, device=dev) if tok_dtype is not None else None
+
+        # Step 0: pending_accepted = 0 (fresh prefill / already committed); Steps 1..2: mixed 0..max_Q
+        pend_steps = [
+            torch.zeros((b_act,), dtype=torch.int32, device=dev),
+            torch.tensor([i % (max_q + 1) for i in range(b_act)], dtype=torch.int32, device=dev),
+            torch.tensor([max_q if (i % 3 == 0) else (0 if i % 3 == 1 else 1) for i in range(b_act)], dtype=torch.int32, device=dev),
+        ]
+        for step_i, pend_act in enumerate(pend_steps):
+            qkv = torch.randn((t_total, dim3), dtype=torch.bfloat16, device=dev) * 0.35
+            f_a = torch.randn((t_total, 128), dtype=torch.bfloat16, device=dev) * 0.35
+            raw_beta = torch.randn((t_total, h), dtype=torch.bfloat16, device=dev)
+            o_gate = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev)
+
+            if step_i > 0:
+                clen = torch.zeros((b_pad,), dtype=torch.int32, device=dev)
+                clen[:b_act] = pend_act
+                ops.kda_recoverssm_commit(
+                    state_idx, state_idx, rec_rows, clen,
+                    conv_states=[cs_sep], ssm_states=[ss_sep],
+                    correction_caches=[corr_sep], key_gate_caches=[kg_sep],
+                    a_logs=[a_log], dt_biases=[dt_bias],
+                    lower_bound=-5.0, conv_layout=layout,
+                )
+
+            out_sep = ops.kda_recoverssm_verify(
+                qkv, raw_beta, w_conv, a_log, dt_bias, cs_sep, ss_sep, state_idx, rec_rows, corr_sep, kg_sep,
+                query_start_loc=qsl, f_a=f_a, f_b_weight=f_b_w, o_gate=o_gate, norm_weight=nw,
+                token_indx=tok, lower_bound=-5.0, conv_layout=layout,
+            )
+            out_def = ops.kda_recoverssm_verify(
+                qkv, raw_beta, w_conv, a_log, dt_bias, cs_def, ss_def, state_idx, rec_rows, corr_def, kg_def,
+                query_start_loc=qsl, f_a=f_a, f_b_weight=f_b_w, o_gate=o_gate, norm_weight=nw,
+                pending_accepted=pend_act, token_indx=tok, lower_bound=-5.0, conv_layout=layout,
+            )
+
+            out_tol = 4e-3 if s_dtype == torch.float32 else 2.5e-2
+            ss_tol = 5e-4 if s_dtype == torch.float32 else 5e-3
+            assert _cos_sim(out_def, out_sep) > 0.9998, f"step={step_i} {s_dtype}/{layout}/Q={max_q} cos"
+            assert _max_abs(out_def, out_sep) < out_tol, (
+                f"step={step_i} {s_dtype}/{layout}/Q={max_q} out err={_max_abs(out_def, out_sep)}"
+            )
+            assert _max_abs(ss_def[1:], ss_sep[1:]) < ss_tol, (
+                f"step={step_i} {s_dtype}/{layout}/Q={max_q} ss err={_max_abs(ss_def[1:], ss_sep[1:])}"
+            )
+            assert _max_abs(cs_def[1:], cs_sep[1:]) < 1e-3
+            assert _max_abs(corr_def[:b_act], corr_sep[:b_act]) < (1e-3 if s_dtype == torch.float32 else 5e-3)
+            assert _max_abs(kg_def[:b_act], kg_sep[:b_act]) < 1e-2
+            _assert_slot0_nan_untouched(cs_def, f"def cs {s_dtype}/{layout}")
+            _assert_slot0_nan_untouched(ss_def, f"def ss {s_dtype}/{layout}")
+
+            # Padding requests & trailing token_indx rows must be zeroed.
+            if tok is not None:
+                pad_rows = tok[b_act * max_q :].to(torch.int64)
+                assert torch.equal(out_def[pad_rows], torch.zeros_like(out_def[pad_rows]))
+            else:
+                assert torch.equal(out_def[b_act * max_q :], torch.zeros_like(out_def[b_act * max_q :]))
+
+    # CUDA Graph capture + mutated replay (mutating pending_accepted across 0..max_Q) for BF16 & FP32 DS
+    s = torch.cuda.Stream()
+    for s_dtype in (torch.bfloat16, torch.float32):
+        b_pad, b_act, max_q = 48, 32, 6
+        t_total = b_pad * max_q
+        qkv = torch.randn((t_total, dim3), dtype=torch.bfloat16, device=dev) * 0.35
+        f_a = torch.randn((t_total, 128), dtype=torch.bfloat16, device=dev) * 0.35
+        raw_beta = torch.randn((t_total, h), dtype=torch.bfloat16, device=dev)
+        o_gate = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev)
+        w_conv = torch.randn((dim3, 4), dtype=torch.float32, device=dev) * 0.25
+        f_b_w = torch.randn((d_proj, 128), dtype=torch.bfloat16, device=dev) * (128 ** -0.5)
+        a_log = torch.randn((h,), dtype=torch.float32, device=dev) * 0.4 - 1.0
+        dt_bias = torch.randn((h, 128), dtype=torch.float32, device=dev) * 0.2
+        nw = torch.randn((128,), dtype=torch.float32, device=dev) * 0.25 + 1.0
+        cs_g = _make_conv_state(b_act + 4, max_q + 2, dim3, torch.bfloat16, "DS", dev)
+        ss_g = _make_ssm_state(b_act + 4, h, s_dtype, dev)
+        corr_g = torch.randn((b_pad, h, max_q, 128), dtype=torch.float32, device=dev) * 0.1
+        kg_g = torch.randn((b_pad, h, max_q, 256), dtype=torch.bfloat16, device=dev) * 0.3
+        state_idx = torch.zeros((b_pad,), dtype=torch.int32, device=dev)
+        state_idx[:b_act] = torch.arange(1, b_act + 1, dtype=torch.int32, device=dev)
+        rec_rows = torch.full((b_pad,), -1, dtype=torch.int32, device=dev)
+        rec_rows[:b_act] = torch.arange(b_act, dtype=torch.int32, device=dev)
+        qsl = torch.arange(0, t_total + 1, max_q, dtype=torch.int32, device=dev)
+        tok = torch.randperm(t_total, dtype=torch.int32, device=dev)
+        pend = torch.full((b_pad,), 4, dtype=torch.int32, device=dev)
+        out_g = torch.empty((t_total, h, 128), dtype=torch.bfloat16, device=dev)
+
+        with torch.cuda.stream(s):
+            ops.kda_recoverssm_verify(
+                qkv, raw_beta, w_conv, a_log, dt_bias, cs_g, ss_g, state_idx, rec_rows, corr_g, kg_g,
+                query_start_loc=qsl, f_a=f_a, f_b_weight=f_b_w, o_gate=o_gate, norm_weight=nw,
+                pending_accepted=pend, token_indx=tok, lower_bound=-5.0, conv_layout="DS", out=out_g,
+            )
+        torch.cuda.current_stream().wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            ops.kda_recoverssm_verify(
+                qkv, raw_beta, w_conv, a_log, dt_bias, cs_g, ss_g, state_idx, rec_rows, corr_g, kg_g,
+                query_start_loc=qsl, f_a=f_a, f_b_weight=f_b_w, o_gate=o_gate, norm_weight=nw,
+                pending_accepted=pend, token_indx=tok, lower_bound=-5.0, conv_layout="DS", out=out_g,
+            )
+
+        for new_pend in ([0] * b_pad, [i % (max_q + 1) for i in range(b_pad)], [max_q] * b_pad):
+            pend.copy_(torch.tensor(new_pend, dtype=torch.int32, device=dev))
+            qkv.copy_(torch.randn_like(qkv) * 0.35)
+            cs_e, ss_e, corr_e, kg_e = cs_g.clone(), ss_g.clone(), corr_g.clone(), kg_g.clone()
+            g.replay()
+            torch.cuda.synchronize()
+            out_e = ops.kda_recoverssm_verify(
+                qkv, raw_beta, w_conv, a_log, dt_bias, cs_e, ss_e, state_idx, rec_rows, corr_e, kg_e,
+                query_start_loc=qsl, f_a=f_a, f_b_weight=f_b_w, o_gate=o_gate, norm_weight=nw,
+                pending_accepted=pend, token_indx=tok, lower_bound=-5.0, conv_layout="DS",
+            )
+            assert torch.equal(out_g, out_e), f"Deferred graph {s_dtype} out mismatch"
+            assert torch.equal(cs_g[1:], cs_e[1:]), f"Deferred graph {s_dtype} cs mismatch"
+            assert torch.equal(ss_g[1:], ss_e[1:]), f"Deferred graph {s_dtype} ss mismatch"
+            assert torch.equal(corr_g, corr_e), f"Deferred graph {s_dtype} corr mismatch"
+            assert torch.equal(kg_g, kg_e), f"Deferred graph {s_dtype} kg mismatch"
+            _assert_slot0_nan_untouched(cs_g, f"Deferred graph {s_dtype} cs")
+            _assert_slot0_nan_untouched(ss_g, f"Deferred graph {s_dtype} ss")
+
+    print("[PASS] test_kda_deferred_jit_commit_verify")
+
+
 def main() -> None:
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported at runtime"
     status = ops.aot_status()
@@ -1329,6 +1498,7 @@ def main() -> None:
     test_kda_state_copy()
     test_full_kimi_k31p_kda_layer_cross_consistency()
     test_kda_cuda_graphs()
+    test_kda_deferred_jit_commit_verify()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
     print("ALL KDA + RECOVERSSM E2E TESTS PASSED!")
 

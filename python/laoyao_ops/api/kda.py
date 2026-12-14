@@ -857,6 +857,18 @@ def kda_recoverssm_verify(
     when pending_accepted is given] + Q-token speculative probe & triangular solve +
     correction/key_gate cache recording + [optional sigmoid-gated RMSNorm]`.
 
+    Deferred JIT Commit (`pending_accepted`, optional 1D contiguous `int32` with length
+    `> max(record_rows)` over active requests):
+    - Indexed by `rec = record_rows[b]` (NOT batch index `b`). Padding or scratch requests
+      (`state_indices[b] <= 0`, `qlen == 0`, or `record_rows[b] < 0`) never dereference
+      `pending_accepted[rec]` and never mutate `ssm_state[0]` or `conv_state[0]`.
+    - `pending_accepted[rec] <= 0` (fresh prefill / already committed): skips state fold &
+      `ssm_state` writeback, reads `conv_state` history from `first_tap = 0`.
+    - `1 <= np <= max_Q` (`np = min(pending_accepted[rec], max_Q)`): folds tokens `0..np-1`
+      from `correction_cache[rec]` / `key_gate_cache[rec]` into `ssm_state[slot]` in-place,
+      rolls `conv_state[slot]` from `first_tap = np - 1`, then runs the current verify step
+      and overwrites `correction_cache[rec]` / `key_gate_cache[rec]` strictly read-before-write.
+
     When `token_indx` (`int32` or `int64`, 1D contiguous `[N_idx <= T_total]`) is provided:
     - Logical token `bos + t` reads `qkv`, `raw_g`/`f_a`, `raw_beta`, `o_gate` from row
       `row = token_indx[bos + t]` and scatters output to `out[row]` (zeroing `out[row]` when
