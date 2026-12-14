@@ -98,6 +98,7 @@ from laoyao_ops.api import (
     top_k_top_p_sample,
     top_p_sample,
     varlen_mha_fwd,
+    vision_patch_merge,
 )
 
 __version__ = "0.1.0"
@@ -201,4 +202,5 @@ __all__ = [
     "top_k_top_p_sample",
     "top_p_sample",
     "varlen_mha_fwd",
+    "vision_patch_merge",
 ]

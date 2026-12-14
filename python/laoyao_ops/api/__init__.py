@@ -36,6 +36,7 @@ from laoyao_ops.api._rmsnorm_mxfp8 import (
     fused_add_rmsnorm_mxfp8_quant,
     rmsnorm_mxfp8_quant,
 )
+from laoyao_ops.api._vision_patch_merge import vision_patch_merge
 from laoyao_ops.api.comm import (
     LamportCommBuffer,
     create_lamport_comm_buffer,
@@ -210,4 +211,5 @@ __all__ = [
     "top_k_top_p_sample",
     "top_p_sample",
     "varlen_mha_fwd",
+    "vision_patch_merge",
 ]
