@@ -25,8 +25,8 @@ def get_gemm_rs_aot_specs() -> list[CudaAotSpec]:
             source_path=str(_CU_PATH),
             description=(
                 "Blackwell SM100/SM103 fused persistent 2-SM/1-SM tcgen05 BF16 GEMM + "
-                "ring-shifted NVLink P2P ReduceScatter (FP32 accum, W in {2,4,6,8}, "
-                "LamportCommBuffer interop, PDL, CUDA Graph safe)"
+                "NVSwitch multimem.ld_reduce / P2P ReduceScatter (FP32 accum, W in {2,4,6,8}, "
+                "LamportCommBuffer interop, max_ctas, PDL, CUDA Graph safe)"
             ),
         ),
     ]

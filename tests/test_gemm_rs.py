@@ -33,7 +33,9 @@ from laoyao_ops import (
 def _dummy_buf(
     dev: torch.device, world_size: int = 8, stage_bytes: int = 64 * 1024
 ) -> LamportCommBuffer:
-    raw = torch.zeros((3 * stage_bytes + 96 * 24 * 128 + 256,), dtype=torch.uint8, device=dev)
+    raw = torch.zeros(
+        (3 * stage_bytes + 96 * 24 * 128 + 16384 * 4 + 256,), dtype=torch.uint8, device=dev
+    )
     base = (raw.data_ptr() + 255) & ~255
     return LamportCommBuffer(
         rank=0,
@@ -125,6 +127,11 @@ def test_gemm_rs_fail_fast_contracts() -> None:
             torch.zeros((7168, 64), dtype=torch.bfloat16, device=dev),
             tiny_buf,
         )
+
+    # Bad max_ctas
+    for bad_ctas in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="max_ctas"):
+            gemm_reduce_scatter(a_ok, b_ok, buf, max_ctas=bad_ctas)  # type: ignore[arg-type]
 
     # Empty P=0 early return (verifies AOT bundle presence)
     empty_a = torch.empty((0, 64), dtype=torch.bfloat16, device=dev)
@@ -282,12 +289,17 @@ def _run_distributed_tests() -> None:
         # 2. Comprehensive random BF16 sweep covering production & edge shapes
         sweep_cases = [
             (1, 128, 128),
+            (6, 1536, 7168),
             (7, 128, 128),
             (16, 1536, 7168),
             (32, 1536, 7168),
+            (48, 1536, 7168),
             (64, 1536, 7168),
+            (96, 1536, 7168),
             (128, 1536, 7168),
+            (192, 1536, 7168),
             (257, 1536, 7168),
+            (288, 1536, 7168),
             (512, 1536, 7168),
             (1024, 1536, 7168),
             (4096, 1536, 7168),
@@ -306,12 +318,15 @@ def _run_distributed_tests() -> None:
             out = gemm_reduce_scatter(a, b, buf)
             _assert_gemm_rs_close(out, ref_e, ref_s, f"sweep P={p} K={k} N={n}")
 
-            # Pre-allocated out= test on representative shapes
-            if p in (7, 64, 128, 512, 1024):
+            # Pre-allocated out= and max_ctas= tests on representative shapes
+            if p in (6, 48, 96, 192, 288, 1024):
                 out_pre = torch.empty((p, n), dtype=torch.bfloat16, device=dev)
-                ret = gemm_reduce_scatter(a, b, buf, out=out_pre)
+                ret = gemm_reduce_scatter(a, b, buf, out=out_pre, max_ctas=112)
                 assert ret.data_ptr() == out_pre.data_ptr()
-                _assert_gemm_rs_close(out_pre, ref_e, ref_s, f"out= P={p} K={k} N={n}")
+                _assert_gemm_rs_close(out_pre, ref_e, ref_s, f"out=/max_ctas=112 P={p} K={k} N={n}")
+            if p in (48, 192, 1024):
+                out_cap = gemm_reduce_scatter(a, b, buf, max_ctas=16)
+                _assert_gemm_rs_close(out_cap, ref_e, ref_s, f"max_ctas=16 P={p} K={k} N={n}")
 
         # 3. 60 consecutive calls with varying P (ring wraparound & monotonic epochs)
         p_cycle = [16, 256, 64, 512, 7, 128, 300, 1024]
@@ -342,6 +357,23 @@ def _run_distributed_tests() -> None:
             out = gemm_reduce_scatter(a, b, small_buf)
             _assert_gemm_rs_close(out, ref_e, ref_s, f"small_buf P={p} K={k} N={n}")
         del small_buf
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+
+        # 4b. Non-multicast P2P fallback path (`use_multicast=False`, mc_base == 0)
+        p2p_buf = create_lamport_comm_buffer(
+            group, stage_bytes=4 * 1024 * 1024, device=dev, use_multicast=False
+        )
+        if rank == 0:
+            print(f"[W={world_size}] 4b/6 non-multicast P2P path ...", flush=True)
+        for p, k, n in ((6, 128, 256), (48, 128, 512), (257, 128, 512)):
+            torch.manual_seed(6500 + rank * 29 + p)
+            a = torch.randn((world_size * p, k), dtype=torch.bfloat16, device=dev) * (1.0 / (k**0.5))
+            b = torch.randn((n, k), dtype=torch.bfloat16, device=dev)
+            ref_e, ref_s = _ref_gemm_rs_fp32(a, b, rank, world_size)
+            out = gemm_reduce_scatter(a, b, p2p_buf)
+            _assert_gemm_rs_close(out, ref_e, ref_s, f"p2p_buf P={p} K={k} N={n}")
+        del p2p_buf
         torch.cuda.synchronize(dev)
         dist.barrier(group=group)
 

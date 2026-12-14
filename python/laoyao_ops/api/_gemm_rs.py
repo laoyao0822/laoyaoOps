@@ -1,8 +1,8 @@
 """Public Blackwell SM100/SM103 Fused GEMM + ReduceScatter API (`gemm_reduce_scatter`).
 
-Fuses `a @ b.T` (BF16 inputs, FP32 accumulation) directly into ring-shifted NVLink P2P
-ReduceScatter over the existing `LamportCommBuffer`, eliminating the `[W*P, N]` local
-HBM materialization and overlapping SM103 `tcgen05` compute, NVLink P2P stores, and
+Fuses `a @ b.T` (BF16 inputs, FP32 accumulation) directly into NVSwitch `multimem.ld_reduce`
+(or P2P when `mc_base == 0`) ReduceScatter over the existing `LamportCommBuffer`, eliminating
+the `[W*P, N]` local HBM materialization and overlapping SM103 `tcgen05` compute with
 cross-rank FP32 reduction. Freely interleaves with `lamport_all_gather` and
 `lamport_reduce_scatter` on the same `LamportCommBuffer` (including inside CUDA Graphs).
 """
@@ -69,12 +69,14 @@ def gemm_reduce_scatter(
     comm_buf: LamportCommBuffer,
     *,
     out: Optional[torch.Tensor] = None,
+    max_ctas: Optional[int] = None,
 ) -> torch.Tensor:
     """Fused SM100/SM103 BF16 GEMM + MNNVL ReduceScatter(SUM) over `LamportCommBuffer`.
 
     Computes on rank `r`:
         `out_r = sum_{src=0..W-1} (a_src[r*P : (r+1)*P, :] @ b_src.T)`
-    with FP32 accumulation in both `tcgen05` GEMM and cross-rank reduction, rounded to BF16.
+    with FP32 accumulation in both `tcgen05` GEMM and NVSwitch `multimem.ld_reduce`
+    (or P2P when `comm_buf.mc_base == 0`), rounded to BF16.
 
     Args:
         a: Contiguous 2D CUDA BF16 tensor of shape `[W * P, K]` (packed by destination rank
@@ -84,6 +86,8 @@ def gemm_reduce_scatter(
         comm_buf: Existing `LamportCommBuffer` (`world_size in {2, 4, 6, 8}`); freely
             interleaves with `lamport_all_gather` and `lamport_reduce_scatter`.
         out: Optional contiguous 2D CUDA BF16 output tensor of shape `[P, N]`, 16-byte aligned.
+        max_ctas: Optional cap on launched CTAs (e.g. `112` to reserve SMs for a concurrent
+            stream); `None` uses the full device SM count.
 
     Returns:
         Output BF16 tensor of shape `[P, N]`.
@@ -91,6 +95,9 @@ def gemm_reduce_scatter(
     op_name = "gemm_reduce_scatter"
     if not isinstance(comm_buf, LamportCommBuffer):
         raise ValueError(f"{op_name}: comm_buf must be a LamportCommBuffer")
+    if max_ctas is not None:
+        if isinstance(max_ctas, bool) or not isinstance(max_ctas, int) or max_ctas < 1:
+            raise ValueError(f"{op_name}: max_ctas must be a positive int, got {max_ctas!r}")
 
     dev = comm_buf.device
     world_size = comm_buf.world_size
@@ -129,10 +136,13 @@ def gemm_reduce_scatter(
             raise ValueError(f"{op_name}: out must not overlap a or b")
 
     min_row_slice = ((n * 2 + 255) // 256) * 256
-    if p > 0 and 2 * comm_buf.stage_bytes < (world_size - 1) * min_row_slice:
+    min_req_bytes = (
+        world_size * n * 2 if comm_buf.mc_base != 0 else (world_size - 1) * min_row_slice
+    )
+    if p > 0 and 2 * comm_buf.stage_bytes < min_req_bytes:
         raise ValueError(
             f"{op_name}: comm_buf.stage_bytes ({comm_buf.stage_bytes}) too small for "
-            f"world_size={world_size}, N={n} (need 2*stage_bytes >= {(world_size - 1) * min_row_slice})"
+            f"world_size={world_size}, N={n} (need 2*stage_bytes >= {min_req_bytes})"
         )
 
     fn = _get_aot_fn(dev.index)
@@ -147,8 +157,10 @@ def gemm_reduce_scatter(
         comm_buf.peer_ptrs_cpu,
         comm_buf.epochs,
         local_ws,
+        comm_buf.mc_base,
         comm_buf.rank,
         world_size,
         comm_buf.stage_bytes,
+        0 if max_ctas is None else max_ctas,
     )
     return out_buf

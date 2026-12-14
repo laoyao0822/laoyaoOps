@@ -39,6 +39,7 @@ _ALIGN_BYTES = 256
 _SENTINEL_I32 = -0x80000000  # 0x80000000U
 _MAX_STAGE_PACKS = 0xFFFFFFFF
 _LARGE_FLAG_BYTES = 96 * 24 * 128  # 96 CTAs x 24 128B-isolated uint32 flags (288 KiB)
+_MC_GEMM_RS_FLAG_BYTES = 16384 * 4  # 16,384 int32 flags (64 KiB) for NVSwitch multimem GEMM-RS
 _NUM_EPOCH_WORDS = 7               # [cur_stage, cta_done, dirty0..2, large_epoch, last_was_large]
 
 _AG_KEY: StaticKey = canonicalize_key()
@@ -203,8 +204,9 @@ def create_lamport_comm_buffer(
     import torch.distributed._symmetric_memory as symm_mem
 
     total_bytes = 3 * stage_bytes
+    flag_bytes = _LARGE_FLAG_BYTES + _MC_GEMM_RS_FLAG_BYTES
     raw_symm = symm_mem.empty(
-        (total_bytes + _LARGE_FLAG_BYTES + _ALIGN_BYTES,), dtype=torch.uint8, device=dev
+        (total_bytes + flag_bytes + _ALIGN_BYTES,), dtype=torch.uint8, device=dev
     )
     symm_hdl = symm_mem.rendezvous(raw_symm, group=group)
 
@@ -223,7 +225,7 @@ def create_lamport_comm_buffer(
             )
 
     raw_symm[pad : pad + total_bytes].view(torch.int32).fill_(_SENTINEL_I32)
-    raw_symm[pad + total_bytes : pad + total_bytes + _LARGE_FLAG_BYTES].zero_()
+    raw_symm[pad + total_bytes : pad + total_bytes + flag_bytes].zero_()
     torch.cuda.synchronize(dev)
     dist.barrier(group=group)
 

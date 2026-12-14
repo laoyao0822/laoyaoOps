@@ -76,7 +76,16 @@ constexpr uint32_t kLargeCtas = 96u;             // ~65% of 148 B300 SMs
 constexpr uint32_t kLargeThreads = 512u;
 constexpr uint32_t kLargeFlagsPerCta = 24u;      // [0..7]=data, [8..15]=credit, [16..23]=enter
 constexpr uint32_t kFlagStrideU32 = 32u;         // 128B cache-line isolated per flag
+constexpr uint64_t kLargeFlagBytes =
+    static_cast<uint64_t>(kLargeCtas) * kLargeFlagsPerCta * kFlagStrideU32 * 4ull;  // 294,912 B
 constexpr uint64_t kLargeMinStageBytes = 1024ull * 1024ull;  // keep tiny stage_bytes on Direct
+
+// Shared with gemm_rs.cu (64 KiB MC flag region at 3*stage_bytes + kLargeFlagBytes):
+constexpr uint32_t kMcSlotDone0Off = 16000u;
+constexpr uint32_t kMcSlotDone1Off = 16032u;
+constexpr uint32_t kMcSlotNeed0Off = 16096u;
+constexpr uint32_t kMcSlotNeed1Off = 16128u;
+constexpr uint32_t kMcAsyncActiveOff = 16192u;
 
 struct LamportParams {
   const uint4* in_ptr;
@@ -186,10 +195,49 @@ __device__ __forceinline__ uint32_t ld_acq_u32(const uint32_t* ptr) {
   return v;
 }
 
+__device__ __forceinline__ uint32_t ld_relaxed_gpu_u32(const uint32_t* ptr) {
+  uint32_t v;
+  asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+  return v;
+}
+
+__device__ __forceinline__ void st_relaxed_gpu_u32(uint32_t* ptr, uint32_t v) {
+  asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" : : "l"(ptr), "r"(v) : "memory");
+}
+
 __device__ __forceinline__ uint32_t ld_acq_gpu_u32(const uint32_t* ptr) {
   uint32_t v;
   asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
   return v;
+}
+
+// Drain any in-flight async 2-slot NVSwitch ping-pong `gemm_reduce_scatter` before reusing
+// stages 0..1. Fast-path cost is zero when `mc_base == 0` or `kMcAsyncActiveOff == 0`.
+__device__ __forceinline__ void drain_mc_async_slots(const LamportParams& p) {
+  if (p.mc_base == 0ull) return;
+  const uint64_t mc_flag_off = 3ull * p.stage_packs * 16ull + kLargeFlagBytes;
+  const uint32_t* const f = reinterpret_cast<const uint32_t*>(p.peer_ptrs[0] + mc_flag_off);
+  if (ld_relaxed_gpu_u32(f + kMcAsyncActiveOff) == 0u) return;
+  if (threadIdx.x == 0u) {
+    const uint32_t n0 = ld_relaxed_gpu_u32(f + kMcSlotNeed0Off);
+    if (n0 != 0u) {
+      while (static_cast<int32_t>(ld_relaxed_gpu_u32(f + kMcSlotDone0Off) - n0) < 0) {}
+    }
+    const uint32_t n1 = ld_relaxed_gpu_u32(f + kMcSlotNeed1Off);
+    if (n1 != 0u) {
+      while (static_cast<int32_t>(ld_relaxed_gpu_u32(f + kMcSlotDone1Off) - n1) < 0) {}
+    }
+  }
+  __syncthreads();
+}
+
+__device__ __forceinline__ void clear_mc_async_active(const LamportParams& p) {
+  if (p.mc_base == 0ull) return;
+  const uint64_t mc_flag_off = 3ull * p.stage_packs * 16ull + kLargeFlagBytes;
+  uint32_t* const f = reinterpret_cast<uint32_t*>(p.peer_ptrs[0] + mc_flag_off);
+  if (ld_relaxed_gpu_u32(f + kMcAsyncActiveOff) != 0u) {
+    st_relaxed_gpu_u32(f + kMcAsyncActiveOff, 0u);
+  }
 }
 
 __device__ __forceinline__ void cta_pack_range(
@@ -282,6 +330,7 @@ template <int kWorldSize, uint32_t kBlockThreads = kLargeThreads>
 __device__ __forceinline__ uint32_t large_enter_sync(
     const LamportParams& p,
     uint64_t flag_off) {
+  drain_mc_async_slots(p);
   const uint64_t self_base = p.peer_ptrs[0];
   const uint32_t ep = p.epochs[5] + 1u;
   const uint32_t last_was_large = p.epochs[6];
@@ -346,6 +395,7 @@ __device__ __forceinline__ void large_exit_sync(
       p.epochs[5] = ep;   // advance monotonic large_epoch
       p.epochs[6] = 1u;   // last_was_large = 1
       p.epochs[1] = 0u;
+      clear_mc_async_active(p);
       __threadfence();
     }
   }
@@ -367,6 +417,9 @@ struct StageCtx {
 };
 
 __device__ __forceinline__ StageCtx load_stage_ctx(const LamportParams& p) {
+  if (p.epochs[6] != 0u) {
+    drain_mc_async_slots(p);
+  }
   StageCtx ctx{};
   ctx.cur_stage = p.epochs[0];
   // Clear `prev1 = (cur_stage + 2) % 3` after send (guaranteed untouched by peers until cur+2).
@@ -415,18 +468,19 @@ __device__ __forceinline__ void clear_next_stage_if_dirty(
 }
 
 __device__ __forceinline__ void finish_direct_epoch(
-    uint32_t* epochs,
+    const LamportParams& p,
     const StageCtx& ctx,
     uint32_t cur_dirty_packs) {
   if (blockIdx.x == 0u && threadIdx.x == 0u) {
-    while (ld_acq_gpu_u32(&epochs[1]) < gridDim.x) {
+    while (ld_acq_gpu_u32(&p.epochs[1]) < gridDim.x) {
     }
-    epochs[2u + ctx.dirty_stage] = 0u;
-    epochs[2u + ctx.next_stage] = 0u;
-    epochs[2u + ctx.cur_stage] = cur_dirty_packs;
-    epochs[0] = ctx.next_stage;
-    epochs[6] = 0u;  // last_was_large = 0
-    epochs[1] = 0u;
+    p.epochs[2u + ctx.dirty_stage] = 0u;
+    p.epochs[2u + ctx.next_stage] = 0u;
+    p.epochs[2u + ctx.cur_stage] = cur_dirty_packs;
+    p.epochs[0] = ctx.next_stage;
+    p.epochs[6] = 0u;  // last_was_large = 0
+    p.epochs[1] = 0u;
+    clear_mc_async_active(p);
   }
 }
 
@@ -776,7 +830,7 @@ lamport_gather_indices_kernel(LamportParams p) {
     }
   }
 
-  finish_direct_epoch(p.epochs, ctx, rank_packs * static_cast<uint32_t>(kWorldSize));
+  finish_direct_epoch(p, ctx, rank_packs * static_cast<uint32_t>(kWorldSize));
 }
 
 // --- Direct 3-Stage Lamport AllGather (contiguous & fused Direct-Scatter) ---
@@ -861,7 +915,7 @@ lamport_all_gather_kernel(LamportParams p) {
     }
   }
 
-  finish_direct_epoch(p.epochs, ctx, n * static_cast<uint32_t>(kWorldSize));
+  finish_direct_epoch(p, ctx, n * static_cast<uint32_t>(kWorldSize));
 }
 
 // --- Shared L2-Preserving Copy & Direct-Scatter Helpers for Large AG (MC & Ring) ---
@@ -2392,7 +2446,7 @@ lamport_reduce_scatter_kernel(LamportParams p) {
     st_g_u32x4(p.out_ptr + idx, ReduceTraits::pack_out(acc));
   }
 
-  finish_direct_epoch(p.epochs, ctx, n * static_cast<uint32_t>(kWorldSize));
+  finish_direct_epoch(p, ctx, n * static_cast<uint32_t>(kWorldSize));
 }
 
 // --- Large-Payload 1-Hop Peer-Burst Exact-FP32 ReduceScatter (W in {2, 4, 6, 8}) ---
