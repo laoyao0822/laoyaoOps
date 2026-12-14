@@ -142,16 +142,21 @@ def test_sparse_mla_fwd_fp8_ds() -> None:
     num_blocks = 64  # block 0 is poisoned padding sink; blocks 1..63 hold 4032 valid tokens
     kv_cache = _make_fp8_ds_cache(num_blocks, block_size, dev)
 
-    # Sweep H in {12, 48, 96}, T in {0, 1, 6, 33, 128}, K_topk in {64, 512, 2048}
+    # Sweep H across all kN tiles {16, 32, 48, 64, 96}, Way-1/Way-2 Surgical Tail-Split & multi-wave persistent!
     cases = [
         (0, 96, 64, False),
-        (1, 96, 2048, False),   # Single-request decode Split-KV, native H=96 (zero 128 pad!)
-        (6, 96, 2048, True),    # Spec-decode verify Q=6 Split-KV, native H=96 + valid_counts
+        (1, 96, 2048, False),   # Single-request decode Way-2 Split-KV, native H=96 (zero 128 pad!)
+        (6, 96, 2048, True),    # Spec-decode verify Q=6 Way-2 Split-KV, native H=96 + valid_counts
         (33, 48, 512, True),    # Mid-batch odd T, H=48 + valid_counts incl. 0
-        (128, 12, 64, True),    # High-T, H=12 (non-mult-of-16 predicated)
+        (128, 12, 64, True),    # High-T, H=12 (kN=16 non-mult-of-16 predicated)
         (6, 12, 512, False),    # Small H=12 Split-KV
-        (1, 48, 64, False),     # Single tile no-split
-        (2, 140, 256, False),   # Multi-H-tile (H=140 > 128)
+        (1, 48, 64, False),     # Single tile no-split (kN=48)
+        (4, 32, 512, False),    # Native kN=32 Split-KV
+        (4, 64, 512, True),     # Native kN=64 Split-KV + valid_counts
+        (2, 140, 256, False),   # Multi-H-tile (H=140 > 128, kN=64)
+        (100, 96, 512, True),   # Way-1 chunk-partitioned Split-KV (rem_tasks*2 > sm_count, 1-2 tail segs/SM)
+        (192, 96, 512, True),   # Persistent full-wave unsplit + Way-2 Surgical Tail-Split + valid_counts
+        (296, 96, 512, False),  # Pure persistent multi-wave unsplit (rem_tasks == 0 on SM=148)
     ]
     for t_total, h, k_topk, use_vc in cases:
         q = torch.randn((t_total, h, 576), dtype=torch.bfloat16, device=dev) * 0.4
