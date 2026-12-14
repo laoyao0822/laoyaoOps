@@ -7,7 +7,8 @@ High-bandwidth NVLink/NVSwitch collectives built over PyTorch symmetric memory
      fine-grained 1-pack/thread CTAs (role-specialized RS), zero entry barrier, zero exit system
      fence (`red.async.release.global.gpu`), early Blackwell PDL trigger, and ready-first polling.
   2. Single-launch CTA-major large-payload path (`total_bytes > stage_bytes`):
-     Recursive-Doubling Hypercube AG / 1-Hop Peer-Burst exact-FP32 RS.
+     L2-resident 2-Lane Pipelined TMA Ring AG (with optional fused Direct-Scatter) /
+     1-Hop Peer-Burst exact-FP32 RS.
 - Zero CPU sync (100% Full CUDA Graph capture/replay safe, freely interleaving Direct & Large).
 - Automatic 16B-aligned chunking with no max tensor size limit.
 - Supports `world_size in {2, 4, 6, 8}` and `dtype in {bfloat16, float16, float32}`
@@ -17,6 +18,7 @@ High-bandwidth NVLink/NVSwitch collectives built over PyTorch symmetric memory
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Optional
 
 import torch
@@ -46,6 +48,17 @@ _RS_DTYPE_KEYS: dict[torch.dtype, StaticKey] = {
     torch.float32: canonicalize_key(dtype="fp32"),
 }
 _AOT_FN_CACHE: dict[tuple[str, StaticKey, int], Any] = {}
+_EMPTY_I32_BY_DEV: dict[int, torch.Tensor] = {}
+
+
+def _get_empty_i32(device: torch.device) -> torch.Tensor:
+    idx = int(device.index)
+    t = _EMPTY_I32_BY_DEV.get(idx)
+    if t is None:
+        t = torch.empty((0,), dtype=torch.int32, device=device)
+        if not torch.cuda.is_current_stream_capturing():
+            _EMPTY_I32_BY_DEV[idx] = t
+    return t
 
 
 def _get_aot_fn(op_name: str, key: StaticKey, device_index: int) -> Any:
@@ -237,10 +250,23 @@ def lamport_all_gather(
     comm_buf: LamportCommBuffer,
     *,
     out: Optional[torch.Tensor] = None,
+    dst_row_indices: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Lock-free 3-stage MNNVL Lamport AllGather along dim 0 (`[M, ...] -> [W * M, ...]`).
 
-    Automatically chunks payloads larger than `comm_buf.stage_bytes` with zero temporary copies.
+    Automatically uses Direct 3-stage Lamport multicast (`<= stage_bytes`) or single-launch
+    L2-resident 2-Lane Pipelined TMA Ring (`> stage_bytes`) with zero temporary copies.
+
+    Args:
+        x: Contiguous CUDA tensor (`bf16`/`fp16`/`fp32`) of shape `[M, ...]`.
+        comm_buf: Reusable `LamportCommBuffer` shared across ranks.
+        out: Optional pre-allocated contiguous output tensor of shape `[W * M, ...]`.
+        dst_row_indices: Optional fused Direct-Scatter row map (`int32` or `int64` contiguous
+            CUDA tensor on `x.device`; requires per-row byte size divisible by 16):
+            - Global map of shape `(W * M,)` or `(W, M)`: `out[dst_row_indices[src * M + r]]`
+              receives rank `src`'s row `r` (zero index comm).
+            - Per-rank local map of shape `(M,)`: `dst_row_indices[r]` gives rank `my_rank`'s
+              output row index in `[0, W * M)` (automatically gathered across ranks).
     """
     op_name = "lamport_all_gather"
     dev, world_size = _validate_comm_input(op_name, x, comm_buf)
@@ -249,15 +275,68 @@ def lamport_all_gather(
 
     out_shape = (world_size * x.shape[0], *x.shape[1:])
     out_buf = _prepare_out_tensor(op_name, x, out_shape, out)
+
+    idx_mode = 0
+    if dst_row_indices is not None:
+        if not isinstance(dst_row_indices, torch.Tensor) or not dst_row_indices.is_cuda:
+            raise ValueError(f"{op_name}: dst_row_indices must be a CUDA tensor")
+        if dst_row_indices.device != dev:
+            raise ValueError(
+                f"{op_name}: dst_row_indices device {dst_row_indices.device} != x device {dev}"
+            )
+        if dst_row_indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError(
+                f"{op_name}: dst_row_indices dtype must be int32 or int64, got {dst_row_indices.dtype}"
+            )
+        if not dst_row_indices.is_contiguous():
+            raise ValueError(f"{op_name}: dst_row_indices must be contiguous")
+
+        m = int(x.shape[0])
+        if world_size * m > 0x7FFFFFFF:
+            raise ValueError(
+                f"{op_name}: total rows ({world_size * m}) exceeds int32 limit for dst_row_indices"
+            )
+        row_nbytes = math.prod(x.shape[1:]) * x.element_size()
+        if row_nbytes == 0 or (row_nbytes % 16) != 0:
+            raise ValueError(
+                f"{op_name}: Direct-Scatter requires row_nbytes ({row_nbytes}) > 0 and divisible by 16"
+            )
+        idx_shape = tuple(dst_row_indices.shape)
+        if idx_shape == (world_size * m,) or idx_shape == (world_size, m):
+            idx_mode = 1
+        elif idx_shape == (m,):
+            idx_mode = 2
+        else:
+            raise ValueError(
+                f"{op_name}: dst_row_indices shape {idx_shape} must be "
+                f"({world_size * m},), ({world_size}, {m}), or ({m},)"
+            )
+        if _buffers_overlap(dst_row_indices, out_buf):
+            raise ValueError(f"{op_name}: dst_row_indices must not overlap out")
+
     fn = _get_aot_fn(op_name, _AG_KEY, dev.index)
     if x.numel() == 0:
         return out_buf
+
+    empty_i32 = _get_empty_i32(dev)
+    if idx_mode == 0:
+        idx_tensor = empty_i32
+        idx_ws = empty_i32
+    elif idx_mode == 1:
+        idx_tensor = dst_row_indices
+        idx_ws = empty_i32
+    else:
+        idx_tensor = dst_row_indices
+        idx_ws = torch.empty((world_size * x.shape[0],), dtype=torch.int32, device=dev)
 
     fn(
         x,
         out_buf,
         comm_buf.peer_ptrs_cpu,
         comm_buf.epochs,
+        idx_tensor,
+        idx_ws,
+        idx_mode,
         comm_buf.mc_base,
         comm_buf.rank,
         world_size,

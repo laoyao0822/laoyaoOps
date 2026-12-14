@@ -35,8 +35,9 @@ def get_lamport_comm_aot_specs() -> list[CudaAotSpec]:
             source_path=src,
             extra_nvcc_flags=("-DLAOYAO_LAMPORT_OP=0",),
             description=(
-                "Blackwell SM100/SM103 3-stage lock-free MNNVL Lamport AllGather "
-                "(BF16/FP16/FP32, world_size in {2,4,6,8}, NVSwitch multimem.st + P2P, PDL)"
+                "Blackwell SM100/SM103 MNNVL Lamport AllGather: 3-stage Direct multicast + "
+                "Large 2-Lane Pipelined TMA Ring + optional fused Direct-Scatter "
+                "(BF16/FP16/FP32, world_size in {2,4,6,8}, PDL)"
             ),
         ),
     ]

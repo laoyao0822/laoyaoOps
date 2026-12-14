@@ -123,6 +123,42 @@ def test_lamport_comm_fail_fast_contracts() -> None:
     empty_rs = lamport_reduce_scatter(torch.empty((0, 64), dtype=torch.bfloat16, device=dev), buf)
     assert empty_rs.shape == (0, 64) and empty_rs.dtype == torch.bfloat16
 
+    # Direct-Scatter (dst_row_indices) fail-fast contracts
+    with pytest.raises(ValueError, match="CUDA"):
+        lamport_all_gather(x_ag, buf, dst_row_indices=torch.arange(32, dtype=torch.int32))
+    with pytest.raises(ValueError, match="int32 or int64"):
+        lamport_all_gather(
+            x_ag, buf, dst_row_indices=torch.arange(32, dtype=torch.float32, device=dev)
+        )
+    with pytest.raises(ValueError, match="contiguous"):
+        lamport_all_gather(
+            x_ag, buf, dst_row_indices=torch.arange(64, dtype=torch.int32, device=dev)[::2]
+        )
+    with pytest.raises(ValueError, match="shape"):
+        lamport_all_gather(
+            x_ag, buf, dst_row_indices=torch.arange(16, dtype=torch.int32, device=dev)
+        )
+    with pytest.raises(ValueError, match="row_nbytes"):
+        lamport_all_gather(
+            torch.zeros((8, 4), dtype=torch.bfloat16, device=dev),  # 8B/row, not div by 16
+            buf,
+            dst_row_indices=torch.arange(64, dtype=torch.int32, device=dev),
+        )
+    out_overlap = torch.empty((32, 16), dtype=torch.bfloat16, device=dev)
+    idx_overlap = out_overlap.view(torch.int32).view(-1)[:32]
+    with pytest.raises(ValueError, match="overlap"):
+        lamport_all_gather(x_ag, buf, out=out_overlap, dst_row_indices=idx_overlap)
+
+    # Empty M=0 with dst_row_indices (global and local shapes, int32 and int64)
+    for idx_dt in (torch.int32, torch.int64):
+        for idx_sh in ((0,), (8, 0)):
+            empty_sc = lamport_all_gather(
+                torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
+                buf,
+                dst_row_indices=torch.empty(idx_sh, dtype=idx_dt, device=dev),
+            )
+            assert empty_sc.shape == (0, 64) and empty_sc.dtype == torch.bfloat16
+
 
 # ---------------------------------------------------------------------------
 # Distributed Multi-GPU Tests & Benchmarks (torchrun --nproc_per_node=2/4/6/8)
@@ -169,6 +205,45 @@ _REDUCE_SCATTER_FN = getattr(dist, "reduce_scatter_single", dist.reduce_scatter_
 def _ref_all_gather(x: torch.Tensor, world_size: int) -> torch.Tensor:
     out = torch.empty((world_size * x.shape[0], *x.shape[1:]), dtype=x.dtype, device=x.device)
     _ALL_GATHER_FN(out, x)
+    return out
+
+
+def _make_zigzag_pcp_perm(
+    m_local: int, world_size: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """Build a 2-segment Zigzag / PCP permutation of `[0, W * M)` matching context-parallel load balance.
+
+    Rank r owns segment `r` (first half of its shard) and segment `2*W - 1 - r` (second half,
+    reversed order), so `perm[r * M + i]` maps rank r's local row i to its restored sequence index.
+    """
+    half = m_local // 2
+    rem = m_local - half
+    seg_len = half
+    perm = torch.empty((world_size, m_local), dtype=torch.int64, device="cpu")
+    for r in range(world_size):
+        if half > 0:
+            perm[r, :half] = torch.arange(r * seg_len, (r + 1) * seg_len, dtype=torch.int64)
+        # Second segment assigned in mirrored order across ranks
+        base2 = world_size * seg_len + (world_size - 1 - r) * rem
+        perm[r, half:] = torch.arange(base2, base2 + rem, dtype=torch.int64)
+    return perm.view(-1).to(device=device, dtype=dtype).contiguous()
+
+
+def _ref_scatter_ag(
+    x: torch.Tensor, dst_row_indices: torch.Tensor, world_size: int, is_local: bool
+) -> torch.Tensor:
+    ref_ag = _ref_all_gather(x, world_size)
+    if is_local:
+        full_idx = torch.empty(
+            (world_size * dst_row_indices.shape[0],),
+            dtype=dst_row_indices.dtype,
+            device=dst_row_indices.device,
+        )
+        _ALL_GATHER_FN(full_idx, dst_row_indices)
+    else:
+        full_idx = dst_row_indices.reshape(-1)
+    out = torch.empty_like(ref_ag)
+    out[full_idx.to(torch.int64)] = ref_ag
     return out
 
 
@@ -277,21 +352,56 @@ def _run_distributed_tests() -> None:
                             out, _ref_reduce_scatter_fp32(x, rank, world_size), f"wrap RS it={it}"
                         )
 
-            # 3. Large Prefill paths (512..1536) + Direct <-> Large & AG <-> RS transitions
-            if use_mc:
-                large_t_list = (
-                    [512, 768, 1024, 1152, 1536]
-                    if world_size == 8
-                    else [5120 // world_size, 9216 // world_size]
+            # 3. Large Prefill paths (Ring2Lane TMA AG + 1-Hop Burst RS) & Direct <-> Large transitions
+            # Tested for BOTH use_multicast=True and use_multicast=False across all W in {2, 4, 6, 8}!
+            large_t_list = (
+                [512, 768, 1024, 1152, 1536, 2304, 4096]
+                if (world_size == 8 and use_mc)
+                else ([1024, 4096] if world_size == 8 else [5120 // world_size, 9216 // world_size])
+            )
+            for t_big in large_t_list:
+                x_big_ag = torch.randn((t_big, 7168), dtype=torch.bfloat16, device=dev)
+                _assert_ag_exact(
+                    lamport_all_gather(x_big_ag, buf),
+                    _ref_all_gather(x_big_ag, world_size),
+                    f"AG large mc={use_mc} t_ep={t_big}",
                 )
-                for t_big in large_t_list:
-                    x_big_ag = torch.randn((t_big, 7168), dtype=torch.bfloat16, device=dev)
+                # Large Direct-Scatter (both global [W*M] & per-rank local [M], zigzag & random)
+                if t_big in (1024, 4096) or world_size != 8:
+                    zz_i32 = _make_zigzag_pcp_perm(t_big, world_size, dev, torch.int32)
                     _assert_ag_exact(
-                        lamport_all_gather(x_big_ag, buf),
-                        _ref_all_gather(x_big_ag, world_size),
-                        f"AG large t_ep={t_big}",
+                        lamport_all_gather(x_big_ag, buf, dst_row_indices=zz_i32),
+                        _ref_scatter_ag(x_big_ag, zz_i32, world_size, is_local=False),
+                        f"AG large scatter global zigzag i32 mc={use_mc} t={t_big}",
                     )
-                    x_big_rs = torch.randn((world_size * t_big, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+                    gen_b = torch.Generator(device=dev)
+                    gen_b.manual_seed(31337 + t_big)
+                    rp_i64 = torch.randperm(
+                        world_size * t_big, generator=gen_b, device=dev, dtype=torch.int64
+                    )
+                    _assert_ag_exact(
+                        lamport_all_gather(x_big_ag, buf, dst_row_indices=rp_i64.view(world_size, t_big)),
+                        _ref_scatter_ag(x_big_ag, rp_i64, world_size, is_local=False),
+                        f"AG large scatter global 2D rand i64 mc={use_mc} t={t_big}",
+                    )
+                    loc_i32 = rp_i64.view(world_size, t_big)[rank].to(torch.int32).contiguous()
+                    _assert_ag_exact(
+                        lamport_all_gather(x_big_ag, buf, dst_row_indices=loc_i32),
+                        _ref_scatter_ag(x_big_ag, loc_i32, world_size, is_local=True),
+                        f"AG large scatter local rand i32 mc={use_mc} t={t_big}",
+                    )
+                    loc_i64 = zz_i32.view(world_size, t_big)[rank].to(torch.int64).contiguous()
+                    _assert_ag_exact(
+                        lamport_all_gather(x_big_ag, buf, dst_row_indices=loc_i64),
+                        _ref_scatter_ag(x_big_ag, loc_i64, world_size, is_local=True),
+                        f"AG large scatter local zigzag i64 mc={use_mc} t={t_big}",
+                    )
+
+                if use_mc:
+                    x_big_rs = (
+                        torch.randn((world_size * t_big, 7168), dtype=torch.bfloat16, device=dev)
+                        * 0.25
+                    )
                     _assert_rs_parity(
                         lamport_reduce_scatter(x_big_rs, buf),
                         _ref_reduce_scatter_fp32(x_big_rs, rank, world_size),
@@ -299,19 +409,27 @@ def _run_distributed_tests() -> None:
                     )
                     # Interleave Direct (both tiny 1-CTA metadata AG and role-specialized RS)
                     # immediately after Large to exercise stage-0 gate & stage-2 recovery.
-                    x_meta_sm = torch.randint(0, 10000, (4,), dtype=torch.int32, device=dev).view(torch.float32)
+                    x_meta_sm = torch.randint(0, 10000, (4,), dtype=torch.int32, device=dev).view(
+                        torch.float32
+                    )
                     _assert_ag_exact(
                         lamport_all_gather(x_meta_sm, buf),
                         _ref_all_gather(x_meta_sm, world_size),
                         f"AG meta(4) after large t_ep={t_big}",
                     )
-                    x_big_rs2 = torch.randn((world_size * t_big, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+                    x_big_rs2 = (
+                        torch.randn((world_size * t_big, 7168), dtype=torch.bfloat16, device=dev)
+                        * 0.25
+                    )
                     _assert_rs_parity(
                         lamport_reduce_scatter(x_big_rs2, buf),
                         _ref_reduce_scatter_fp32(x_big_rs2, rank, world_size),
                         f"RS large-2 t_ep={t_big}",
                     )
-                    x_sm_rs = torch.randn((world_size * 16, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+                    x_sm_rs = (
+                        torch.randn((world_size * 16, 7168), dtype=torch.bfloat16, device=dev)
+                        * 0.25
+                    )
                     _assert_rs_parity(
                         lamport_reduce_scatter(x_sm_rs, buf),
                         _ref_reduce_scatter_fp32(x_sm_rs, rank, world_size),
@@ -324,7 +442,60 @@ def _run_distributed_tests() -> None:
                         f"AG small after RS t_ep={t_big}",
                     )
 
-                # Rapid alternating Large AG <-> Large RS with varying sizes (verifies CTA-major isolation)
+            # 3b. Direct-Scatter comprehensive matrix (Direct path, dtypes, 3D, odd row_packs, tiny M=3)
+            for dtype in (torch.bfloat16, torch.float16, torch.float32):
+                # Shapes: 2D normal, 2D odd row_packs (144B = 9 packs for bf16/fp16, 144B for fp32),
+                # 3D shape, and tiny M=3 (non-16B-aligned local index count!)
+                odd_d = 72 if dtype != torch.float32 else 36  # 144 B/row (div by 16, not by 32)
+                for shape in ((16, 7168), (32, odd_d), (8, 4, 128), (3, 64)):
+                    m_sc = shape[0]
+                    torch.manual_seed(6200 + rank * 41 + m_sc)
+                    x_sc = torch.randn(shape, dtype=dtype, device=dev) * 0.5
+                    gen_s = torch.Generator(device=dev)
+                    gen_s.manual_seed(8080 + m_sc)
+                    perm_rand = torch.randperm(
+                        world_size * m_sc, generator=gen_s, device=dev, dtype=torch.int64
+                    )
+                    perm_zz = _make_zigzag_pcp_perm(m_sc, world_size, dev, torch.int32)
+                    for idx_dt, perm in ((torch.int32, perm_zz), (torch.int64, perm_rand)):
+                        # Global 1D
+                        _assert_ag_exact(
+                            lamport_all_gather(x_sc, buf, dst_row_indices=perm),
+                            _ref_scatter_ag(x_sc, perm, world_size, is_local=False),
+                            f"AG direct scatter global mc={use_mc} {dtype} {idx_dt} {shape}",
+                        )
+                        # Per-rank local 1D
+                        loc_p = perm.view(world_size, m_sc)[rank].contiguous()
+                        out_sc_pre = torch.empty(
+                            (world_size * m_sc, *shape[1:]), dtype=dtype, device=dev
+                        )
+                        ret_sc = lamport_all_gather(
+                            x_sc, buf, out=out_sc_pre, dst_row_indices=loc_p
+                        )
+                        assert ret_sc.data_ptr() == out_sc_pre.data_ptr()
+                        _assert_ag_exact(
+                            out_sc_pre,
+                            _ref_scatter_ag(x_sc, loc_p, world_size, is_local=True),
+                            f"AG direct scatter local mc={use_mc} {dtype} {idx_dt} {shape}",
+                        )
+
+            if use_mc:
+                # Large odd-row-packs (non-32B-aligned row_bytes) Ring2Lane test (144 B/row)
+                m_odd_big = (70 * 1024 * 1024) // (world_size * 144) + 1
+                x_odd_big = torch.randn((m_odd_big, 72), dtype=torch.bfloat16, device=dev)
+                _assert_ag_exact(
+                    lamport_all_gather(x_odd_big, buf),
+                    _ref_all_gather(x_odd_big, world_size),
+                    f"AG large odd-rowpacks contiguous M={m_odd_big}",
+                )
+                zz_odd = _make_zigzag_pcp_perm(m_odd_big, world_size, dev, torch.int32)
+                _assert_ag_exact(
+                    lamport_all_gather(x_odd_big, buf, dst_row_indices=zz_odd),
+                    _ref_scatter_ag(x_odd_big, zz_odd, world_size, is_local=False),
+                    f"AG large odd-rowpacks scatter M={m_odd_big}",
+                )
+
+                # Rapid alternating Large AG (contig & scatter) <-> Large RS with varying sizes
                 alt_sizes = (
                     [1152, 768, 1024, 512, 1152, 16, 1024, 32, 768, 1152]
                     if world_size == 8
@@ -334,9 +505,20 @@ def _run_distributed_tests() -> None:
                     torch.manual_seed(7700 + idx_a * 29 + rank)
                     if idx_a % 2 == 0:
                         xa = torch.randn((t_a, 7168), dtype=torch.bfloat16, device=dev)
-                        _assert_ag_exact(
-                            lamport_all_gather(xa, buf), _ref_all_gather(xa, world_size), f"alt AG {idx_a} t={t_a}"
-                        )
+                        if idx_a % 4 == 0:
+                            pa = _make_zigzag_pcp_perm(t_a, world_size, dev, torch.int32)
+                            loc_pa = pa.view(world_size, t_a)[rank].contiguous()
+                            _assert_ag_exact(
+                                lamport_all_gather(xa, buf, dst_row_indices=loc_pa),
+                                _ref_scatter_ag(xa, loc_pa, world_size, is_local=True),
+                                f"alt AG local-scatter {idx_a} t={t_a}",
+                            )
+                        else:
+                            _assert_ag_exact(
+                                lamport_all_gather(xa, buf),
+                                _ref_all_gather(xa, world_size),
+                                f"alt AG {idx_a} t={t_a}",
+                            )
                     else:
                         xr = torch.randn((world_size * t_a, 7168), dtype=torch.bfloat16, device=dev) * 0.25
                         _assert_rs_parity(
@@ -349,7 +531,7 @@ def _run_distributed_tests() -> None:
             torch.cuda.synchronize(dev)
             dist.barrier(group=group)
 
-        # 4. Aggressive multi-chunk test with tiny stage_bytes=4096 (forces >15 chunks)
+        # 4. Aggressive multi-chunk test with tiny stage_bytes=4096 (forces >15 chunks, incl. Direct-Scatter)
         small_buf = create_lamport_comm_buffer(group, stage_bytes=4096, device=dev, use_multicast=True)
         for shape in ((64, 64), (200, 4)):  # (200, 4) has row_bytes=8 (not div by 16!)
             x_ag = torch.randn(shape, dtype=torch.bfloat16, device=dev)
@@ -358,6 +540,22 @@ def _run_distributed_tests() -> None:
                 _ref_all_gather(x_ag, world_size),
                 f"tiny-stage multi-chunk AG {shape}",
             )
+            if shape == (64, 64):
+                # Multi-chunk Direct-Scatter (both global & local, row_bytes=128 div by 16)
+                g_sm = torch.Generator(device=dev)
+                g_sm.manual_seed(4096)
+                p_sm = torch.randperm(world_size * 64, generator=g_sm, device=dev, dtype=torch.int32)
+                _assert_ag_exact(
+                    lamport_all_gather(x_ag, small_buf, dst_row_indices=p_sm),
+                    _ref_scatter_ag(x_ag, p_sm, world_size, is_local=False),
+                    "tiny-stage multi-chunk AG global scatter",
+                )
+                lp_sm = p_sm.view(world_size, 64)[rank].contiguous()
+                _assert_ag_exact(
+                    lamport_all_gather(x_ag, small_buf, dst_row_indices=lp_sm),
+                    _ref_scatter_ag(x_ag, lp_sm, world_size, is_local=True),
+                    "tiny-stage multi-chunk AG local scatter",
+                )
             x_rs = torch.randn((world_size * shape[0], *shape[1:]), dtype=torch.bfloat16, device=dev) * 0.25
             _assert_rs_parity(
                 lamport_reduce_scatter(x_rs, small_buf),
@@ -409,22 +607,35 @@ def _run_distributed_tests() -> None:
                         out_rs_2, _ref_reduce_scatter_fp32(x_rs_in, rank, world_size), f"CG2 RS it={it}"
                     )
 
-        # 5b. CUDA Graph capture + 20 replays mixing Direct + Large (t_ep=1024) AG & RS
+        # 5b. CUDA Graph capture + 20 replays mixing Direct + Large AG (contig & mutated scatter) & RS
         t_cg_big = 8192 // world_size
         x_big_ag_cg = torch.randn((t_cg_big, 7168), dtype=torch.bfloat16, device=dev)
         x_big_rs_cg = torch.randn((world_size * t_cg_big, 7168), dtype=torch.bfloat16, device=dev) * 0.25
         out_big_ag_cg = torch.empty((world_size * t_cg_big, 7168), dtype=torch.bfloat16, device=dev)
+        out_big_sc_g_cg = torch.empty_like(out_big_ag_cg)
+        out_big_sc_l_cg = torch.empty_like(out_big_ag_cg)
         out_big_rs_cg = torch.empty((t_cg_big, 7168), dtype=torch.bfloat16, device=dev)
+        out_sm_sc_cg = torch.empty_like(out_ag_1)
+        idx_big_g_cg = _make_zigzag_pcp_perm(t_cg_big, world_size, dev, torch.int32)
+        idx_big_l_cg = idx_big_g_cg.view(world_size, t_cg_big)[rank].to(torch.int64).contiguous()
+        idx_sm_g_cg = _make_zigzag_pcp_perm(32, world_size, dev, torch.int32)
+
         lamport_all_gather(x_big_ag_cg, cg_buf, out=out_big_ag_cg)
+        lamport_all_gather(x_big_ag_cg, cg_buf, out=out_big_sc_g_cg, dst_row_indices=idx_big_g_cg)
+        lamport_all_gather(x_big_ag_cg, cg_buf, out=out_big_sc_l_cg, dst_row_indices=idx_big_l_cg)
         lamport_reduce_scatter(x_big_rs_cg, cg_buf, out=out_big_rs_cg)
+        lamport_all_gather(x_ag_in, cg_buf, out=out_sm_sc_cg, dst_row_indices=idx_sm_g_cg)
         torch.cuda.synchronize(dev)
         dist.barrier(group=group)
 
         g_mix = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_mix):
             lamport_all_gather(x_big_ag_cg, cg_buf, out=out_big_ag_cg)
+            lamport_all_gather(x_big_ag_cg, cg_buf, out=out_big_sc_g_cg, dst_row_indices=idx_big_g_cg)
+            lamport_all_gather(x_big_ag_cg, cg_buf, out=out_big_sc_l_cg, dst_row_indices=idx_big_l_cg)
             lamport_reduce_scatter(x_big_rs_cg, cg_buf, out=out_big_rs_cg)
             lamport_all_gather(x_ag_in, cg_buf, out=out_ag_1)
+            lamport_all_gather(x_ag_in, cg_buf, out=out_sm_sc_cg, dst_row_indices=idx_sm_g_cg)
             lamport_reduce_scatter(x_rs_in, cg_buf, out=out_rs_1)
 
         for it in range(20):
@@ -433,13 +644,39 @@ def _run_distributed_tests() -> None:
             x_big_rs_cg.copy_(torch.randn_like(x_big_rs_cg) * 0.25)
             x_ag_in.copy_(torch.randn_like(x_ag_in))
             x_rs_in.copy_(torch.randn_like(x_rs_in) * 0.25)
+            # Mutate dst_row_indices in-place between graph replays to verify zero baked indices!
+            gen_cg = torch.Generator(device=dev)
+            gen_cg.manual_seed(55000 + it)
+            new_big_p = torch.randperm(
+                world_size * t_cg_big, generator=gen_cg, device=dev, dtype=torch.int32
+            )
+            idx_big_g_cg.copy_(new_big_p)
+            idx_big_l_cg.copy_(new_big_p.view(world_size, t_cg_big)[rank].to(torch.int64))
+            idx_sm_g_cg.copy_(
+                torch.randperm(world_size * 32, generator=gen_cg, device=dev, dtype=torch.int32)
+            )
             g_mix.replay()
             if it in (0, 10, 19):
                 _assert_ag_exact(out_big_ag_cg, _ref_all_gather(x_big_ag_cg, world_size), f"CG_mix big AG it={it}")
+                _assert_ag_exact(
+                    out_big_sc_g_cg,
+                    _ref_scatter_ag(x_big_ag_cg, idx_big_g_cg, world_size, is_local=False),
+                    f"CG_mix big AG scatter-global it={it}",
+                )
+                _assert_ag_exact(
+                    out_big_sc_l_cg,
+                    _ref_scatter_ag(x_big_ag_cg, idx_big_l_cg, world_size, is_local=True),
+                    f"CG_mix big AG scatter-local it={it}",
+                )
                 _assert_rs_parity(
                     out_big_rs_cg, _ref_reduce_scatter_fp32(x_big_rs_cg, rank, world_size), f"CG_mix big RS it={it}"
                 )
                 _assert_ag_exact(out_ag_1, _ref_all_gather(x_ag_in, world_size), f"CG_mix sm AG it={it}")
+                _assert_ag_exact(
+                    out_sm_sc_cg,
+                    _ref_scatter_ag(x_ag_in, idx_sm_g_cg, world_size, is_local=False),
+                    f"CG_mix sm AG scatter-global it={it}",
+                )
                 _assert_rs_parity(
                     out_rs_1, _ref_reduce_scatter_fp32(x_rs_in, rank, world_size), f"CG_mix sm RS it={it}"
                 )
@@ -536,7 +773,7 @@ def _run_benchmarks() -> None:
             )
             print("-" * 86)
 
-        for t_ep in (6, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1152):
+        for t_ep in (6, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1152, 2304, 4096):
             x_ag = torch.randn((t_ep, h), dtype=torch.bfloat16, device=dev)
             out_ag = torch.empty((world_size * t_ep, h), dtype=torch.bfloat16, device=dev)
             x_rs = torch.randn((world_size * t_ep, h), dtype=torch.bfloat16, device=dev)
@@ -568,6 +805,55 @@ def _run_benchmarks() -> None:
                     f"{t_ep:>5} | {sz_str:>8} | {t_lamp_ag:>8.2f} us | {t_nccl_ag:>6.2f} us | "
                     f"{t_nccl_ag/t_lamp_ag:>6.2f}x | {t_lamp_rs:>8.2f} us | {t_nccl_rs:>6.2f} us | "
                     f"{t_nccl_rs/t_lamp_rs:>6.2f}x"
+                )
+
+        # Direct-Scatter AG vs AG + index_select (KDA PCP 469MB & Weight-AG 264MB & Medium)
+        if rank == 0:
+            print(
+                f"\n=== Fused Direct-Scatter AG vs (AG + index_select) (world_size={world_size}, H={h} BF16) ==="
+            )
+            print(
+                f"{'t_ep':>5} | {'Total MB':>8} | {'Fused [W*P]':>11} | {'Fused [P]':>10} | "
+                f"{'AG+idxSel':>10} | {'NCCL+idxSel':>11} | {'vs NCCL+idx':>11}"
+            )
+            print("-" * 82)
+        for t_sc in (128, 512, 1024, 2304, 4096):
+            x_sc = torch.randn((t_sc, h), dtype=torch.bfloat16, device=dev)
+            out_sc = torch.empty((world_size * t_sc, h), dtype=torch.bfloat16, device=dev)
+            out_sc2 = torch.empty_like(out_sc)
+            perm_g = _make_zigzag_pcp_perm(t_sc, world_size, dev, torch.int32)
+            perm_l = perm_g.view(world_size, t_sc)[rank].contiguous()
+            restore_i64 = perm_g.to(torch.int64)
+            _ALL_GATHER_FN(out_sc, x_sc, group=group)
+            torch.cuda.synchronize(dev)
+            iters = 20 if t_sc <= 512 else 15
+            t_fused_g = _bench_cuda_graph(
+                lambda: lamport_all_gather(x_sc, buf, out=out_sc, dst_row_indices=perm_g),
+                6, iters, dev, group,
+            )
+            t_fused_l = _bench_cuda_graph(
+                lambda: lamport_all_gather(x_sc, buf, out=out_sc, dst_row_indices=perm_l),
+                6, iters, dev, group,
+            )
+            t_ag_idx = _bench_cuda_graph(
+                lambda: (
+                    lamport_all_gather(x_sc, buf, out=out_sc),
+                    torch.index_select(out_sc, 0, restore_i64, out=out_sc2),
+                ),
+                6, iters, dev, group,
+            )
+            t_nccl_idx = _bench_cuda_graph(
+                lambda: (
+                    _ALL_GATHER_FN(out_sc, x_sc, group=group),
+                    torch.index_select(out_sc, 0, restore_i64, out=out_sc2),
+                ),
+                6, iters, dev, group,
+            )
+            if rank == 0:
+                tot_mb = out_sc.nbytes / 1e6
+                print(
+                    f"{t_sc:>5} | {tot_mb:>8.2f} | {t_fused_g:>8.2f} us | {t_fused_l:>7.2f} us | "
+                    f"{t_ag_idx:>7.2f} us | {t_nccl_idx:>8.2f} us | {t_nccl_idx/t_fused_g:>10.2f}x"
                 )
 
         # Dual-stream overlap benchmark: heavy GEMM on main_stream + AG+RS on comm_stream
