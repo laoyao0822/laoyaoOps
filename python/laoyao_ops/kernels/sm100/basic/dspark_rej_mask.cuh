@@ -1,8 +1,8 @@
 // Internal header for `dspark_sampling.cu` (LAOYAO_DSPARK_OP == 3).
 // Self-contained fused Top-K / Top-P threshold & post-mask LSE subsystem:
 //   - Zero `[B, S, V]` masked-logit materialization.
-//   - Hot BF16 1-pass 2-copy 4096-bin direct table (512 threads, pure FP32, 0 spills).
-//   - Exact cold BF16 2-pass FP64 radix refinement + mixed greedy/unmasked fallback.
+//   - Hot BF16 1-pass 2-copy 10,240-bin direct table + exact ±0.0 register (512 threads, pure FP32, 0 spills).
+//   - Exact cold BF16 512-thread spinlock-free FP64 radix refinement + mixed greedy/unmasked fallback.
 //   - Exact FP32 2-to-4-pass FP64 radix refinement (handles arbitrary low-16 collisions).
 //   - Unified `<bool kIsBonus>` kernels for both Stage 1 draft steps and Stage 2.5 bonus step.
 
@@ -14,16 +14,32 @@ constexpr uint8_t kMaskSlotSkip    = 255u;
 constexpr uint32_t kMaskModeWriteOnly = 1u;
 constexpr uint32_t kMaskModeNeedPass2 = 2u;
 
-// Aligned 8-bucket direct BF16 table boundaries (2-copy 4096-bin, 512 threads):
-//   Zone 0: [0x0080 .. 0x3BFF] (-inf < x <= -512.0)
-//   Zone 1: [0x3C00 .. 0x43FF] (-512.0 < x <= -2^-7), bins [0 .. 2047] (key = 0x43FF - bin)
-//   Zone 2: [0x4400 .. 0xBBFF] (-2^-7 < x < +2^-7)
-//   Zone 3: [0xBC00 .. 0xC3FF] (+2^-7 <= x < +512.0), bins [2048 .. 4095] (key = 0xBC00 + bin - 2048)
-//   Zone 4: [0xC400 .. 0xFF80] (x >= +512.0 or +inf)
+// Direct BF16 hot-table configuration (512 threads, 2-copy 10,240 bins, pure FP32, 0 spills):
+//   Zone 0  : (-inf, -2^17]             [0x0080 .. 0x37FF]  -> z0_cnt
+//   Zone 1  : (-2^17, -2^-23]           [0x3800 .. 0x4BFF]  -> exact bins [0 .. 5119]
+//   Zone 2- : (-2^-23, 0)               [0x4C00 .. 0x7FFF]  -> z2n_cnt
+//   Zero    : ±0.0                      [0x8000]            -> zero_cnt (exact, 0 SMEM atomics)
+//   Zone 2+ : (0, +2^-23)               [0x8001 .. 0xB3FF]  -> z2p_cnt
+//   Zone 3  : [+2^-23, +2^17)           [0xB400 .. 0xC7FF]  -> exact bins [5120 .. 10239]
+//   Zone 4  : [+2^17, +inf]             [0xC800 .. 0xFF80]  -> z4_cnt
 constexpr int32_t kMaskBf16Threads = 512;
 constexpr int32_t kMaskBf16Warps = kMaskBf16Threads / 32;
-constexpr uint32_t kBf16TabHalf = 2048u;
-constexpr uint32_t kBf16TabStride = 4112u;  // +16 pad avoids SMEM bank conflicts between copies
+constexpr uint32_t kColdFineStride = 258u;  // +2 pad eliminates 16-warp SMEM bank conflicts
+
+constexpr uint32_t kBf16MagLo = 0x3400u;     // 2^-23 = 1.1920928955078125e-7
+constexpr float kBf16LoF32 = 1.1920928955078125e-7f;
+constexpr uint32_t kBf16MagHi = 0x4800u;     // 2^+17 = 131072.0
+constexpr float kBf16HiF32 = 131072.0f;
+
+constexpr uint32_t kBf16TabHalf = kBf16MagHi - kBf16MagLo;
+constexpr uint32_t kBf16TabBins = 2u * kBf16TabHalf;
+constexpr uint32_t kBf16BinsPerThread = kBf16TabBins / static_cast<uint32_t>(kMaskBf16Threads);
+constexpr uint32_t kBf16TabStride = kBf16TabBins + 16u;  // +16 pad avoids bank conflicts between 2 copies
+constexpr uint32_t kBf16Z1KeyLo = 0x8000u - kBf16MagHi;
+constexpr uint32_t kBf16Z1KeyHi = 0x7FFFu - kBf16MagLo;
+constexpr uint32_t kBf16Z3KeyLo = 0x8000u + kBf16MagLo;
+constexpr uint32_t kBf16Z3KeyHi = 0x7FFFu + kBf16MagHi;
+constexpr uint32_t kBf16ZeroKey = 0x8000u;
 
 constexpr uint32_t kMaskNeedUnmaskedKey = 0xFFFCu;
 constexpr uint32_t kMaskNeedGreedyKey   = 0xFFFDu;
@@ -207,25 +223,26 @@ struct MaskSmemBf16Hot {
     uint32_t chunk_cnt[kMaskBf16Threads];
     float chunk_exp[kMaskBf16Threads];
   };
-  uint32_t warp_u32[kMaskBf16Warps];
+  uint32_t warp_zone[6][kMaskBf16Warps];
   uint32_t warp_cnt[kMaskBf16Warps];
   float warp_exp[kMaskBf16Warps];
+  uint32_t s_zone[6];
   uint32_t s_u32[4];
   float s_f32[2];
 };
 
 struct MaskSmemBf16Cold {
-  uint32_t fine_cnt[16][256];  // doubles as 16-copy coarse histogram in Pass 1
+  uint32_t fine_cnt[16][kColdFineStride];  // Pass 1/3b: per-warp hist; Pass 2: 16 fine slots
   uint32_t coarse_cnt[256];
   uint32_t tmp_cnt[256];
   double coarse_exp[256];
   double tmp_w[256];
   float tmp_f32[256];
-  uint32_t warp_u32[kNumWarps];
-  uint64_t warp_u64[kNumWarps];
-  float warp_m[kNumWarps];
-  float warp_s[kNumWarps];
-  double warp_f64[kNumWarps];
+  uint32_t warp_u32[kMaskBf16Warps];
+  uint64_t warp_u64[kMaskBf16Warps];
+  float warp_m[kMaskBf16Warps];
+  float warp_s[kMaskBf16Warps];
+  double warp_f64[kMaskBf16Warps];
   uint32_t s_u32[8];
   double s_f64[8];
   MaskRowState st;
@@ -286,7 +303,80 @@ __device__ __forceinline__ float load_masked_scaled_target(
   return isnan(t_val) ? -INFINITY : t_val;
 }
 
-template <bool kBf16, bool kFilterLo, typename Fn>
+template <bool kTrackMax, bool kFilterLo, typename Fn>
+__device__ __forceinline__ void bf16_scan_raw_512(
+    const void* row_ptr, int32_t V, float lo_bound_f32, uint32_t& out_max_key, Fn&& fn) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const uint16_t* p = static_cast<const uint16_t*>(row_ptr);
+  const uintptr_t base_addr = reinterpret_cast<uintptr_t>(p);
+  uint32_t max_bf16x2 = 0xFF80FF80u;
+  int32_t vec_end = 0;
+
+  if ((base_addr & 31u) == 0u && V >= 16) {
+    const int32_t n_vec = V / 16;
+    vec_end = n_vec * 16;
+    for (int32_t vi = tid; vi < n_vec; vi += kMaskBf16Threads) {
+      const u32x8 vec = load_u32x8_l2(p + vi * 16);
+      if constexpr (kTrackMax) {
+        const uint32_t m0 = max_bf16x2_u32(vec.v[0], vec.v[1]);
+        const uint32_t m1 = max_bf16x2_u32(vec.v[2], vec.v[3]);
+        const uint32_t m2 = max_bf16x2_u32(vec.v[4], vec.v[5]);
+        const uint32_t m3 = max_bf16x2_u32(vec.v[6], vec.v[7]);
+        max_bf16x2 = max_bf16x2_u32(
+            max_bf16x2, max_bf16x2_u32(max_bf16x2_u32(m0, m1), max_bf16x2_u32(m2, m3)));
+      }
+      if constexpr (kFilterLo) {
+        if (!(vec8_bf16_max(vec) >= lo_bound_f32)) continue;
+      }
+#pragma unroll
+      for (int32_t w = 0; w < 8; ++w) {
+        const uint32_t word = vec.v[w];
+        fn(word & 0xFFFFu);
+        fn(word >> 16);
+      }
+    }
+  } else if ((base_addr & 15u) == 0u && V >= 8) {
+    const int32_t n_vec = V / 8;
+    vec_end = n_vec * 8;
+    for (int32_t vi = tid; vi < n_vec; vi += kMaskBf16Threads) {
+      const uint4 vec = load_u32x4_l2(p + vi * 8);
+      if constexpr (kTrackMax) {
+        max_bf16x2 = max_bf16x2_u32(
+            max_bf16x2,
+            max_bf16x2_u32(max_bf16x2_u32(vec.x, vec.y), max_bf16x2_u32(vec.z, vec.w)));
+      }
+      if constexpr (kFilterLo) {
+        if (!(vec4_bf16_max(vec) >= lo_bound_f32)) continue;
+      }
+      fn(vec.x & 0xFFFFu);
+      fn(vec.x >> 16);
+      fn(vec.y & 0xFFFFu);
+      fn(vec.y >> 16);
+      fn(vec.z & 0xFFFFu);
+      fn(vec.z >> 16);
+      fn(vec.w & 0xFFFFu);
+      fn(vec.w >> 16);
+    }
+  }
+
+  uint32_t local_max_key = kMaskNegInfKey<true>;
+  if constexpr (kTrackMax) {
+    const uint32_t k_lo = bf16_bits_to_ordered(static_cast<uint16_t>(max_bf16x2 & 0xFFFFu));
+    const uint32_t k_hi = bf16_bits_to_ordered(static_cast<uint16_t>(max_bf16x2 >> 16));
+    local_max_key = (k_lo > k_hi) ? k_lo : k_hi;
+  }
+  for (int32_t i = vec_end + tid; i < V; i += kMaskBf16Threads) {
+    const uint16_t raw = p[i];
+    if constexpr (kTrackMax) {
+      const uint32_t key = bf16_bits_to_ordered(raw);
+      if (key > local_max_key) local_max_key = key;
+    }
+    fn(static_cast<uint32_t>(raw));
+  }
+  if constexpr (kTrackMax) out_max_key = local_max_key;
+}
+
+template <bool kBf16, bool kFilterLo, int32_t kThreads = kBlockThreads, typename Fn>
 __device__ __forceinline__ void mask_scan_ordered(
     const void* row_ptr, int32_t V, float lo_bound_f32, Fn&& fn) {
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -297,7 +387,7 @@ __device__ __forceinline__ void mask_scan_ordered(
     if ((base_addr & 31u) == 0u && V >= 16) {
       const int32_t n_vec = V / 16;
       vec_end = n_vec * 16;
-      for (int32_t vi = tid; vi < n_vec; vi += kBlockThreads) {
+      for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
         const u32x8 vec = load_u32x8_l2(p + vi * 16);
         if constexpr (kFilterLo) {
           if (!(vec8_bf16_max(vec) >= lo_bound_f32)) continue;
@@ -312,7 +402,7 @@ __device__ __forceinline__ void mask_scan_ordered(
     } else if ((base_addr & 15u) == 0u && V >= 8) {
       const int32_t n_vec = V / 8;
       vec_end = n_vec * 8;
-      for (int32_t vi = tid; vi < n_vec; vi += kBlockThreads) {
+      for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
         const uint4 vec = load_u32x4_l2(p + vi * 8);
         if constexpr (kFilterLo) {
           if (!(vec4_bf16_max(vec) >= lo_bound_f32)) continue;
@@ -325,7 +415,7 @@ __device__ __forceinline__ void mask_scan_ordered(
         }
       }
     }
-    for (int32_t i = vec_end + tid; i < V; i += kBlockThreads) {
+    for (int32_t i = vec_end + tid; i < V; i += kThreads) {
       fn(bf16_bits_to_ordered(p[i]));
     }
   } else {
@@ -335,7 +425,7 @@ __device__ __forceinline__ void mask_scan_ordered(
     if ((base_addr & 31u) == 0u && V >= 8) {
       const int32_t n_vec = V / 8;
       vec_end = n_vec * 8;
-      for (int32_t vi = tid; vi < n_vec; vi += kBlockThreads) {
+      for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
         const u32x8 vec = load_u32x8_l2(p + vi * 8);
         if constexpr (kFilterLo) {
           if (!(vec8_f32_max(vec) >= lo_bound_f32)) continue;
@@ -348,7 +438,7 @@ __device__ __forceinline__ void mask_scan_ordered(
     } else if ((base_addr & 15u) == 0u && V >= 4) {
       const int32_t n_vec = V / 4;
       vec_end = n_vec * 4;
-      for (int32_t vi = tid; vi < n_vec; vi += kBlockThreads) {
+      for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
         const uint4 vec = load_u32x4_l2(p + vi * 4);
         if constexpr (kFilterLo) {
           if (!(vec4_f32_max(vec) >= lo_bound_f32)) continue;
@@ -359,20 +449,20 @@ __device__ __forceinline__ void mask_scan_ordered(
         fn(f32_bits_to_ordered(vec.w));
       }
     }
-    for (int32_t i = vec_end + tid; i < V; i += kBlockThreads) {
+    for (int32_t i = vec_end + tid; i < V; i += kThreads) {
       fn(f32_bits_to_ordered(p[i]));
     }
   }
 }
 
-template <bool kBf16>
+template <bool kBf16, int32_t kThreads = kBlockThreads>
 __device__ __forceinline__ uint32_t count_key_eq(
     const void* row_ptr, int32_t V, uint32_t target_key, uint32_t* smem_warp_u32) {
   uint32_t cnt = 0u;
-  mask_scan_ordered<kBf16, false>(row_ptr, V, -INFINITY, [&](uint32_t key) {
+  mask_scan_ordered<kBf16, false, kThreads>(row_ptr, V, -INFINITY, [&](uint32_t key) {
     if (key == target_key) ++cnt;
   });
-  return block_sum_u32(cnt, smem_warp_u32);
+  return block_sum_u32<kThreads / 32>(cnt, smem_warp_u32);
 }
 
 __device__ __forceinline__ uint32_t find_topk_bin_desc(
@@ -495,7 +585,7 @@ __device__ __forceinline__ void select_coarse_topp_branch(
   }
 }
 
-template <bool kBf16, bool kNeedLse>
+template <bool kBf16, bool kNeedLse, int32_t kThreads = kBlockThreads>
 __device__ __forceinline__ float finalize_writeonly_lse(
     const void* row_ptr,
     int32_t V,
@@ -509,11 +599,11 @@ __device__ __forceinline__ float finalize_writeonly_lse(
   } else if (st.final_thresh == kMaskAllMaskedKey<kBf16>) {
     return -INFINITY;
   } else if (st.final_thresh == st.max_key) {
-    const uint32_t cnt_m = count_key_eq<kBf16>(row_ptr, V, st.final_thresh, warp_u32);
+    const uint32_t cnt_m = count_key_eq<kBf16, kThreads>(row_ptr, V, st.final_thresh, warp_u32);
     return lse_from_max_and_sumexp(st.max_scaled, static_cast<double>(cnt_m));
   } else {
-    OnlineSoftmax t_st = scan_row_softmax<kBf16>(row_ptr, 0, V, cfg.do_scale, cfg.temp);
-    t_st = block_reduce_softmax(t_st, warp_m, warp_s);
+    OnlineSoftmax t_st = scan_row_softmax<kBf16, kThreads>(row_ptr, 0, V, cfg.do_scale, cfg.temp);
+    t_st = block_reduce_softmax<kThreads / 32>(t_st, warp_m, warp_s);
     return lse_from_online_softmax(t_st);
   }
 }
@@ -678,19 +768,38 @@ __device__ __forceinline__ void find_mask_tail_coarse_bucket(
   out_cum_before_cp_in_tail = s_f64[0];
 }
 
+__device__ __forceinline__ void flush_cold_tail_u24(
+    MaskSmemBf16Cold& sm, uint32_t copy8, uint32_t c, float sum_w, double inv_w_max_scaled) {
+  if (sum_w > 0.0f) {
+    const uint64_t q =
+        static_cast<uint64_t>(static_cast<double>(sum_w) * inv_w_max_scaled + 0.5);
+    const uint32_t q_hi = static_cast<uint32_t>(q >> 12);
+    const uint32_t q_lo = static_cast<uint32_t>(q & 0xFFFu);
+    if (q_hi > 0u) atomicAdd(&sm.fine_cnt[copy8][c], q_hi);
+    if (q_lo > 0u) atomicAdd(&sm.fine_cnt[8u + copy8][c], q_lo);
+  }
+}
+
 template <bool kNeedLse>
 __device__ __forceinline__ void resolve_mask_bf16_pass2(
     const void* row_ptr,
     int32_t V,
+    uint32_t tot_zero,
     MaskSmemBf16Cold& sm,
     uint32_t& out_thresh,
     double& out_sumexp) {
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const uint32_t wid = static_cast<uint32_t>(tid >> 5);
+  const uint32_t lane = static_cast<uint32_t>(tid & 31);
   const MaskRowState& st = sm.st;
   const uint32_t num_slots = st.num_fine_slots;
+  const bool want_exp = (st.p_active != 0u) || kNeedLse;
+  const bool two_copy = (num_slots <= 8u);
+  const uint32_t clear_slots = two_copy ? (8u + num_slots) : num_slots;
 
-  for (uint32_t s = 0u; s < num_slots; ++s) {
-    sm.fine_cnt[s][tid] = 0u;
+  for (uint32_t i = static_cast<uint32_t>(tid); i < clear_slots * kColdFineStride;
+       i += static_cast<uint32_t>(kMaskBf16Threads)) {
+    (&sm.fine_cnt[0][0])[i] = 0u;
   }
   __syncthreads();
 
@@ -699,28 +808,45 @@ __device__ __forceinline__ void resolve_mask_bf16_pass2(
   const float inv_temp = st.inv_temp;
   const float temp = st.temp;
   const float max_scaled = st.max_scaled;
-  const bool want_exp = (st.p_active != 0u) || kNeedLse;
+  const uint32_t copy_off = two_copy ? ((static_cast<uint32_t>(tid) & 1u) << 3) : 0u;
   float reg_tail_exp = 0.0f;
+  float local_max_tail_w = 0.0f;
+  uint32_t prev_tail_key = 0xFFFFFFFFu;
+  float prev_tail_w = 0.0f;
 
-  auto process = [&](uint32_t key) {
-    if (key > kMaskNegInfKey<true>) {
+  auto process = [&](uint32_t r) {
+    const uint32_t a = r & 0x7FFFu;
+    if ((a - 1u < 0x7F80u) && (r != 0xFF80u)) {
+      const uint32_t key = r ^ ((r & 0x8000u) ? 0xFFFFu : 0x8000u);
       const uint8_t slot = st.bucket_to_slot[key >> 8];
       if (slot < 16u) {
-        atomicAdd(&sm.fine_cnt[slot][key & 0xFFu], 1u);
+        atomicAdd(&sm.fine_cnt[static_cast<uint32_t>(slot) + copy_off][key & 0xFFu], 1u);
       } else if (want_exp && slot == kMaskSlotTailExp) {
-        reg_tail_exp += mask_exp_weight_f32(
-            ordered_to_f32<true>(key), do_scale, use_inv, inv_temp, temp, max_scaled);
+        if (key != prev_tail_key) {
+          prev_tail_key = key;
+          prev_tail_w = mask_exp_weight_f32(
+              ordered_to_f32<true>(key), do_scale, use_inv, inv_temp, temp, max_scaled);
+        }
+        reg_tail_exp += prev_tail_w;
+        if (prev_tail_w > local_max_tail_w) local_max_tail_w = prev_tail_w;
       }
     }
   };
+  uint32_t unused_max = 0u;
   if (st.k_trunc != 0u) {
-    mask_scan_ordered<true, true>(row_ptr, V, st.lo_bound_f32, process);
+    bf16_scan_raw_512<false, true>(row_ptr, V, st.lo_bound_f32, unused_max, process);
   } else {
-    mask_scan_ordered<true, false>(row_ptr, V, -INFINITY, process);
+    bf16_scan_raw_512<false, false>(row_ptr, V, -INFINITY, unused_max, process);
   }
   __syncthreads();
 
-  const double tail_exp = want_exp ? block_sum_f32_to_f64(reg_tail_exp, sm.warp_f64) : 0.0;
+  if (two_copy && tid < 256) {
+    for (uint32_t s = 0u; s < num_slots; ++s) {
+      sm.fine_cnt[s][tid] += sm.fine_cnt[s + 8u][tid];
+    }
+  }
+  const double nz_tail_exp = want_exp ? block_sum_f32_to_f64<kMaskBf16Warps>(reg_tail_exp, sm.warp_f64) : 0.0;
+  const float w_max_tail = want_exp ? block_max_f32<kMaskBf16Warps>(local_max_tail_w, sm.warp_m) : 0.0f;
 
   uint32_t& s_tk_key = sm.s_u32[1];
   uint32_t& s_branch = sm.s_u32[2];
@@ -730,8 +856,13 @@ __device__ __forceinline__ void resolve_mask_bf16_pass2(
   double& s_target_mass = sm.s_f64[2];
   double& s_cum_above_cp = sm.s_f64[3];
   double& s_sum_top = sm.s_f64[4];
+  double& s_zero_tail_w = sm.s_f64[5];
 
   if (tid == 0) {
+    if (tot_zero > 0u) {
+      const uint8_t z_slot = st.bucket_to_slot[0x80u];
+      if (z_slot < 16u) sm.fine_cnt[z_slot][0] += tot_zero;
+    }
     if (st.k_trunc != 0u) {
       uint32_t unused_rem = 0u;
       const uint32_t fk = find_topk_bin_desc(sm.fine_cnt[0], 255, st.rem_k, unused_rem);
@@ -749,17 +880,15 @@ __device__ __forceinline__ void resolve_mask_bf16_pass2(
     return;
   }
 
-  sm.coarse_exp[tid] = 0.0;
+  if (tid < 256) sm.coarse_exp[tid] = 0.0;
   __syncthreads();
 
-  const uint32_t wid = static_cast<uint32_t>(tid >> 5);
-  const uint32_t lane = static_cast<uint32_t>(tid & 31);
-  for (uint32_t s = wid; s < num_slots; s += static_cast<uint32_t>(kNumWarps)) {
-    const uint32_t c = static_cast<uint32_t>(st.slot_to_bucket[s]);
+  if (wid < num_slots) {
+    const uint32_t c = static_cast<uint32_t>(st.slot_to_bucket[wid]);
     double local_sum = 0.0;
 #pragma unroll
     for (uint32_t f = lane; f < 256u; f += 32u) {
-      const uint32_t cnt = sm.fine_cnt[s][f];
+      const uint32_t cnt = sm.fine_cnt[wid][f];
       const uint32_t key = (c << 8) | f;
       if (cnt > 0u && key >= t_k_key) {
         local_sum += static_cast<double>(cnt) *
@@ -775,8 +904,13 @@ __device__ __forceinline__ void resolve_mask_bf16_pass2(
   __syncthreads();
 
   if (tid == 0) {
+    const double zero_tail_w = (tot_zero > 0u && st.bucket_to_slot[0x80u] == kMaskSlotTailExp)
+        ? (static_cast<double>(tot_zero) *
+           mask_exp_weight_f64(0.0f, do_scale, use_inv, inv_temp, temp, max_scaled))
+        : 0.0;
+    s_zero_tail_w = zero_tail_w;
     select_coarse_topp_branch<true>(
-        sm.coarse_exp, st, t_k_key, tail_exp,
+        sm.coarse_exp, st, t_k_key, nz_tail_exp + zero_tail_w,
         s_branch, s_cp, s_final_thresh, s_final_sumexp, s_target_mass, s_cum_above_cp, s_sum_top);
   }
   __syncthreads();
@@ -790,29 +924,123 @@ __device__ __forceinline__ void resolve_mask_bf16_pass2(
   uint32_t c_p = s_cp;
   double cum_above_cp = s_cum_above_cp;
   if (s_branch == 2u) {
-    double tail_acc = 0.0;
-    find_mask_tail_coarse_bucket<true>(
-        row_ptr, V, t_k_key, s_target_mass - s_sum_top, st, sm.tmp_f32, sm.s_u32, sm.s_f64, c_p, tail_acc);
-    cum_above_cp = s_sum_top + tail_acc;
+    if (!(w_max_tail > 0.0f)) {
+      c_p = 0x80u;
+      cum_above_cp = s_sum_top;
+    } else {
+      // Spinlock-free 8-copy 24-bit fixed-point coarse tail sum via native ATOMS.ADD (uint32_t),
+      // with per-thread (acc_c, acc_w) coalescing and (prev_key, prev_w) exp caching.
+      for (uint32_t i = static_cast<uint32_t>(tid); i < 16u * kColdFineStride;
+           i += static_cast<uint32_t>(kMaskBf16Threads)) {
+        (&sm.fine_cnt[0][0])[i] = 0u;
+      }
+      __syncthreads();
+      const uint32_t copy8 = static_cast<uint32_t>(tid) & 7u;
+      const uint32_t c_win_lo = st.c_win_lo;
+      const double inv_w_max_scaled = 16777216.0 / static_cast<double>(w_max_tail);
+      uint32_t acc_c = 0xFFFFFFFFu;
+      float acc_w = 0.0f;
+      uint32_t p_key = 0xFFFFFFFFu;
+      float p_w = 0.0f;
+
+      auto accum_tail = [&](uint32_t r) {
+        const uint32_t a = r & 0x7FFFu;
+        if ((a - 1u < 0x7F80u) && (r != 0xFF80u)) {
+          const uint32_t key = r ^ ((r & 0x8000u) ? 0xFFFFu : 0x8000u);
+          if (key >= t_k_key) {
+            const uint32_t c = key >> 8;
+            if (c < c_win_lo && st.bucket_to_slot[c] == kMaskSlotTailExp) {
+              if (key != p_key) {
+                p_key = key;
+                p_w = mask_exp_weight_f32(
+                    ordered_to_f32<true>(key), do_scale, use_inv, inv_temp, temp, max_scaled);
+              }
+              if (p_w > 0.0f) {
+                if (c == acc_c) {
+                  acc_w += p_w;
+                } else {
+                  if (acc_c != 0xFFFFFFFFu) {
+                    flush_cold_tail_u24(sm, copy8, acc_c, acc_w, inv_w_max_scaled);
+                  }
+                  acc_c = c;
+                  acc_w = p_w;
+                }
+              }
+            }
+          }
+        }
+      };
+      bf16_scan_raw_512<false, false>(row_ptr, V, -INFINITY, unused_max, accum_tail);
+      if (acc_c != 0xFFFFFFFFu) flush_cold_tail_u24(sm, copy8, acc_c, acc_w, inv_w_max_scaled);
+      __syncthreads();
+      if (tid < 256) {
+        uint64_t sum_hi = 0ull, sum_lo = 0ull;
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+          sum_hi += sm.fine_cnt[k][tid];
+          sum_lo += sm.fine_cnt[8u + k][tid];
+        }
+        const double total_q24 = static_cast<double>(sum_hi) * 4096.0 + static_cast<double>(sum_lo);
+        double w_c = total_q24 * (static_cast<double>(w_max_tail) / 16777216.0);
+        if (tid == 0x80) w_c += s_zero_tail_w;
+        sm.tmp_w[tid] = w_c;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        const int32_t c_lo_bound = (st.k_trunc != 0u) ? (static_cast<int32_t>(st.c0_k) + 1) : 0;
+        double acc = 0.0, chosen_w = 0.0;
+        const int32_t chosen = find_cum_mass_bin(
+            static_cast<int32_t>(c_win_lo) - 1, c_lo_bound, c_lo_bound,
+            s_target_mass - s_sum_top, 0.0,
+            [&](int32_t c) { return sm.tmp_w[c]; }, acc, chosen_w);
+        sm.s_u32[0] = static_cast<uint32_t>(chosen);
+        sm.s_f64[0] = acc;
+      }
+      __syncthreads();
+      c_p = sm.s_u32[0];
+      cum_above_cp = s_sum_top + sm.s_f64[0];
+    }
   }
 
   const uint8_t slot_p = st.bucket_to_slot[c_p];
   const uint32_t* cnt_p = nullptr;
   if (slot_p < num_slots) {
     cnt_p = sm.fine_cnt[slot_p];
-  } else {
-    sm.tmp_cnt[tid] = 0u;
+  } else if (c_p == 0x80u && sm.coarse_cnt[0x80u] == tot_zero) {
+    if (tid < 256) sm.tmp_cnt[tid] = (tid == 0 && kBf16ZeroKey >= t_k_key) ? tot_zero : 0u;
     __syncthreads();
-    mask_scan_ordered<true, false>(row_ptr, V, -INFINITY, [&](uint32_t key) {
-      if (key >= t_k_key && (key >> 8) == c_p) {
-        atomicAdd(&sm.tmp_cnt[key & 0xFFu], 1u);
+    cnt_p = sm.tmp_cnt;
+  } else {
+    for (uint32_t i = static_cast<uint32_t>(tid); i < 16u * kColdFineStride;
+         i += static_cast<uint32_t>(kMaskBf16Threads)) {
+      (&sm.fine_cnt[0][0])[i] = 0u;
+    }
+    __syncthreads();
+    uint32_t* my_fine = sm.fine_cnt[wid];
+    auto accum_fine = [&](uint32_t r) {
+      const uint32_t a = r & 0x7FFFu;
+      if ((a - 1u < 0x7F80u) && (r != 0xFF80u)) {
+        const uint32_t key = r ^ ((r & 0x8000u) ? 0xFFFFu : 0x8000u);
+        if (key >= t_k_key && (key >> 8) == c_p) {
+          atomicAdd(&my_fine[key & 0xFFu], 1u);
+        }
       }
-    });
+    };
+    bf16_scan_raw_512<false, false>(row_ptr, V, -INFINITY, unused_max, accum_fine);
+    __syncthreads();
+    if (tid < 256) {
+      uint32_t sum = (c_p == 0x80u && tid == 0 && kBf16ZeroKey >= t_k_key) ? tot_zero : 0u;
+#pragma unroll
+      for (uint32_t w = 0u; w < static_cast<uint32_t>(kMaskBf16Warps); ++w) {
+        sum += sm.fine_cnt[w][tid];
+      }
+      sm.tmp_cnt[tid] = sum;
+    }
     __syncthreads();
     cnt_p = sm.tmp_cnt;
   }
 
-  {
+  if (tid < 256) {
     const uint32_t cnt = cnt_p[tid];
     const uint32_t key = (c_p << 8) | static_cast<uint32_t>(tid);
     double w = 0.0;
@@ -839,7 +1067,7 @@ __device__ __forceinline__ void resolve_mask_bf16_pass2(
 }
 
 template <bool kNeedLse>
-__device__ __forceinline__ void solve_row_mask_bf16_cold_256(
+__device__ __forceinline__ void solve_row_mask_bf16_cold(
     const void* row_ptr,
     int32_t V,
     const MaskRowConfig& cfg,
@@ -847,44 +1075,57 @@ __device__ __forceinline__ void solve_row_mask_bf16_cold_256(
     uint32_t& out_thresh,
     float& out_lse) {
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  for (int32_t i = tid; i < 16 * 256; i += kBlockThreads) {
+  const uint32_t wid = static_cast<uint32_t>(tid >> 5);
+
+  for (uint32_t i = static_cast<uint32_t>(tid); i < 16u * kColdFineStride;
+       i += static_cast<uint32_t>(kMaskBf16Threads)) {
     (&sm.fine_cnt[0][0])[i] = 0u;
   }
   __syncthreads();
 
-  const int32_t copy_id = tid & 15;
+  uint32_t* my_coarse = sm.fine_cnt[wid];
+  uint32_t zero_cnt = 0u;
   uint32_t local_max_key = kMaskNegInfKey<true>;
-  mask_scan_ordered<true, false>(row_ptr, V, -INFINITY, [&](uint32_t key) {
-    if (key > kMaskNegInfKey<true>) {
-      if (key > local_max_key) local_max_key = key;
-      atomicAdd(&sm.fine_cnt[copy_id][key >> 8], 1u);
+  auto accum_coarse = [&](uint32_t r) {
+    const uint32_t a = r & 0x7FFFu;
+    if ((a - 1u < 0x7F80u) && (r != 0xFF80u)) {
+      const uint32_t c = (r >> 8) ^ ((r & 0x8000u) ? 0xFFu : 0x80u);
+      atomicAdd(&my_coarse[c], 1u);
+    } else if (a == 0u) {
+      ++zero_cnt;
     }
-  });
+  };
+  bf16_scan_raw_512<true, false>(row_ptr, V, -INFINITY, local_max_key, accum_coarse);
   __syncthreads();
 
-  uint32_t sum = 0u;
+  const uint32_t row_max_key = block_max_u32<kMaskBf16Warps>(local_max_key, sm.warp_u32);
+  const uint32_t tot_zero = block_sum_u32<kMaskBf16Warps>(zero_cnt, sm.warp_u32);
+  if (tid < 256) {
+    uint32_t sum = (tid == 0x80) ? tot_zero : 0u;
 #pragma unroll
-  for (int32_t c = 0; c < 16; ++c) sum += sm.fine_cnt[c][tid];
-  sm.coarse_cnt[tid] = sum;
-  const uint32_t row_max_key = block_max_u32(local_max_key, sm.warp_u32);
+    for (int32_t w = 0; w < kMaskBf16Warps; ++w) sum += sm.fine_cnt[w][tid];
+    sm.coarse_cnt[tid] = sum;
+  }
+  __syncthreads();
 
   analyze_mask_coarse<true, kNeedLse>(sm.coarse_cnt, row_max_key, cfg, sm.st);
   if (sm.st.mode == kMaskModeNeedPass2) {
     uint32_t final_t = kMaskMinFiniteKey<true>;
     double sumexp = 0.0;
-    resolve_mask_bf16_pass2<kNeedLse>(row_ptr, V, sm, final_t, sumexp);
+    resolve_mask_bf16_pass2<kNeedLse>(row_ptr, V, tot_zero, sm, final_t, sumexp);
     out_thresh = final_t;
     out_lse = lse_from_max_and_sumexp(sm.st.max_scaled, sumexp);
   } else {
     out_thresh = sm.st.final_thresh;
-    out_lse = finalize_writeonly_lse<true, kNeedLse>(
+    out_lse = finalize_writeonly_lse<true, kNeedLse, kMaskBf16Threads>(
         row_ptr, V, cfg, sm.st, sm.warp_u32, sm.warp_m, sm.warp_s);
   }
 }
 
-// Hot BF16 512-thread 1-pass 2-copy 4096-bin direct table solver (pure FP32, 0 spills):
-// Returns out_thresh == kMaskNeedColdKey when out-of-range or Zone-2 boundary ambiguity
-// requires exact FP64 2-pass refinement in the cold kernel.
+// Hot BF16 512-thread 1-pass direct table solver (pure FP32, 0 spills):
+// Covers exact ±0.0 in register + exact BF16 bins for |x| in [kBf16LoF32, kBf16HiF32).
+// Returns out_thresh == kMaskNeedColdKey only when extreme out-of-range values or
+// residual Zone-2 boundary ambiguity require exact FP64 refinement in the cold kernel.
 template <bool kNeedLse>
 __device__ __forceinline__ void solve_row_mask_bf16_fast(
     const void* row_ptr,
@@ -897,106 +1138,100 @@ __device__ __forceinline__ void solve_row_mask_bf16_fast(
   const uint32_t wid = static_cast<uint32_t>(tid >> 5);
   const uint32_t lane = static_cast<uint32_t>(tid & 31);
 
+  constexpr uint32_t kZeroVecs = kBf16TabBins / (4u * static_cast<uint32_t>(kMaskBf16Threads));
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+  uint4* tab0_v = reinterpret_cast<uint4*>(sm.tab[0]);
+  uint4* tab1_v = reinterpret_cast<uint4*>(sm.tab[1]);
 #pragma unroll
-  for (uint32_t i = 0u; i < 8u; ++i) {
-    sm.tab[0][i * 512u + static_cast<uint32_t>(tid)] = 0u;
-    sm.tab[1][i * 512u + static_cast<uint32_t>(tid)] = 0u;
+  for (uint32_t i = 0u; i < kZeroVecs; ++i) {
+    tab0_v[i * 512u + static_cast<uint32_t>(tid)] = z4;
+    tab1_v[i * 512u + static_cast<uint32_t>(tid)] = z4;
   }
+  uint32_t* my_tab = sm.tab[tid & 1];
+  uint32_t* tab_merged = sm.tab[0];
   __syncthreads();
 
-  uint32_t* my_tab = sm.tab[tid & 1];
-  uint32_t z0_cnt = 0u, z2_cnt = 0u, z4_cnt = 0u;
-  uint32_t max_bf16x2 = 0xFF80FF80u;
+  uint32_t z0_cnt = 0u, z2n_cnt = 0u, zero_cnt = 0u, z2p_cnt = 0u, z4_cnt = 0u;
   uint32_t local_max_key = kMaskNegInfKey<true>;
-
-  auto accum_raw = [&](uint32_t r) {
-    const uint32_t mag = (r & 0x7FFFu) - 0x3C00u;
+  auto accum_hot = [&](uint32_t r) {
+    const uint32_t a = r & 0x7FFFu;
+    const uint32_t mag = a - kBf16MagLo;
     if (mag < kBf16TabHalf) {
-      const uint32_t bin = (((~r) >> 4) & kBf16TabHalf) | mag;
+      const uint32_t bin = (r < 0x8000u) ? (kBf16TabHalf + mag) : mag;
       atomicAdd(&my_tab[bin], 1u);
-    } else {
-      const uint32_t a = r & 0x7FFFu;
-      if (a < 0x3C00u) {
-        ++z2_cnt;
-      } else if (a <= 0x7F80u) {
-        if (r < 0x8000u) ++z4_cnt;
-        else if (r != 0xFF80u) ++z0_cnt;
-      }
+    } else if (a == 0u) {
+      ++zero_cnt;
+    } else if (a < kBf16MagLo) {
+      if (r < 0x8000u) ++z2p_cnt;
+      else ++z2n_cnt;
+    } else if (a <= 0x7F80u) {
+      if (r < 0x8000u) ++z4_cnt;
+      else if (r != 0xFF80u) ++z0_cnt;
     }
   };
+  bf16_scan_raw_512<true, false>(row_ptr, V, -INFINITY, local_max_key, accum_hot);
 
-  const uint16_t* p = static_cast<const uint16_t*>(row_ptr);
-  const uintptr_t base_addr = reinterpret_cast<uintptr_t>(p);
-  int32_t vec_end = 0;
-  if ((base_addr & 31u) == 0u && V >= 16) {
-    const int32_t n_vec = V / 16;
-    vec_end = n_vec * 16;
-    for (int32_t vi = tid; vi < n_vec; vi += kMaskBf16Threads) {
-      const u32x8 vec = load_u32x8_l2(p + vi * 16);
-      const uint32_t m0 = max_bf16x2_u32(vec.v[0], vec.v[1]);
-      const uint32_t m1 = max_bf16x2_u32(vec.v[2], vec.v[3]);
-      const uint32_t m2 = max_bf16x2_u32(vec.v[4], vec.v[5]);
-      const uint32_t m3 = max_bf16x2_u32(vec.v[6], vec.v[7]);
-      max_bf16x2 = max_bf16x2_u32(
-          max_bf16x2, max_bf16x2_u32(max_bf16x2_u32(m0, m1), max_bf16x2_u32(m2, m3)));
-#pragma unroll
-      for (int32_t w = 0; w < 8; ++w) {
-        const uint32_t word = vec.v[w];
-        accum_raw(word & 0xFFFFu);
-        accum_raw(word >> 16);
-      }
-    }
-  } else if ((base_addr & 15u) == 0u && V >= 8) {
-    const int32_t n_vec = V / 8;
-    vec_end = n_vec * 8;
-    for (int32_t vi = tid; vi < n_vec; vi += kMaskBf16Threads) {
-      const uint4 vec = load_u32x4_l2(p + vi * 8);
-      max_bf16x2 = max_bf16x2_u32(
-          max_bf16x2,
-          max_bf16x2_u32(max_bf16x2_u32(vec.x, vec.y), max_bf16x2_u32(vec.z, vec.w)));
-      accum_raw(vec.x & 0xFFFFu);
-      accum_raw(vec.x >> 16);
-      accum_raw(vec.y & 0xFFFFu);
-      accum_raw(vec.y >> 16);
-      accum_raw(vec.z & 0xFFFFu);
-      accum_raw(vec.z >> 16);
-      accum_raw(vec.w & 0xFFFFu);
-      accum_raw(vec.w >> 16);
-    }
-  }
+  // Warp-reduce row_max_key + 5 zone counters before single barrier
   {
-    const uint32_t k_lo = bf16_bits_to_ordered(static_cast<uint16_t>(max_bf16x2 & 0xFFFFu));
-    const uint32_t k_hi = bf16_bits_to_ordered(static_cast<uint16_t>(max_bf16x2 >> 16));
-    local_max_key = (k_lo > k_hi) ? k_lo : k_hi;
-  }
-  for (int32_t i = vec_end + tid; i < V; i += kMaskBf16Threads) {
-    const uint16_t raw = p[i];
-    const uint32_t key = bf16_bits_to_ordered(raw);
-    if (key > local_max_key) local_max_key = key;
-    accum_raw(static_cast<uint32_t>(raw));
+    const uint32_t wm_key = warp_max_u32(local_max_key);
+    const uint32_t ws_z0 = warp_sum_u32(z0_cnt);
+    const uint32_t ws_z2n = warp_sum_u32(z2n_cnt);
+    const uint32_t ws_zero = warp_sum_u32(zero_cnt);
+    const uint32_t ws_z2p = warp_sum_u32(z2p_cnt);
+    const uint32_t ws_z4 = warp_sum_u32(z4_cnt);
+    if (lane == 0u) {
+      sm.warp_zone[0][wid] = wm_key;
+      sm.warp_zone[1][wid] = ws_z0;
+      sm.warp_zone[2][wid] = ws_z2n;
+      sm.warp_zone[3][wid] = ws_zero;
+      sm.warp_zone[4][wid] = ws_z2p;
+      sm.warp_zone[5][wid] = ws_z4;
+    }
   }
   __syncthreads();
 
-  const uint32_t row_max_key = block_max_u32<kMaskBf16Warps>(local_max_key, sm.warp_u32);
-  const uint32_t tot_z0 = block_sum_u32<kMaskBf16Warps>(z0_cnt, sm.warp_u32);
-  const uint32_t tot_z2 = block_sum_u32<kMaskBf16Warps>(z2_cnt, sm.warp_u32);
-  const uint32_t tot_z4 = block_sum_u32<kMaskBf16Warps>(z4_cnt, sm.warp_u32);
-
-  // Merge copies into sm.tab[0], store 512 8-bin chunk counts + 16 warp counts
-  {
-    const uint32_t base_bin = static_cast<uint32_t>(tid) * 8u;
-    uint32_t c_sum = 0u;
+  // Parallel block reduction of 6 zone values (warps 0..5) + vectorized uint4 table merge & counts
+  if (wid < 6u) {
+    uint32_t cur = (lane < static_cast<uint32_t>(kMaskBf16Warps)) ? sm.warp_zone[wid][lane] : 0u;
+    if (wid == 0u) {
 #pragma unroll
-    for (uint32_t j = 0u; j < 8u; ++j) {
-      const uint32_t v = sm.tab[0][base_bin + j] + sm.tab[1][base_bin + j];
-      sm.tab[0][base_bin + j] = v;
-      c_sum += v;
+      for (int offset = kMaskBf16Warps / 2; offset >= 1; offset >>= 1) {
+        const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, cur, offset);
+        if (other > cur) cur = other;
+      }
+    } else {
+#pragma unroll
+      for (int offset = kMaskBf16Warps / 2; offset >= 1; offset >>= 1) {
+        cur += __shfl_xor_sync(0xFFFFFFFFu, cur, offset);
+      }
     }
-    sm.chunk_cnt[tid] = c_sum;
-    const uint32_t w_cnt = warp_sum_u32(c_sum);
+    if (lane == 0u) sm.s_zone[wid] = cur;
+  }
+
+  constexpr uint32_t kVecsPerThread = kBf16BinsPerThread / 4u;
+  uint32_t my_chunk_cnt = 0u;
+  {
+    const uint32_t base_v = static_cast<uint32_t>(tid) * kVecsPerThread;
+#pragma unroll 1
+    for (uint32_t q = 0u; q < kVecsPerThread; ++q) {
+      const uint4 a = tab0_v[base_v + q];
+      const uint4 b = tab1_v[base_v + q];
+      const uint4 s = make_uint4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+      if ((b.x | b.y | b.z | b.w) != 0u) tab0_v[base_v + q] = s;
+      my_chunk_cnt += (s.x + s.y) + (s.z + s.w);
+    }
+    sm.chunk_cnt[tid] = my_chunk_cnt;
+    const uint32_t w_cnt = warp_sum_u32(my_chunk_cnt);
     if (lane == 0u) sm.warp_cnt[wid] = w_cnt;
   }
   __syncthreads();
+
+  const uint32_t row_max_key = sm.s_zone[0];
+  const uint32_t tot_z0 = sm.s_zone[1];
+  const uint32_t tot_z2n = sm.s_zone[2];
+  const uint32_t tot_zero = sm.s_zone[3];
+  const uint32_t tot_z2p = sm.s_zone[4];
+  const uint32_t tot_z4 = sm.s_zone[5];
 
   const bool do_scale = cfg.do_scale;
   const bool use_inv = cfg.use_inv;
@@ -1024,7 +1259,7 @@ __device__ __forceinline__ void solve_row_mask_bf16_fast(
     for (int32_t w = 0; w < 8; ++w) tot_z1 += sm.warp_cnt[w];
 #pragma unroll
     for (int32_t w = 8; w < 16; ++w) tot_z3 += sm.warp_cnt[w];
-    const uint32_t total_finite = tot_z4 + tot_z3 + tot_z2 + tot_z1 + tot_z0;
+    const uint32_t total_finite = tot_z4 + tot_z3 + tot_z2p + tot_zero + tot_z2n + tot_z1 + tot_z0;
 
     if (total_finite == 0u) {
       s_status = 0u;
@@ -1035,12 +1270,15 @@ __device__ __forceinline__ void solve_row_mask_bf16_fast(
       if constexpr (!kNeedLse) {
         s_status = 0u;
         s_out_lse = -INFINITY;
-      } else if (row_max_key >= 0xBC00u && row_max_key <= 0xC3FFu) {
-        const uint32_t cnt_m = sm.tab[0][kBf16TabHalf + (row_max_key - 0xBC00u)];
+      } else if (row_max_key >= kBf16Z3KeyLo && row_max_key <= kBf16Z3KeyHi) {
+        const uint32_t cnt_m = tab_merged[kBf16TabHalf + (row_max_key - kBf16Z3KeyLo)];
         s_status = 0u;
         s_out_lse = lse_from_max_and_sumexp_f32(max_scaled, static_cast<float>(cnt_m));
-      } else if (row_max_key >= 0x3C00u && row_max_key <= 0x43FFu) {
-        const uint32_t cnt_m = sm.tab[0][0x43FFu - row_max_key];
+      } else if (row_max_key == kBf16ZeroKey) {
+        s_status = 0u;
+        s_out_lse = lse_from_max_and_sumexp_f32(max_scaled, static_cast<float>(tot_zero));
+      } else if (row_max_key >= kBf16Z1KeyLo && row_max_key <= kBf16Z1KeyHi) {
+        const uint32_t cnt_m = tab_merged[kBf16Z1KeyHi - row_max_key];
         s_status = 0u;
         s_out_lse = lse_from_max_and_sumexp_f32(max_scaled, static_cast<float>(cnt_m));
       } else {
@@ -1053,11 +1291,18 @@ __device__ __forceinline__ void solve_row_mask_bf16_fast(
       uint32_t tk = kMaskMinFiniteKey<true>;
       if (k_trunc) {
         const uint32_t target_k = static_cast<uint32_t>(cfg.k_val);
-        const bool in_z3 = (target_k > tot_z4) && (target_k <= tot_z4 + tot_z3);
-        const bool in_z1 = (target_k > tot_z4 + tot_z3 + tot_z2) &&
-                           (target_k <= tot_z4 + tot_z3 + tot_z2 + tot_z1);
-        if (in_z3 || in_z1) {
-          uint32_t rem = in_z3 ? (target_k - tot_z4) : (target_k - tot_z4 - tot_z3 - tot_z2);
+        const uint32_t above_z3 = tot_z4;
+        const uint32_t above_z2p = above_z3 + tot_z3;
+        const uint32_t above_zero = above_z2p + tot_z2p;
+        const uint32_t above_z2n = above_zero + tot_zero;
+        const uint32_t above_z1 = above_z2n + tot_z2n;
+        const bool in_z3 = (target_k > above_z3) && (target_k <= above_z2p);
+        const bool in_zero = (target_k > above_zero) && (target_k <= above_z2n);
+        const bool in_z1 = (target_k > above_z1) && (target_k <= above_z1 + tot_z1);
+        if (in_zero) {
+          tk = kBf16ZeroKey;
+        } else if (in_z3 || in_z1) {
+          uint32_t rem = in_z3 ? (target_k - above_z3) : (target_k - above_z1);
           const int32_t step = in_z3 ? -1 : 1;
           int32_t w = in_z3 ? 15 : 0;
           for (int32_t k = 0; k < 8; ++k, w += step) {
@@ -1071,13 +1316,13 @@ __device__ __forceinline__ void solve_row_mask_bf16_fast(
             if (c >= rem) break;
             rem -= c;
           }
-          const uint32_t base_bin = static_cast<uint32_t>(ch) * 8u;
-          int32_t j = in_z3 ? 7 : 0;
-          for (int32_t k = 0; k < 8; ++k, j += step) {
-            const uint32_t c = sm.tab[0][base_bin + static_cast<uint32_t>(j)];
+          const uint32_t base_bin = static_cast<uint32_t>(ch) * kBf16BinsPerThread;
+          int32_t j = in_z3 ? static_cast<int32_t>(kBf16BinsPerThread - 1u) : 0;
+          for (uint32_t k = 0u; k < kBf16BinsPerThread; ++k, j += step) {
+            const uint32_t c = tab_merged[base_bin + static_cast<uint32_t>(j)];
             if (c >= rem) {
               const uint32_t bin = base_bin + static_cast<uint32_t>(j);
-              tk = in_z3 ? (0xBC00u + (bin - kBf16TabHalf)) : (0x43FFu - bin);
+              tk = in_z3 ? (kBf16Z3KeyLo + (bin - kBf16TabHalf)) : (kBf16Z1KeyHi - bin);
               break;
             }
             rem -= c;
@@ -1103,18 +1348,31 @@ __device__ __forceinline__ void solve_row_mask_bf16_fast(
   if (s_status == 1u) {
     const uint32_t t_k_key = s_tk_key;
     const float max_scaled = s_max_scaled;
-    const uint32_t base_bin = static_cast<uint32_t>(tid) * 8u;
+    const uint32_t base_bin = static_cast<uint32_t>(tid) * kBf16BinsPerThread;
     const bool tid_z3 = (tid >= 256);
-    const uint32_t key_base = tid_z3 ? (0xBC00u + (base_bin - kBf16TabHalf)) : (0x43FFu - base_bin);
+    const uint32_t key_base =
+        tid_z3 ? (kBf16Z3KeyLo + (base_bin - kBf16TabHalf)) : (kBf16Z1KeyHi - base_bin);
     const uint32_t key_step = tid_z3 ? 1u : 0xFFFFFFFFu;
+    const uint32_t key_hi_in_chunk = tid_z3 ? (key_base + kBf16BinsPerThread - 1u) : key_base;
     float my_exp = 0.0f;
+    if (my_chunk_cnt > 0u && key_hi_in_chunk >= t_k_key) {
+      const uint4* tv = reinterpret_cast<const uint4*>(tab_merged) +
+                        static_cast<uint32_t>(tid) * kVecsPerThread;
+#pragma unroll 1
+      for (uint32_t q = 0u; q < kVecsPerThread; ++q) {
+        const uint4 v = tv[q];
+        if ((v.x | v.y | v.z | v.w) != 0u) {
+          const uint32_t vals[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-    for (uint32_t j = 0u; j < 8u; ++j) {
-      const uint32_t cnt = sm.tab[0][base_bin + j];
-      const uint32_t key = key_base + j * key_step;
-      if (cnt > 0u && key >= t_k_key) {
-        my_exp += static_cast<float>(cnt) *
-                  mask_exp_weight_f32(ordered_to_f32<true>(key), do_scale, use_inv, inv_temp, temp, max_scaled);
+          for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint32_t cnt = vals[r];
+            const uint32_t key = key_base + (q * 4u + r) * key_step;
+            if (cnt > 0u && key >= t_k_key) {
+              my_exp += static_cast<float>(cnt) *
+                        mask_exp_weight_f32(ordered_to_f32<true>(key), do_scale, use_inv, inv_temp, temp, max_scaled);
+            }
+          }
+        }
       }
     }
     sm.chunk_exp[tid] = my_exp;
@@ -1126,17 +1384,25 @@ __device__ __forceinline__ void solve_row_mask_bf16_fast(
       const bool k_trunc = (s_k_trunc != 0u);
       const float z0_hi = (!k_trunc && tot_z0 > 0u)
           ? (static_cast<float>(tot_z0) *
-             mask_exp_weight_f32(-512.0f, do_scale, use_inv, inv_temp, temp, max_scaled))
+             mask_exp_weight_f32(-kBf16HiF32, do_scale, use_inv, inv_temp, temp, max_scaled))
           : 0.0f;
-      const bool z2_active = (tot_z2 > 0u) && (t_k_key <= 0x4400u);
-      const float z2_lo = z2_active
-          ? (static_cast<float>(tot_z2) *
-             mask_exp_weight_f32(-0.0078125f, do_scale, use_inv, inv_temp, temp, max_scaled))
+      const bool z2p_active = (tot_z2p > 0u) && (t_k_key <= kBf16ZeroKey);
+      const bool zero_active = (tot_zero > 0u) && (t_k_key <= kBf16ZeroKey);
+      const bool z2n_active = (tot_z2n > 0u) && (t_k_key <= kBf16Z1KeyHi);
+      const float w_zero = (z2p_active || zero_active || z2n_active)
+          ? mask_exp_weight_f32(0.0f, do_scale, use_inv, inv_temp, temp, max_scaled)
           : 0.0f;
-      const float z2_hi = z2_active
-          ? (static_cast<float>(tot_z2) *
-             mask_exp_weight_f32(+0.0078125f, do_scale, use_inv, inv_temp, temp, max_scaled))
+      const float z2p_lo = z2p_active ? (static_cast<float>(tot_z2p) * w_zero) : 0.0f;
+      const float z2p_hi = z2p_active
+          ? (static_cast<float>(tot_z2p) *
+             mask_exp_weight_f32(+kBf16LoF32, do_scale, use_inv, inv_temp, temp, max_scaled))
           : 0.0f;
+      const float zero_exp = zero_active ? (static_cast<float>(tot_zero) * w_zero) : 0.0f;
+      const float z2n_lo = z2n_active
+          ? (static_cast<float>(tot_z2n) *
+             mask_exp_weight_f32(-kBf16LoF32, do_scale, use_inv, inv_temp, temp, max_scaled))
+          : 0.0f;
+      const float z2n_hi = z2n_active ? (static_cast<float>(tot_z2n) * w_zero) : 0.0f;
 
       float z3_exp = 0.0f, z1_exp = 0.0f;
 #pragma unroll
@@ -1144,13 +1410,13 @@ __device__ __forceinline__ void solve_row_mask_bf16_fast(
 #pragma unroll
       for (int32_t w = 0; w < 8; ++w) z1_exp += sm.warp_exp[w];
 
-      const float Z_lo = z3_exp + z2_lo + z1_exp;
-      const float Z_hi = z3_exp + z2_hi + z1_exp;
+      const float Z_lo = z3_exp + z2p_lo + zero_exp + z2n_lo + z1_exp;
+      const float Z_hi = z3_exp + z2p_hi + zero_exp + z2n_hi + z1_exp;
 
-      if (z0_hi > 0.0f) {
+      if (z0_hi > 0.0f || !isfinite(Z_hi)) {
         s_status = 2u;
       } else if (!cfg.p_active) {
-        if ((z2_hi - z2_lo) <= 1e-6f * Z_lo) {
+        if ((Z_hi - Z_lo) <= 1e-6f * Z_lo) {
           s_status = 0u;
           s_out_thresh = t_k_key;
           s_out_lse = lse_from_max_and_sumexp_f32(max_scaled, 0.5f * (Z_lo + Z_hi));
@@ -1163,15 +1429,42 @@ __device__ __forceinline__ void solve_row_mask_bf16_fast(
         s_out_lse = -INFINITY;
       } else {
         const float p_val = cfg.p_val;
+        const float one_minus_p = 1.0f - p_val;
         const float target_lo = p_val * Z_lo;
         const float target_hi = p_val * Z_hi;
-        const bool in_z3 = (z3_exp >= target_hi) || (!(z2_hi > 0.0f) && !(z1_exp > 0.0f));
-        const bool in_z2 = (!in_z3) && (z3_exp + z2_hi >= target_lo || !(z1_exp > 0.0f));
-        if (in_z2) {
+
+        const bool below_z3_zero =
+            !(z2p_hi > 0.0f) && !(zero_exp > 0.0f) && !(z2n_hi > 0.0f) && !(z1_exp > 0.0f);
+        const bool in_z3 = (z3_exp >= target_hi) || below_z3_zero;
+        const bool below_z2p_zero = !(zero_exp > 0.0f) && !(z2n_hi > 0.0f) && !(z1_exp > 0.0f);
+        const bool in_z2p = (!in_z3) && (z2p_hi > 0.0f || z3_exp >= target_lo) &&
+            (one_minus_p * (z3_exp + z2p_hi) >= p_val * (zero_exp + z2n_lo + z1_exp) || below_z2p_zero);
+        const bool below_zero_zero = !(z2n_hi > 0.0f) && !(z1_exp > 0.0f);
+        const bool in_zero_def = (!in_z3) && (!in_z2p) && (zero_exp > 0.0f) &&
+            (one_minus_p * (z3_exp + z2p_lo + zero_exp) >= p_val * (z2n_hi + z1_exp) || below_zero_zero);
+        const bool in_zero_pos = (!in_z3) && (!in_z2p) && (zero_exp > 0.0f) &&
+            (one_minus_p * (z3_exp + z2p_hi + zero_exp) >= p_val * (z2n_lo + z1_exp) || below_zero_zero);
+        const bool in_z2n = (!in_z3) && (!in_z2p) && (!in_zero_pos) &&
+            ((z2n_hi > 0.0f && one_minus_p * (z3_exp + z2p_hi + zero_exp + z2n_hi) >= p_val * z1_exp) ||
+             !(z1_exp > 0.0f));
+
+        if (in_z2p || in_z2n || (in_zero_pos && !in_zero_def)) {
           s_status = 2u;
+        } else if (in_zero_def) {
+          const float kept_lo = z3_exp + z2p_lo + zero_exp;
+          const float kept_hi = z3_exp + z2p_hi + zero_exp;
+          if (kNeedLse && (kept_hi - kept_lo) > 1e-6f * kept_lo) {
+            s_status = 2u;
+          } else {
+            s_status = 0u;
+            s_out_thresh = (t_k_key > kBf16ZeroKey) ? t_k_key : kBf16ZeroKey;
+            s_out_lse = lse_from_max_and_sumexp_f32(max_scaled, 0.5f * (kept_lo + kept_hi));
+          }
         } else {
-          const float req_hi = in_z3 ? target_hi : (p_val * z1_exp - (1.0f - p_val) * (z3_exp + z2_lo));
-          const float req_lo = in_z3 ? target_lo : (p_val * z1_exp - (1.0f - p_val) * (z3_exp + z2_hi));
+          const float above_lo = z3_exp + z2p_lo + zero_exp + z2n_lo;
+          const float above_hi = z3_exp + z2p_hi + zero_exp + z2n_hi;
+          const float req_hi = in_z3 ? target_hi : (p_val * z1_exp - one_minus_p * above_lo);
+          const float req_lo = in_z3 ? target_lo : (p_val * z1_exp - one_minus_p * above_hi);
           const int32_t w_step = in_z3 ? -1 : 1;
 
           float acc = 0.0f;
@@ -1180,15 +1473,16 @@ __device__ __forceinline__ void solve_row_mask_bf16_fast(
           const int32_t ch = find_cum_mass_f32_strided(
               sm.chunk_exp, in_z3 ? (chosen_w * 32 + 31) : (chosen_w * 32), w_step, 32, req_hi, acc);
 
-          const uint32_t cb = static_cast<uint32_t>(ch) * 8u;
-          const int32_t j_start = in_z3 ? 7 : 0;
+          const uint32_t cb = static_cast<uint32_t>(ch) * kBf16BinsPerThread;
+          const int32_t j_start = in_z3 ? static_cast<int32_t>(kBf16BinsPerThread - 1u) : 0;
           int32_t chosen_j = -1, last_nz_j = -1;
           float acc_prev = acc;
-          for (int32_t k = 0; k < 8; ++k) {
-            const int32_t j = j_start + k * w_step;
+          for (uint32_t k = 0u; k < kBf16BinsPerThread; ++k) {
+            const int32_t j = j_start + static_cast<int32_t>(k) * w_step;
             const uint32_t bin = cb + static_cast<uint32_t>(j);
-            const uint32_t cnt = sm.tab[0][bin];
-            const uint32_t key = in_z3 ? (0xBC00u + (bin - kBf16TabHalf)) : (0x43FFu - bin);
+            const uint32_t cnt = tab_merged[bin];
+            const uint32_t key =
+                in_z3 ? (kBf16Z3KeyLo + (bin - kBf16TabHalf)) : (kBf16Z1KeyHi - bin);
             if (cnt > 0u && key >= t_k_key) {
               const float wf = static_cast<float>(cnt) *
                   mask_exp_weight_f32(ordered_to_f32<true>(key), do_scale, use_inv, inv_temp, temp, max_scaled);
@@ -1204,14 +1498,17 @@ __device__ __forceinline__ void solve_row_mask_bf16_fast(
             }
           }
           if (chosen_j < 0) chosen_j = (last_nz_j >= 0) ? last_nz_j : j_start;
-          const bool z2_ambig = (z2_hi > z2_lo) &&
-              (acc_prev >= req_lo || (!in_z3 && kNeedLse && (z2_hi - z2_lo) > 1e-6f * Z_lo));
+          const bool z2_ambig = in_z3
+              ? ((Z_hi > Z_lo) && (acc_prev >= req_lo))
+              : ((above_hi > above_lo) &&
+                 (acc_prev >= req_lo || (kNeedLse && (above_hi - above_lo) > 1e-6f * (above_lo + acc))));
           if (z2_ambig) {
             s_status = 2u;
           } else {
             const uint32_t chosen_bin = cb + static_cast<uint32_t>(chosen_j);
-            const uint32_t tp = in_z3 ? (0xBC00u + (chosen_bin - kBf16TabHalf)) : (0x43FFu - chosen_bin);
-            const float kept_sum = in_z3 ? acc : (z3_exp + 0.5f * (z2_lo + z2_hi) + acc);
+            const uint32_t tp =
+                in_z3 ? (kBf16Z3KeyLo + (chosen_bin - kBf16TabHalf)) : (kBf16Z1KeyHi - chosen_bin);
+            const float kept_sum = in_z3 ? acc : (0.5f * (above_lo + above_hi) + acc);
             s_status = 0u;
             s_out_thresh = (t_k_key > tp) ? t_k_key : tp;
             s_out_lse = lse_from_max_and_sumexp_f32(max_scaled, kept_sum);
@@ -1756,10 +2053,10 @@ dspark_rej_logits_mask_bf16_hot_kernel(LogitsRejectParams p) {
   pdl_launch_dependents();
 }
 
-// Unified cold BF16 mask kernel: early-exits when hot 1-pass finished; handles out-of-range Pass 2
-// plus mixed-batch greedy/unmasked rows (100% CUDA Graph safe).
+// Unified cold BF16 mask kernel (512 threads): early-exits when hot 1-pass finished;
+// handles out-of-range exact FP64 refinement plus mixed-batch greedy/unmasked rows (CUDA Graph safe).
 template <bool kIsBonus>
-__global__ void __launch_bounds__(kBlockThreads, 2)
+__global__ void __launch_bounds__(kMaskBf16Threads, 2)
 dspark_rej_logits_mask_bf16_cold_kernel(LogitsRejectParams p) {
   pdl_wait();
   extern __shared__ __align__(64) uint8_t raw_smem[];
@@ -1798,7 +2095,8 @@ dspark_rej_logits_mask_bf16_cold_kernel(LogitsRejectParams p) {
 
   if constexpr (!kIsBonus) {
     if (th == kMaskNeedGreedyKey) {
-      const uint64_t cta_best = block_max_u64(scan_row_greedy_argmax<true>(t_row, 0, p.V), sm.warp_u64);
+      const uint64_t cta_best = block_max_u64<kMaskBf16Warps>(
+          scan_row_greedy_argmax<true, kMaskBf16Threads>(t_row, 0, p.V), sm.warp_u64);
       if (tid == 0) p.ws_argmax[slot] = cta_best;
       pdl_launch_dependents();
       return;
@@ -1806,8 +2104,8 @@ dspark_rej_logits_mask_bf16_cold_kernel(LogitsRejectParams p) {
     if (th == kMaskNeedUnmaskedKey) {
       const float temp = p.temperatures[b];
       const bool do_div = (p.apply_temperature != 0u) && (temp != 1.0f);
-      OnlineSoftmax t_st = block_reduce_softmax(
-          scan_row_softmax<true>(t_row, 0, p.V, do_div, temp), sm.warp_m, sm.warp_s);
+      OnlineSoftmax t_st = block_reduce_softmax<kMaskBf16Warps>(
+          scan_row_softmax<true, kMaskBf16Threads>(t_row, 0, p.V, do_div, temp), sm.warp_m, sm.warp_s);
       if (tid == 0) {
         p.ws_t_thresh[slot] = kMaskMinFiniteKey<true>;
         p.ws_t_lse[slot] = lse_from_online_softmax(t_st);
@@ -1820,7 +2118,7 @@ dspark_rej_logits_mask_bf16_cold_kernel(LogitsRejectParams p) {
   const MaskRowConfig cfg = load_mask_row_config(p, b, p.temperatures[b]);
   uint32_t final_thresh = kMaskMinFiniteKey<true>;
   float t_lse = -INFINITY;
-  solve_row_mask_bf16_cold_256<!kIsBonus>(t_row, p.V, cfg, sm, final_thresh, t_lse);
+  solve_row_mask_bf16_cold<!kIsBonus>(t_row, p.V, cfg, sm, final_thresh, t_lse);
   if (tid == 0) {
     if constexpr (kIsBonus) {
       p.ws_bonus_thresh[b] = final_thresh;

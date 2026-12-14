@@ -24,6 +24,7 @@
 #include <cuda_runtime.h>
 #include <dlpack/dlpack.h>
 
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -364,6 +365,7 @@ __device__ __forceinline__ float log1p_neg_stable(float value) {
   return val;
 }
 
+template <int32_t kWarps = kNumWarps>
 [[maybe_unused]] __device__ __forceinline__ float block_max_f32(float val, float* smem_f32) {
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t lane = tid & 31;
@@ -372,9 +374,9 @@ __device__ __forceinline__ float log1p_neg_stable(float value) {
   if (lane == 0) smem_f32[wid] = wmax;
   __syncthreads();
   if (wid == 0) {
-    float cur = (lane < kNumWarps) ? smem_f32[lane] : -INFINITY;
+    float cur = (lane < kWarps) ? smem_f32[lane] : -INFINITY;
 #pragma unroll
-    for (int offset = kNumWarps / 2; offset >= 1; offset >>= 1) {
+    for (int offset = kWarps / 2; offset >= 1; offset >>= 1) {
       const float other = __shfl_xor_sync(0xFFFFFFFFu, cur, offset);
       if (other > cur) cur = other;
     }
@@ -424,6 +426,7 @@ __device__ __forceinline__ uint64_t warp_max_u64(uint64_t val) {
   return static_cast<uint64_t>(cur);
 }
 
+template <int32_t kWarps = kNumWarps>
 __device__ __forceinline__ uint64_t block_max_u64(uint64_t val, uint64_t* smem_warp) {
   const int32_t tid = threadIdx.x;
   const int32_t lane = tid & 31;
@@ -433,10 +436,10 @@ __device__ __forceinline__ uint64_t block_max_u64(uint64_t val, uint64_t* smem_w
   __syncthreads();
   uint64_t out = 0ull;
   if (wid == 0) {
-    uint64_t x = (lane < kNumWarps) ? smem_warp[lane] : 0ull;
+    uint64_t x = (lane < kWarps) ? smem_warp[lane] : 0ull;
     unsigned long long cur = static_cast<unsigned long long>(x);
 #pragma unroll
-    for (int offset = kNumWarps / 2; offset >= 1; offset >>= 1) {
+    for (int offset = kWarps / 2; offset >= 1; offset >>= 1) {
       unsigned long long other = __shfl_xor_sync(0xFFFFFFFFu, cur, offset);
       if (other > cur) cur = other;
     }
@@ -465,7 +468,7 @@ __device__ __forceinline__ void split_range_aligned16(
 
 #if LAOYAO_DSPARK_OP == 1 || LAOYAO_DSPARK_OP == 3
 
-template <bool kBf16>
+template <bool kBf16, int32_t kThreads = kBlockThreads>
 __device__ __forceinline__ uint64_t scan_row_greedy_argmax(
     const void* row_ptr, int32_t v_start, int32_t v_end) {
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -475,13 +478,13 @@ __device__ __forceinline__ uint64_t scan_row_greedy_argmax(
     const __nv_bfloat16* p = static_cast<const __nv_bfloat16*>(row_ptr);
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(p + v_start);
     int32_t vec_end = v_start;
-    if ((base_addr & 31u) == 0u && (v_end - v_start) >= 16 * kBlockThreads) {
+    if ((base_addr & 31u) == 0u && (v_end - v_start) >= 16 * kThreads) {
       const int32_t n_vec = (v_end - v_start) / 16;
-      const int32_t n_pairs = n_vec / (2 * kBlockThreads);
+      const int32_t n_pairs = n_vec / (2 * kThreads);
       int32_t vi = tid;
       for (int32_t p_it = 0; p_it < n_pairs; ++p_it) {
         const int32_t base0 = v_start + vi * 16;
-        const int32_t base1 = base0 + kBlockThreads * 16;
+        const int32_t base1 = base0 + kThreads * 16;
         const u32x8 vec0 = load_u32x8_l2(p + base0);
         const u32x8 vec1 = load_u32x8_l2(p + base1);
         const float vmax0 = vec8_bf16_max(vec0);
@@ -504,9 +507,9 @@ __device__ __forceinline__ uint64_t scan_row_greedy_argmax(
             update_best(f1, base1 + 2 * w + 1, best_val, best_idx);
           }
         }
-        vi += 2 * kBlockThreads;
+        vi += 2 * kThreads;
       }
-      for (; vi < n_vec; vi += kBlockThreads) {
+      for (; vi < n_vec; vi += kThreads) {
         const int32_t base = v_start + vi * 16;
         const u32x8 vec = load_u32x8_l2(p + base);
         const float vmax = vec8_bf16_max(vec);
@@ -524,7 +527,7 @@ __device__ __forceinline__ uint64_t scan_row_greedy_argmax(
     } else if ((base_addr & 15u) == 0u) {
       const int32_t n_vec = (v_end - v_start) / 8;
       vec_end = v_start + n_vec * 8;
-      for (int32_t vi = tid; vi < n_vec; vi += kBlockThreads) {
+      for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
         const int32_t base = v_start + vi * 8;
         const uint4 vec = load_u32x4_l2(p + base);
         const float vmax = vec4_bf16_max(vec);
@@ -540,20 +543,20 @@ __device__ __forceinline__ uint64_t scan_row_greedy_argmax(
         }
       }
     }
-    for (int32_t i = vec_end + tid; i < v_end; i += kBlockThreads) {
+    for (int32_t i = vec_end + tid; i < v_end; i += kThreads) {
       update_best(__bfloat162float(p[i]), i, best_val, best_idx);
     }
   } else {
     const float* p = static_cast<const float*>(row_ptr);
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(p + v_start);
     int32_t vec_end = v_start;
-    if ((base_addr & 31u) == 0u && (v_end - v_start) >= 8 * kBlockThreads) {
+    if ((base_addr & 31u) == 0u && (v_end - v_start) >= 8 * kThreads) {
       const int32_t n_vec = (v_end - v_start) / 8;
-      const int32_t n_pairs = n_vec / (2 * kBlockThreads);
+      const int32_t n_pairs = n_vec / (2 * kThreads);
       int32_t vi = tid;
       for (int32_t p_it = 0; p_it < n_pairs; ++p_it) {
         const int32_t base0 = v_start + vi * 8;
-        const int32_t base1 = base0 + kBlockThreads * 8;
+        const int32_t base1 = base0 + kThreads * 8;
         const u32x8 vec0 = load_u32x8_l2(p + base0);
         const u32x8 vec1 = load_u32x8_l2(p + base1);
         const float vmax0 = vec8_f32_max(vec0);
@@ -570,9 +573,9 @@ __device__ __forceinline__ uint64_t scan_row_greedy_argmax(
             update_best(__uint_as_float(vec1.v[k]), base1 + k, best_val, best_idx);
           }
         }
-        vi += 2 * kBlockThreads;
+        vi += 2 * kThreads;
       }
-      for (; vi < n_vec; vi += kBlockThreads) {
+      for (; vi < n_vec; vi += kThreads) {
         const int32_t base = v_start + vi * 8;
         const u32x8 vec = load_u32x8_l2(p + base);
         const float vmax = vec8_f32_max(vec);
@@ -587,7 +590,7 @@ __device__ __forceinline__ uint64_t scan_row_greedy_argmax(
     } else if ((base_addr & 15u) == 0u) {
       const int32_t n_vec = (v_end - v_start) / 4;
       vec_end = v_start + n_vec * 4;
-      for (int32_t vi = tid; vi < n_vec; vi += kBlockThreads) {
+      for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
         const int32_t base = v_start + vi * 4;
         const uint4 vec = load_u32x4_l2(p + base);
         const float f0 = __uint_as_float(vec.x);
@@ -603,7 +606,7 @@ __device__ __forceinline__ uint64_t scan_row_greedy_argmax(
         }
       }
     }
-    for (int32_t i = vec_end + tid; i < v_end; i += kBlockThreads) {
+    for (int32_t i = vec_end + tid; i < v_end; i += kThreads) {
       update_best(p[i], i, best_val, best_idx);
     }
   }
@@ -645,6 +648,7 @@ __device__ __forceinline__ OnlineSoftmax warp_reduce_softmax(OnlineSoftmax st) {
   return OnlineSoftmax{m, warp_sum_f32(s)};
 }
 
+template <int32_t kWarps = kNumWarps>
 __device__ __forceinline__ OnlineSoftmax block_reduce_softmax(
     OnlineSoftmax st, float* smem_m, float* smem_s) {
   const int32_t tid = threadIdx.x;
@@ -658,11 +662,11 @@ __device__ __forceinline__ OnlineSoftmax block_reduce_softmax(
   __syncthreads();
   OnlineSoftmax out{-INFINITY, 0.0f};
   if (wid == 0) {
-    const float cur_m = (lane < kNumWarps) ? smem_m[lane] : -INFINITY;
-    const float cur_s = (lane < kNumWarps) ? smem_s[lane] : 0.0f;
+    const float cur_m = (lane < kWarps) ? smem_m[lane] : -INFINITY;
+    const float cur_s = (lane < kWarps) ? smem_s[lane] : 0.0f;
     float m = cur_m;
 #pragma unroll
-    for (int offset = kNumWarps / 2; offset >= 1; offset >>= 1) {
+    for (int offset = kWarps / 2; offset >= 1; offset >>= 1) {
       const float om = __shfl_xor_sync(0xFFFFFFFFu, m, offset);
       if (om > m) m = om;
     }
@@ -675,7 +679,7 @@ __device__ __forceinline__ OnlineSoftmax block_reduce_softmax(
         s = (cur_m == m) ? cur_s : (cur_s * fast_ex2_f32((cur_m - m) * kLog2e));
       }
 #pragma unroll
-      for (int offset = kNumWarps / 2; offset >= 1; offset >>= 1) {
+      for (int offset = kWarps / 2; offset >= 1; offset >>= 1) {
         s += __shfl_xor_sync(0xFFFFFFFFu, s, offset);
       }
       out = OnlineSoftmax{m, s};
@@ -694,6 +698,7 @@ __device__ __forceinline__ float safe_log_prob(float val, float lse) {
   return val - lse;
 }
 
+template <int32_t kWarps = kNumWarps>
 __device__ __forceinline__ double block_sum_f32_to_f64(float val, double* smem_warp) {
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t lane = tid & 31;
@@ -702,9 +707,9 @@ __device__ __forceinline__ double block_sum_f32_to_f64(float val, double* smem_w
   if (lane == 0) smem_warp[wid] = static_cast<double>(ws);
   __syncthreads();
   if (wid == 0) {
-    double cur = (lane < kNumWarps) ? smem_warp[lane] : 0.0;
+    double cur = (lane < kWarps) ? smem_warp[lane] : 0.0;
 #pragma unroll
-    for (int offset = kNumWarps / 2; offset >= 1; offset >>= 1) {
+    for (int offset = kWarps / 2; offset >= 1; offset >>= 1) {
       cur += __shfl_xor_sync(0xFFFFFFFFu, cur, offset);
     }
     if (lane == 0) smem_warp[0] = cur;
@@ -715,7 +720,7 @@ __device__ __forceinline__ double block_sum_f32_to_f64(float val, double* smem_w
   return out;
 }
 
-template <bool kBf16>
+template <bool kBf16, int32_t kThreads = kBlockThreads>
 __device__ __forceinline__ OnlineSoftmax scan_row_softmax(
     const void* row_ptr, int32_t v_start, int32_t v_end, bool do_div, float temp) {
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -760,10 +765,10 @@ __device__ __forceinline__ OnlineSoftmax scan_row_softmax(
     const __nv_bfloat16* p = static_cast<const __nv_bfloat16*>(row_ptr);
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(p + v_start);
     int32_t vec_end = v_start;
-    if ((base_addr & 31u) == 0u && (v_end - v_start) >= 16 * kBlockThreads && use_fast_inv) {
+    if ((base_addr & 31u) == 0u && (v_end - v_start) >= 16 * kThreads && use_fast_inv) {
       const int32_t n_vec = (v_end - v_start) / 16;
       vec_end = v_start + n_vec * 16;
-      for (int32_t vi = tid; vi < n_vec; vi += kBlockThreads) {
+      for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
         const u32x8 vec = load_u32x8_l2(p + v_start + vi * 16);
         const int32_t mode = update_chunk_max(vec8_bf16_max(vec));
         if (mode == 1) {
@@ -792,7 +797,7 @@ __device__ __forceinline__ OnlineSoftmax scan_row_softmax(
     } else if ((base_addr & 15u) == 0u) {
       const int32_t n_vec = (v_end - v_start) / 8;
       vec_end = v_start + n_vec * 8;
-      for (int32_t vi = tid; vi < n_vec; vi += kBlockThreads) {
+      for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
         const uint4 vec = load_u32x4_l2(p + v_start + vi * 8);
         const uint32_t words[4] = {vec.x, vec.y, vec.z, vec.w};
         if (use_fast_inv) {
@@ -831,7 +836,7 @@ __device__ __forceinline__ OnlineSoftmax scan_row_softmax(
         }
       }
     }
-    for (int32_t i = vec_end + tid; i < v_end; i += kBlockThreads) {
+    for (int32_t i = vec_end + tid; i < v_end; i += kThreads) {
       float f = __bfloat162float(p[i]);
       if (do_div) f = f / temp;
       online_update(st, f);
@@ -840,10 +845,10 @@ __device__ __forceinline__ OnlineSoftmax scan_row_softmax(
     const float* p = static_cast<const float*>(row_ptr);
     const uintptr_t base_addr = reinterpret_cast<uintptr_t>(p + v_start);
     int32_t vec_end = v_start;
-    if ((base_addr & 31u) == 0u && (v_end - v_start) >= 8 * kBlockThreads && use_fast_inv) {
+    if ((base_addr & 31u) == 0u && (v_end - v_start) >= 8 * kThreads && use_fast_inv) {
       const int32_t n_vec = (v_end - v_start) / 8;
       vec_end = v_start + n_vec * 8;
-      for (int32_t vi = tid; vi < n_vec; vi += kBlockThreads) {
+      for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
         const u32x8 vec = load_u32x8_l2(p + v_start + vi * 8);
         const int32_t mode = update_chunk_max(vec8_f32_max(vec));
         if (mode == 1) {
@@ -867,7 +872,7 @@ __device__ __forceinline__ OnlineSoftmax scan_row_softmax(
     } else if ((base_addr & 15u) == 0u) {
       const int32_t n_vec = (v_end - v_start) / 4;
       vec_end = v_start + n_vec * 4;
-      for (int32_t vi = tid; vi < n_vec; vi += kBlockThreads) {
+      for (int32_t vi = tid; vi < n_vec; vi += kThreads) {
         const uint4 vec = load_u32x4_l2(p + v_start + vi * 4);
         const float vals[4] = {
             __uint_as_float(vec.x), __uint_as_float(vec.y),
@@ -896,7 +901,7 @@ __device__ __forceinline__ OnlineSoftmax scan_row_softmax(
         }
       }
     }
-    for (int32_t i = vec_end + tid; i < v_end; i += kBlockThreads) {
+    for (int32_t i = vec_end + tid; i < v_end; i += kThreads) {
       float f = p[i];
       if (do_div) f = f / temp;
       online_update(st, f);
@@ -2831,13 +2836,31 @@ dspark_rej_logits_stage3b_kernel(LogitsRejectParams p) {
 
 template <bool kTargetBf16, bool kDraftBf16>
 inline void launch_logits_rejection(
-    const LogitsRejectParams& params, cudaStream_t stream, cudaLaunchAttribute* pdl_attr) {
+    const LogitsRejectParams& params, int dev_id, cudaStream_t stream, cudaLaunchAttribute* pdl_attr) {
   const bool pure_greedy = (params.has_temperatures == 0u);
   const bool use_mask = (!pure_greedy) && (params.has_mask != 0u);
   const bool is_block = (!pure_greedy) && (params.is_block != 0u);
-  static_assert(sizeof(MaskSmemBf16Hot) <= 45056u, "MaskSmemBf16Hot must fit in 48 KiB SMEM");
+  static_assert(sizeof(MaskSmemBf16Hot) <= 112640u, "MaskSmemBf16Hot must fit 2 CTAs/SM on SM100/SM103");
   static_assert(sizeof(MaskSmemBf16Cold) <= 45056u, "MaskSmemBf16Cold must fit in 48 KiB SMEM");
   static_assert(sizeof(MaskSmemFp32) <= 45056u, "MaskSmemFp32 must fit in 48 KiB SMEM");
+
+  if constexpr (kTargetBf16 && sizeof(MaskSmemBf16Hot) > 49152u) {
+    if (use_mask) {
+      static std::atomic<uint64_t> configured_mask{0ull};
+      const uint64_t bit = (dev_id >= 0 && dev_id < 64) ? (1ull << dev_id) : 0ull;
+      if (bit == 0ull || (configured_mask.load(std::memory_order_acquire) & bit) == 0ull) {
+        TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
+            dspark_rej_logits_mask_bf16_hot_kernel<false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(sizeof(MaskSmemBf16Hot))));
+        TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
+            dspark_rej_logits_mask_bf16_hot_kernel<true>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(sizeof(MaskSmemBf16Hot))));
+        if (bit != 0ull) configured_mask.fetch_or(bit, std::memory_order_release);
+      }
+    }
+  }
 
   const uint32_t B = static_cast<uint32_t>(params.B);
   const uint32_t K = static_cast<uint32_t>(params.K_max);
@@ -2855,7 +2878,7 @@ inline void launch_logits_rejection(
         auto cfg_hot = make_pdl_cfg(dim3(B, K, 1u), blk512, sizeof(MaskSmemBf16Hot), stream, pdl_attr);
         TVM_FFI_CHECK_CUDA_ERROR(
             cudaLaunchKernelEx(&cfg_hot, dspark_rej_logits_mask_bf16_hot_kernel<false>, params));
-        auto cfg_cold = make_pdl_cfg(dim3(B, K, 1u), blk256, sizeof(MaskSmemBf16Cold), stream, pdl_attr);
+        auto cfg_cold = make_pdl_cfg(dim3(B, K, 1u), blk512, sizeof(MaskSmemBf16Cold), stream, pdl_attr);
         TVM_FFI_CHECK_CUDA_ERROR(
             cudaLaunchKernelEx(&cfg_cold, dspark_rej_logits_mask_bf16_cold_kernel<false>, params));
       } else {
@@ -2903,7 +2926,7 @@ inline void launch_logits_rejection(
       auto cfg_hot = make_pdl_cfg(dim3(B, 1u, 1u), blk512, sizeof(MaskSmemBf16Hot), stream, pdl_attr);
       TVM_FFI_CHECK_CUDA_ERROR(
           cudaLaunchKernelEx(&cfg_hot, dspark_rej_logits_mask_bf16_hot_kernel<true>, params));
-      auto cfg_cold = make_pdl_cfg(dim3(B, 1u, 1u), blk256, sizeof(MaskSmemBf16Cold), stream, pdl_attr);
+      auto cfg_cold = make_pdl_cfg(dim3(B, 1u, 1u), blk512, sizeof(MaskSmemBf16Cold), stream, pdl_attr);
       TVM_FFI_CHECK_CUDA_ERROR(
           cudaLaunchKernelEx(&cfg_cold, dspark_rej_logits_mask_bf16_cold_kernel<true>, params));
     } else {
@@ -3129,13 +3152,13 @@ void RunDsparkRejectionLogits(
   const bool d_bf16 = (has_draft_logits != 0) && is_bf16(draft_logits);
 
   if (t_bf16 && d_bf16) {
-    launch_logits_rejection<true, true>(params, stream, &pdl_attr);
+    launch_logits_rejection<true, true>(params, dev_id, stream, &pdl_attr);
   } else if (t_bf16 && !d_bf16) {
-    launch_logits_rejection<true, false>(params, stream, &pdl_attr);
+    launch_logits_rejection<true, false>(params, dev_id, stream, &pdl_attr);
   } else if (!t_bf16 && d_bf16) {
-    launch_logits_rejection<false, true>(params, stream, &pdl_attr);
+    launch_logits_rejection<false, true>(params, dev_id, stream, &pdl_attr);
   } else {
-    launch_logits_rejection<false, false>(params, stream, &pdl_attr);
+    launch_logits_rejection<false, false>(params, dev_id, stream, &pdl_attr);
   }
 }
 

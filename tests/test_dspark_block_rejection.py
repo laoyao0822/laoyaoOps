@@ -859,3 +859,219 @@ def test_block_cuda_graph_capture_and_replay_zero_cutlass() -> None:
         assert torch.equal(out_acc_oh, ref_acc_oh) and torch.equal(out_tok_oh, ref_tok_oh)
 
     assert "cutlass" not in sys.modules, "Runtime AOT execution must NOT import cutlass!"
+
+
+@pytest.mark.parametrize("method", ["strict", "block"])
+@pytest.mark.parametrize("v", [4099, 16384])
+def test_bf16_expanded_hot_table_zones_and_exact_zero_parity(method: str, v: int) -> None:
+    """Bit-exact parity for BF16 expanded hot table [2^-23, 2^17) + dedicated exact ±0.0 register."""
+    torch.manual_seed(4404 + v + (1 if method == "block" else 0))
+    dev = torch.device("cuda")
+    b, k_max = 12, 3
+
+    tl = torch.empty((b, k_max + 1, v), dtype=torch.bfloat16, device=dev)
+    # Row 0: High-entropy Zone 2 (std=0.35, mass crosses [-2^-7, +2^-7] & [-2^-15, +2^-15])
+    tl[0] = torch.randn((k_max + 1, v), dtype=torch.bfloat16, device=dev) * 0.35
+    # Row 1: Boundary values around ±2^-23 (0x3400/0xB400) + residual Zone 2+ / Zone 2-
+    tl[1] = torch.randn((k_max + 1, v), dtype=torch.bfloat16, device=dev) * 0.25
+    tl[1, :, :16] = float(2.0**-23)
+    tl[1, :, 16:32] = float(-(2.0**-23))
+    tl[1, :, 32:48] = float(2.0**-24)
+    tl[1, :, 48:64] = float(-(2.0**-24))
+    # Row 2: Formerly-cold Zone 4 (max=600.0, now 1-pass hot)
+    tl[2] = torch.randn((k_max + 1, v), dtype=torch.bfloat16, device=dev) * 3.0
+    tl[2, :, 0] = 600.0
+    tl[2, :, 1:16] = 598.0
+    # Row 3: Formerly-cold Zone 4 (max=20000.0, now 1-pass hot)
+    tl[3] = torch.randn((k_max + 1, v), dtype=torch.bfloat16, device=dev) * 3.0
+    tl[3, :, 0] = 20000.0
+    tl[3, :, 1:16] = 19998.0
+    # Row 4: Exact Zone 3 upper boundary 130560.0 (0x47FF)
+    tl[4] = torch.randn((k_max + 1, v), dtype=torch.bfloat16, device=dev) * 3.0
+    tl[4, :, 0] = 130560.0
+    tl[4, :, 1:16] = 130048.0
+    # Row 5: Exact Zone 4 lower boundary 131072.0 (0x4800 -> cold fallback)
+    tl[5] = torch.randn((k_max + 1, v), dtype=torch.bfloat16, device=dev) * 3.0
+    tl[5, :, 0] = 131072.0
+    tl[5, :, 1:16] = 130560.0
+    # Row 6: 50% exact +0.0 / -0.0 + high-entropy std=0.35
+    tl[6] = torch.randn((k_max + 1, v), dtype=torch.bfloat16, device=dev) * 0.35
+    tl[6, :, 0::4] = 0.0
+    tl[6, :, 2::4] = -0.0
+    # Row 7: top_p lands directly ON exact 0.0 (mass in +1.0, ±0.0, -1.0)
+    tl[7] = -1.0
+    tl[7, :, : v // 4] = 1.0
+    tl[7, :, v // 4 : (3 * v) // 4] = 0.0
+    tl[7, :, v // 4 : v // 2] = -0.0
+    # Row 8: top_k lands directly ON exact 0.0 with residual Zone 2+ and Zone 2- tokens present
+    tl[8] = -2.0
+    tl[8, :, :20] = 1.5
+    tl[8, :, 20:30] = float(2.0**-25)   # Zone 2+
+    tl[8, :, 30:80] = 0.0               # exact zero (k=50 lands right here!)
+    tl[8, :, 80:95] = float(-(2.0**-25))  # Zone 2-
+    # Row 9: top_p <= 0.0 with ±0.0 as row max
+    tl[9] = -4.0
+    tl[9, :, 10:20] = 0.0
+    tl[9, :, 20:30] = -0.0
+    # Row 10: 100% exact ±0.0
+    tl[10] = 0.0
+    tl[10, :, 1::2] = -0.0
+    # Row 11: 100% identical non-zero 1.0f
+    tl[11] = 1.0
+
+    dl = torch.randn((b, k_max, v), dtype=torch.bfloat16, device=dev) * 1.5
+    draft_ids = tl[:, :k_max].argmax(dim=-1).to(torch.int32)
+    draft_ids[6:, :] = torch.randint(0, v, (b - 6, k_max), dtype=torch.int32, device=dev)
+    temps = torch.full((b,), 0.7, dtype=torch.float32, device=dev)
+    top_p = torch.tensor(
+        [0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.70, 0.95, 0.0, 0.95, 0.95],
+        dtype=torch.float32,
+        device=dev,
+    )
+    top_k = torch.tensor(
+        [0, 0, 0, 0, 0, 0, 0, 0, 50, 0, 64, 50],
+        dtype=torch.int32,
+        device=dev,
+    )
+    seeds = torch.arange(7000, 7000 + b, dtype=torch.int64, device=dev)
+    pos = torch.arange(300, 300 + b, dtype=torch.int64, device=dev)
+    u_rand = torch.rand((b, k_max), dtype=torch.float32, device=dev) * 0.8 + 0.1
+
+    for use_tk in (False, True):
+        for use_dl in (False, True):
+            got_tok, got_acc = dspark_rejection_sample(
+                draft_ids,
+                target_logits=tl,
+                draft_logits=dl if use_dl else None,
+                temperatures=temps,
+                top_k=top_k if use_tk else None,
+                top_p=top_p,
+                seeds=seeds,
+                pos=pos,
+                uniform_rand=u_rand,
+                method=method,
+            )
+            ref_tok, ref_acc = dspark_rejection_sample_ref(
+                draft_ids,
+                target_logits=tl,
+                draft_logits=dl if use_dl else None,
+                temperatures=temps,
+                top_k=top_k if use_tk else None,
+                top_p=top_p,
+                seeds=seeds,
+                pos=pos,
+                uniform_rand=u_rand,
+                method=method,
+            )
+            assert torch.equal(got_acc, ref_acc), f"acc mismatch (method={method}, v={v}, tk={use_tk}, dl={use_dl})"
+            assert torch.equal(got_tok, ref_tok), f"tok mismatch (method={method}, v={v}, tk={use_tk}, dl={use_dl})"
+
+
+@pytest.mark.parametrize("method", ["strict", "block"])
+def test_bf16_cold_512_adversarial_and_tail_branch2_parity(method: str) -> None:
+    """Bit-exact parity for 512-thread cold BF16 kernel: mixed greedy/unmasked, true cold, and s_branch==2 tail."""
+    torch.manual_seed(5505 + (1 if method == "block" else 0))
+    dev = torch.device("cuda")
+    b, k_max, v = 11, 3, 8192
+
+    tl = torch.full((b, k_max + 1, v), -5.0, dtype=torch.bfloat16, device=dev)
+    # Row 0: Mixed-batch greedy (T=0.0 -> kMaskNeedGreedyKey in 512-thread cold kernel)
+    tl[0] = torch.randn((k_max + 1, v), dtype=torch.bfloat16, device=dev) * 2.5
+    # Row 1: Mixed-batch unmasked (top_k=0, top_p=1.0 -> kMaskNeedUnmaskedKey in 512-thread cold kernel)
+    tl[1] = torch.randn((k_max + 1, v), dtype=torch.bfloat16, device=dev) * 2.5
+    # Row 2: Subnormals 1e-12 + 1e30 + T=1e-4
+    tl[2] = 1e-12
+    tl[2, :, :64] = 1e30
+    # Row 3: All subnormals [1e-12, 2e-12] + T=1e-4 (heavy ties in cold Pass 2)
+    tl[3] = 1e-12
+    tl[3, :, :256] = 2e-12
+    # Row 4: Huge 1e20 spread + T=1e19
+    tl[4] = (torch.randn((k_max + 1, v), dtype=torch.float32, device=dev) * 1e19 + 1e20).to(torch.bfloat16)
+    # Row 5: s_branch==2u (>16 coarse buckets + 8k ties at 1e-12 in tail, T=1e20)
+    tl[5] = 1e-12
+    for i in range(20):
+        tl[5, :, i] = float(10.0 ** (20 - i))
+    # Row 6: s_branch==2u (>16 coarse buckets + diverse multi-bucket tail across 30 exponents, T=1e20)
+    exps = torch.linspace(-15.0, 0.0, v, device=dev)
+    tl[6] = (2.0**exps).to(torch.bfloat16).unsqueeze(0).expand(k_max + 1, v)
+    for i in range(20):
+        tl[6, :, i] = float(10.0 ** (20 - i))
+    # Row 7: s_branch==2u (>16 coarse buckets + pure exact ±0.0 tail -> w_max_tail==0 shortcut!)
+    tl[7] = 0.0
+    tl[7, :, 1::2] = -0.0
+    for i in range(20):
+        tl[7, :, i] = float(10.0 ** (20 - i))
+    # Row 8: s_branch==2u (>16 coarse buckets + exact 0.0 mixed with positive subnormals in bucket 0x80)
+    tl[8] = 0.0
+    tl[8, :, 20:400] = float(2.0**-130)
+    for i in range(20):
+        tl[8, :, i] = float(10.0 ** (20 - i))
+    # Row 9: Residual Zone 2 ambiguity with tiny T=1e-8 -> cold fallback
+    tl[9] = torch.linspace(1e-10, 5e-8, v, device=dev).to(torch.bfloat16).unsqueeze(0)
+    # Row 10: Negative Zone 0 (-1e20 spread) with T=1e19 -> z0_hi > 0 cold fallback
+    tl[10] = (torch.randn((k_max + 1, v), dtype=torch.float32, device=dev) * 1e19 - 1e20).to(torch.bfloat16)
+
+    draft_ids = tl[:, :k_max].argmax(dim=-1).to(torch.int32)
+    draft_ids[2::2] = torch.randint(0, v, (5, k_max), dtype=torch.int32, device=dev)
+    temps = torch.tensor(
+        [0.0, 0.7, 1e-4, 1e-4, 1e19, 1e20, 1e20, 1e20, 1e20, 1e-8, 1e19],
+        dtype=torch.float32,
+        device=dev,
+    )
+    top_k = torch.tensor([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32, device=dev)
+    top_p = torch.tensor([0.95, 1.0, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.5, 0.95], dtype=torch.float32, device=dev)
+    seeds = torch.arange(8000, 8000 + b, dtype=torch.int64, device=dev)
+    pos = torch.arange(400, 400 + b, dtype=torch.int64, device=dev)
+    u_rand = torch.full((b, k_max), 0.35, dtype=torch.float32, device=dev)
+
+    got_tok, got_acc = dspark_rejection_sample(
+        draft_ids,
+        target_logits=tl,
+        temperatures=temps,
+        top_k=top_k,
+        top_p=top_p,
+        seeds=seeds,
+        pos=pos,
+        uniform_rand=u_rand,
+        method=method,
+    )
+    ref_tok, ref_acc = dspark_rejection_sample_ref(
+        draft_ids,
+        target_logits=tl,
+        temperatures=temps,
+        top_k=top_k,
+        top_p=top_p,
+        seeds=seeds,
+        pos=pos,
+        uniform_rand=u_rand,
+        method=method,
+    )
+    assert torch.equal(got_acc, ref_acc), f"cold acc mismatch ({method}): {got_acc} vs {ref_acc}"
+    assert torch.equal(got_tok, ref_tok), f"cold tok mismatch ({method})"
+
+    # Production vocab V=163840 parity across Zone 2, Zone 4, 50% zero, and s_branch==2u
+    v_prod = 163840
+    tl_p = torch.empty((4, 2, v_prod), dtype=torch.bfloat16, device=dev)
+    tl_p[0] = torch.randn((2, v_prod), dtype=torch.bfloat16, device=dev) * 0.35
+    tl_p[1] = torch.randn((2, v_prod), dtype=torch.bfloat16, device=dev) * 3.0
+    tl_p[1, :, 0] = 20000.0
+    tl_p[1, :, 1:16] = 19998.0
+    tl_p[2] = torch.randn((2, v_prod), dtype=torch.bfloat16, device=dev) * 0.35
+    tl_p[2, :, ::2] = 0.0
+    tl_p[3] = 1e-12
+    for i in range(20):
+        tl_p[3, :, i] = float(10.0 ** (20 - i))
+
+    d_p = tl_p[:, :1].argmax(dim=-1).to(torch.int32)
+    t_p = torch.tensor([0.7, 0.7, 0.7, 1e20], dtype=torch.float32, device=dev)
+    p_p = torch.full((4,), 0.95, dtype=torch.float32, device=dev)
+    s_p = torch.arange(9000, 9004, dtype=torch.int64, device=dev)
+    pos_p = torch.arange(500, 504, dtype=torch.int64, device=dev)
+    u_p = torch.full((4, 1), 0.4, dtype=torch.float32, device=dev)
+    got_tp, got_ap = dspark_rejection_sample(
+        d_p, target_logits=tl_p, temperatures=t_p, top_p=p_p, seeds=s_p, pos=pos_p, uniform_rand=u_p, method=method
+    )
+    ref_tp, ref_ap = dspark_rejection_sample_ref(
+        d_p, target_logits=tl_p, temperatures=t_p, top_p=p_p, seeds=s_p, pos=pos_p, uniform_rand=u_p, method=method
+    )
+    assert torch.equal(got_ap, ref_ap) and torch.equal(got_tp, ref_tp)
