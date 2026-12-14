@@ -22,6 +22,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     from laoyao_ops.kernels.sm100.basic.fused_q_kv_rmsnorm import get_fused_q_kv_rmsnorm_aot_specs
     from laoyao_ops.kernels.sm100.basic.gated_mxfp8_quant import get_gated_mxfp8_quant_aot_specs
     from laoyao_ops.kernels.sm100.basic.layernorm import get_layernorm_aot_specs
+    from laoyao_ops.kernels.sm100.basic.mxfp8_gemm import get_mxfp8_gemm_aot_specs
     from laoyao_ops.kernels.sm100.basic.quant import get_quant_aot_specs
     from laoyao_ops.kernels.sm100.basic.quant_extra import get_quant_extra_aot_specs
     from laoyao_ops.kernels.sm100.basic.rmsnorm import get_rmsnorm_aot_specs
@@ -127,6 +128,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_dspark_markov_aot_specs())
     specs.extend(get_topk_topp_mask_aot_specs())
     specs.extend(get_skinny_bf16_gemm_aot_specs())
+    specs.extend(get_mxfp8_gemm_aot_specs())
     specs.extend(get_lamport_comm_aot_specs())
     specs.extend(get_lamport_ag_mxfp8_aot_specs())
     specs.extend(get_gemm_rs_aot_specs())

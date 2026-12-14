@@ -28,6 +28,7 @@ from laoyao_ops.api._gated_mxfp8 import (
 )
 from laoyao_ops.api._gemm_rs import gemm_reduce_scatter
 from laoyao_ops.api._lamport_mxfp8 import lamport_all_gather_mxfp8
+from laoyao_ops.api._mxfp8_gemm import mxfp8_gemm
 from laoyao_ops.api._mxfp8_gemm_rs import mxfp8_gemm_reduce_scatter
 from laoyao_ops.api._rmsnorm_mxfp8 import (
     fused_add_rmsnorm_mxfp8_quant,
@@ -179,6 +180,7 @@ __all__ = [
     "mxfp4_moe_decode",
     "mxfp4_moe_prefill",
     "mxfp4_quant",
+    "mxfp8_gemm",
     "mxfp8_gemm_reduce_scatter",
     "mxfp8_quant",
     "mxfp8_swizzled_scale_shape",
