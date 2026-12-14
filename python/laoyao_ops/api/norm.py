@@ -20,7 +20,7 @@ from laoyao_ops._core.workspace import get_typed_workspace
 
 _INT32_MAX = (1 << 31) - 1
 _MAX_F32 = 3.4028234e38
-_STATIC_FAST_HIDDEN_SIZES: tuple[int, ...] = (64, 128, 512, 1536, 3584, 7168)
+_STATIC_FAST_HIDDEN_SIZES: tuple[int, ...] = (64, 128, 512, 1024, 1536, 3584, 7168)
 _STATIC_BF16_KEYS: dict[int, StaticKey] = {
     h: canonicalize_key(dtype="bf16", hidden_size=h) for h in _STATIC_FAST_HIDDEN_SIZES
 }

@@ -2,6 +2,7 @@
 
 from laoyao_ops.api.activation import (
     deepgemm_packed_scale_shape,
+    gelu,
     silu_and_mul,
     silu_and_mul_mxfp8_quant,
     situ_and_mul,
@@ -146,6 +147,7 @@ __all__ = [
     "fused_q_kv_rmsnorm",
     "fused_rmsnorm_gated",
     "fused_rmsnorm_gated_mxfp8_quant",
+    "gelu",
     "gemm_reduce_scatter",
     "gumbel_noised_argmax",
     "hisparse_gather_compact",

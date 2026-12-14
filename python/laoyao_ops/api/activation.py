@@ -13,6 +13,7 @@ import torch
 
 from laoyao_ops._core.loader import require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
+from laoyao_ops.api._gelu import gelu
 from laoyao_ops.api.quant import mxfp8_swizzled_scale_shape
 
 _INT32_MAX = (1 << 31) - 1

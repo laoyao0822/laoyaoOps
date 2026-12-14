@@ -1,6 +1,6 @@
 """Blackwell SM100/SM103 CuTe DSL kernels for RMSNorm and Fused-Add-RMSNorm.
 
-Targets static hidden sizes H in {64, 128, 512, 1536, 3584, 7168} plus universal
+Targets static hidden sizes H in {64, 128, 512, 1024, 1536, 3584, 7168} plus universal
 dynamic-H (H % 8 == 0), strided 3D `[D0, D1, H]` (1D weight), and grouped 3D
 `[L, T, H]` (2D weight) on NVIDIA Blackwell (SM100/SM103) with offline AOT
 compilation to standalone TVM-FFI `.so` libraries and dynamic `SymInt` shapes.
@@ -23,7 +23,7 @@ Key SM100/SM103 optimizations:
 - Single-barrier block reduction: warp butterfly shuffle -> tiny SMEM write ->
   single `sync_threads()` -> uniform broadcast pairwise tree sum in every warp
   (eliminating the second CTA barrier used by CUB BlockReduce), and zero-SMEM /
-  zero-barrier warp or sub-warp reductions for H in {64, 128, 512, 1536-prefill}.
+  zero-barrier warp or sub-warp reductions for H in {64, 128, 512, 1024-prefill, 1536-prefill}.
 - Dual-regime host dispatch inside `@cute.jit` (100% CUDA Graph compatible):
   automatically routes Decode (`T <= threshold`) vs Prefill (`T > threshold`) to
   regime-optimal CTA geometries inside one TVM-FFI symbol, with safe `T == 0`
@@ -60,7 +60,7 @@ from laoyao_ops.kernels.sm100._utils.ptx import (
     warp_reduce_sum,
 )
 
-SUPPORTED_HIDDEN_SIZES: tuple[int, ...] = (64, 128, 512, 1536, 3584, 7168)
+SUPPORTED_HIDDEN_SIZES: tuple[int, ...] = (64, 128, 512, 1024, 1536, 3584, 7168)
 SUPPORTED_3D_STATIC_HIDDEN_SIZES: tuple[int, ...] = (64, 128)
 
 
@@ -124,6 +124,15 @@ def _select_schedule(hidden_size: int, *, fused: bool) -> _OpSchedule:
             decode=_KernelConfig(threads_per_row=32, rows_per_cta=1, vec_elems=16),
             prefill=_KernelConfig(threads_per_row=32, rows_per_cta=4, vec_elems=16),
             decode_max_rows=64,
+        )
+    if hidden_size == 1024:
+        # Decode: 128 threads (4 warps) x 1 x 8 bf16 -> lowest latency (~0.92-1.18us for T<=256).
+        # Prefill / MoonViT: 32 threads (1 warp) x 2 x 16 bf16 (256-bit v8), 4 rows/CTA ->
+        # zero SMEM, zero CTA barriers, avoids CTA-per-SM cap at large T (2.35x vs 64t_r1/dynamic).
+        return _OpSchedule(
+            decode=_KernelConfig(threads_per_row=128, rows_per_cta=1, vec_elems=8),
+            prefill=_KernelConfig(threads_per_row=32, rows_per_cta=4, vec_elems=16),
+            decode_max_rows=256,
         )
     if hidden_size == 1536:
         # Decode: 192 threads (6 warps) x 8 bf16 -> sub-us latency.
