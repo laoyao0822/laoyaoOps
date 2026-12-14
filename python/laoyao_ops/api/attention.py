@@ -23,6 +23,7 @@ from laoyao_ops.api._mla_helpers import (
 from laoyao_ops.api._paged_gqa import paged_gqa_fwd
 from laoyao_ops.api._paged_kv_cache import paged_kv_cache_insert
 from laoyao_ops.api._sparse_mla_fp8_bf16 import sparse_mla_fwd_bf16, sparse_mla_fwd_fp8
+from laoyao_ops.api._varlen_mha import varlen_mha_fwd
 
 __all__ = [
     "dense_mla_fwd",
@@ -38,6 +39,7 @@ __all__ = [
     "sparse_mla_fwd_bf16",
     "sparse_mla_fwd_fp8",
     "sparse_mla_fwd_fp8_ds",
+    "varlen_mha_fwd",
 ]
 
 _INT32_MAX = (1 << 31) - 1

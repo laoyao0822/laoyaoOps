@@ -45,6 +45,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     from laoyao_ops.kernels.sm100.full_attn import (
         get_paged_gqa_aot_specs,
         get_paged_kv_cache_aot_specs,
+        get_varlen_mha_aot_specs,
     )
     from laoyao_ops.kernels.sm100.hisparse import get_hisparse_aot_specs
     from laoyao_ops.kernels.sm100.kda.decode.fused_decode import get_kda_fused_decode_aot_specs
@@ -135,6 +136,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_mxfp8_gemm_rs_aot_specs())
     specs.extend(get_paged_gqa_aot_specs())
     specs.extend(get_paged_kv_cache_aot_specs())
+    specs.extend(get_varlen_mha_aot_specs())
     specs.extend(get_hisparse_aot_specs())
     specs.extend(get_moe_router_gemm_aot_specs())
     specs.extend(get_moe_routing_aot_specs())

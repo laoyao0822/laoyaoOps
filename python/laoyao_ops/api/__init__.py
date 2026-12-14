@@ -21,6 +21,7 @@ from laoyao_ops.api.attention import (
     sparse_mla_fwd_bf16,
     sparse_mla_fwd_fp8,
     sparse_mla_fwd_fp8_ds,
+    varlen_mha_fwd,
 )
 from laoyao_ops.api._gated_mxfp8 import (
     fused_rmsnorm_gated_mxfp8_quant,
@@ -206,4 +207,5 @@ __all__ = [
     "top_k_top_p_mask_logits",
     "top_k_top_p_sample",
     "top_p_sample",
+    "varlen_mha_fwd",
 ]

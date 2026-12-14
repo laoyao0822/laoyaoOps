@@ -96,6 +96,7 @@ from laoyao_ops.api import (
     top_k_top_p_mask_logits,
     top_k_top_p_sample,
     top_p_sample,
+    varlen_mha_fwd,
 )
 
 __version__ = "0.1.0"
@@ -197,4 +198,5 @@ __all__ = [
     "top_k_top_p_mask_logits",
     "top_k_top_p_sample",
     "top_p_sample",
+    "varlen_mha_fwd",
 ]
