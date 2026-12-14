@@ -8,7 +8,8 @@
 //      ring-rotated role-specialized `256` threads/CTA RS), zero entry barrier,
 //      zero exit system fence (`red.async.release.global.gpu`), early PDL trigger,
 //      direct register write for AG own shard, ready-first out-of-order polling
-//      for rank-skew tolerance, streaming (`st.cs`) `prev1` sentinel clearing,
+//      for rank-skew tolerance, 256-bit non-polluting (`L1::no_allocate.L2::evict_first`)
+//      `prev1` sentinel clearing with CUDA-Graph-safe minimum CTA floor,
 //      and optional fused Direct-Scatter (`dst_row_indices` global `[W*M]` or
 //      per-rank local `[M]`).
 //   2. Single-Launch CTA-Major Large-Payload Path (`total_bytes > stage_bytes`
@@ -74,6 +75,9 @@ constexpr uint32_t kMaxWorldSize = 8u;
 
 // Large-payload CTA-major single-buffer parameters (must match api/comm.py _LARGE_FLAG_BYTES):
 constexpr uint32_t kLargeCtas = 96u;             // ~65% of 148 B300 SMs
+// CUDA-Graph-safe minimum CTA floor for Direct-path dirty-stage clearing (host cannot read
+// GPU-resident `epochs[2..4]`; capped by stage capacity for dedicated tiny buffers).
+constexpr uint32_t kMinDirectClearCtas = 64u;
 constexpr uint32_t kLargeThreads = 512u;
 constexpr uint32_t kLargeFlagsPerCta = 24u;      // [0..7]=data, [8..15]=credit, [16..23]=enter
 constexpr uint32_t kFlagStrideU32 = 32u;         // 128B cache-line isolated per flag
@@ -181,6 +185,19 @@ __device__ __forceinline__ void st_cs_u32x4(uint4* ptr, const uint4& v) {
                : "memory");
 }
 
+__device__ __forceinline__ void st_cs_u32x8(uint4* ptr, const uint4& a, const uint4& b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  asm volatile(
+      "st.global.L1::no_allocate.L2::evict_first.v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+      :
+      : "l"(ptr), "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y), "r"(b.z), "r"(b.w)
+      : "memory");
+#else
+  st_cs_u32x4(ptr, a);
+  st_cs_u32x4(ptr + 1, b);
+#endif
+}
+
 __device__ __forceinline__ void st_relaxed_sys_u32x4(uint4* ptr, const uint4& v) {
   asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
                :
@@ -265,15 +282,36 @@ __device__ __forceinline__ void clear_stage_sentinel_strided(
     uint32_t tid,
     uint32_t stride) {
   const uint4 sentinel = make_uint4(kSentinelU32, kSentinelU32, kSentinelU32, kSentinelU32);
-  uint32_t idx = tid;
-  for (; idx + stride * 3u < packs; idx += stride * 4u) {
-    st_cs_u32x4(dst + idx, sentinel);
-    st_cs_u32x4(dst + idx + stride, sentinel);
-    st_cs_u32x4(dst + idx + stride * 2u, sentinel);
-    st_cs_u32x4(dst + idx + stride * 3u, sentinel);
-  }
-  for (; idx < packs; idx += stride) {
-    st_cs_u32x4(dst + idx, sentinel);
+  const uint64_t stride64 = static_cast<uint64_t>(stride);
+  if ((reinterpret_cast<uintptr_t>(dst) & 31u) == 0u) {
+    const uint32_t n_v8 = packs >> 1;
+    const uint64_t step = stride64 << 1;
+    uint4* ptr = dst + (static_cast<uint64_t>(tid) << 1);
+    uint4* const end = dst + (static_cast<uint64_t>(n_v8) << 1);
+    uint4* const end4 = (static_cast<uint64_t>(n_v8) > stride64 * 3ull) ? (end - step * 3ull) : dst;
+    for (; ptr < end4; ptr += step * 4ull) {
+      st_cs_u32x8(ptr, sentinel, sentinel);
+      st_cs_u32x8(ptr + step, sentinel, sentinel);
+      st_cs_u32x8(ptr + step * 2ull, sentinel, sentinel);
+      st_cs_u32x8(ptr + step * 3ull, sentinel, sentinel);
+    }
+    for (; ptr < end; ptr += step) {
+      st_cs_u32x8(ptr, sentinel, sentinel);
+    }
+    if ((packs & 1u) != 0u && tid == 0u) {
+      st_cs_u32x4(dst + (packs - 1u), sentinel);
+    }
+  } else {
+    uint64_t idx = tid;
+    for (; idx + stride64 * 3ull < packs; idx += stride64 * 4ull) {
+      st_cs_u32x4(dst + idx, sentinel);
+      st_cs_u32x4(dst + idx + stride64, sentinel);
+      st_cs_u32x4(dst + idx + stride64 * 2ull, sentinel);
+      st_cs_u32x4(dst + idx + stride64 * 3ull, sentinel);
+    }
+    for (; idx < packs; idx += stride64) {
+      st_cs_u32x4(dst + idx, sentinel);
+    }
   }
 }
 
@@ -498,6 +536,18 @@ inline uint64_t max_large_chunk_packs(uint64_t stage_packs, int64_t world_size) 
   return max_cta_packs * static_cast<uint64_t>(kLargeCtas);
 }
 #endif
+
+inline uint32_t min_direct_clear_blocks(
+    uint64_t stage_packs,
+    uint32_t unit_threads,
+    uint32_t max_ctas) {
+  // Each 256-bit sentinel store clears 2 packs (32 B) per thread.
+  const uint64_t stride_packs = static_cast<uint64_t>(unit_threads) * 2ull;
+  const uint64_t stage_blocks = (stage_packs + stride_packs - 1ull) / stride_packs;
+  const uint64_t capped =
+      (stage_blocks < static_cast<uint64_t>(max_ctas)) ? stage_blocks : static_cast<uint64_t>(max_ctas);
+  return static_cast<uint32_t>(capped > 1ull ? capped : 1ull);
+}
 
 inline cudaLaunchConfig_t make_pdl_launch_cfg(
     uint32_t grid_ctas,
@@ -793,19 +843,6 @@ __device__ __forceinline__ uint4 ld_l2_u32x4(const uint4* ptr) {
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                : "l"(ptr));
   return v;
-}
-
-__device__ __forceinline__ void st_cs_u32x8(uint4* ptr, const uint4& a, const uint4& b) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-  asm volatile(
-      "st.global.L1::no_allocate.L2::evict_first.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
-      :
-      : "l"(ptr), "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y), "r"(b.z), "r"(b.w)
-      : "memory");
-#else
-  st_cs_u32x4(ptr, a);
-  st_cs_u32x4(ptr + 1, b);
-#endif
 }
 
 __device__ __forceinline__ void st_mc_l1na_u32x8(uint4* ptr, const uint4& a, const uint4& b) {
@@ -2083,8 +2120,9 @@ lamport_all_gather_ring_kernel(LamportParams p) {
 template <int kWorldSize, typename IdxT>
 void launch_ag_gather_idx(const LamportParams& p, cudaStream_t stream) {
   const uint32_t data_blocks = (p.chunk_packs + kAgDirectThreads - 1u) / kAgDirectThreads;
-  // Use at least kLargeCtas (96) CTAs so clearing a prior large Direct stage runs at full HBM BW.
-  const uint32_t blocks = (data_blocks > kLargeCtas) ? data_blocks : kLargeCtas;
+  const uint32_t min_clear =
+      min_direct_clear_blocks(p.stage_packs, kAgDirectThreads, kMinDirectClearCtas);
+  const uint32_t blocks = (data_blocks > min_clear) ? data_blocks : min_clear;
   cudaLaunchAttribute attr{};
   cudaLaunchConfig_t cfg = make_pdl_launch_cfg(blocks, kAgDirectThreads, stream, &attr);
   cudaError_t err =
@@ -2097,7 +2135,10 @@ void launch_ag_gather_idx(const LamportParams& p, cudaStream_t stream) {
 
 template <int kWorldSize, typename IdxT>
 void launch_ag_direct_t(const LamportParams& p, cudaStream_t stream) {
-  const uint32_t blocks = (p.chunk_packs + kAgDirectThreads - 1u) / kAgDirectThreads;
+  const uint32_t data_blocks = (p.chunk_packs + kAgDirectThreads - 1u) / kAgDirectThreads;
+  const uint32_t min_clear =
+      min_direct_clear_blocks(p.stage_packs, kAgDirectThreads, kMinDirectClearCtas);
+  const uint32_t blocks = (data_blocks > min_clear) ? data_blocks : min_clear;
   cudaLaunchAttribute attr{};
   cudaLaunchConfig_t cfg = make_pdl_launch_cfg(blocks, kAgDirectThreads, stream, &attr);
   cudaError_t err =
@@ -2820,7 +2861,13 @@ lamport_reduce_scatter_large_kernel(LamportParams p) {
 
 template <int kWorldSize>
 void launch_rs_direct(const LamportParams& p, cudaStream_t stream) {
-  const uint32_t blocks_per_rank = (p.chunk_packs + kRsDirectThreads - 1u) / kRsDirectThreads;
+  const uint32_t data_blocks_per_rank = (p.chunk_packs + kRsDirectThreads - 1u) / kRsDirectThreads;
+  const uint32_t min_clear_per_rank = min_direct_clear_blocks(
+      p.stage_packs,
+      kRsDirectThreads * static_cast<uint32_t>(kWorldSize),
+      kMinDirectClearCtas / static_cast<uint32_t>(kWorldSize));
+  const uint32_t blocks_per_rank =
+      (data_blocks_per_rank > min_clear_per_rank) ? data_blocks_per_rank : min_clear_per_rank;
   const uint32_t blocks = blocks_per_rank * static_cast<uint32_t>(kWorldSize);
   cudaLaunchAttribute attr{};
   cudaLaunchConfig_t cfg = make_pdl_launch_cfg(blocks, kRsDirectThreads, stream, &attr);

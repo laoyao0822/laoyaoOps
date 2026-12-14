@@ -606,6 +606,48 @@ def _run_distributed_tests() -> None:
                 f"interop mxfp8->gemm_rs mismatch mc={use_mc}"
             )
 
+            # 5b. Alternating Large-Direct (~6 MiB) -> Tiny-Direct (192 B) on shared 64 MiB buffer (Eager)
+            p_big_dir = max(1, 864 // world_size)  # ~6.1 MiB packed (< 64 MiB Direct)
+            gen_da = torch.Generator(device=dev)
+            gen_da.manual_seed(14500)
+            perm_tiny = torch.randperm(world_size, generator=gen_da, device=dev, dtype=torch.int32)
+            loc_tiny = perm_tiny[rank : rank + 1].contiguous()
+            pm_t, pg_t = mxfp8_swizzled_scale_shape(world_size, 192)
+            for it in range(12):
+                xq_bd, xsf_bd = _make_mxfp8_inputs(p_big_dir, 7168, rank, 14600 + it * 17, dev)
+                xq_td, xsf_td = _make_mxfp8_inputs(1, 192, rank, 14700 + it * 19, dev)
+                sw = (it % 2) == 0
+                gq_b, gsf_b = lamport_all_gather_mxfp8(xq_bd, xsf_bd, buf, swizzled=sw)
+                out_sf_t = torch.full(
+                    (pm_t, pg_t) if sw else (world_size, 192 // 32), 0xAB, dtype=torch.uint8, device=dev
+                )
+                use_loc = (it % 3) == 2
+                gq_t, gsf_t = lamport_all_gather_mxfp8(
+                    xq_td,
+                    xsf_td,
+                    buf,
+                    swizzled=sw,
+                    out_sf=out_sf_t,
+                    dst_row_indices=loc_tiny if use_loc else None,
+                )
+                if it in (0, 5, 8, 11):
+                    rq_b, rsf_b = _ref_ag_mxfp8(xq_bd, xsf_bd, world_size, swizzled=sw)
+                    _assert_mxfp8_exact(
+                        gq_b, gsf_b, rq_b, rsf_b, f"alt_dir6M->192B big mc={use_mc} sw={sw} it={it}"
+                    )
+                    rq_t, rsf_t = _ref_ag_mxfp8(
+                        xq_td,
+                        xsf_td,
+                        world_size,
+                        swizzled=sw,
+                        dst_row_indices=loc_tiny if use_loc else None,
+                        is_local_idx=use_loc,
+                    )
+                    _assert_mxfp8_exact(
+                        gq_t, gsf_t, rq_t, rsf_t,
+                        f"alt_dir6M->192B tiny mc={use_mc} sw={sw} loc={use_loc} it={it}",
+                    )
+
             del buf
             torch.cuda.synchronize(dev)
             dist.barrier(group=group)
@@ -631,6 +673,15 @@ def _run_distributed_tests() -> None:
                 )
                 _assert_mxfp8_exact(got_ql, got_sfl, ref_ql, ref_sfl, f"tiny_stage local sw={sw} ({p_mc},{k_mc})")
         del small_buf
+
+        # 6b. Odd stage_packs (stage_bytes=4112 -> stage 1 is 16B-aligned, not 32B-aligned)
+        odd_buf = create_lamport_comm_buffer(group, stage_bytes=4112, device=dev, use_multicast=True)
+        for it in range(6):
+            xq_o, xsf_o = _make_mxfp8_inputs(2, 160, rank, 16500 + it * 11, dev)
+            rq_o, rsf_o = _ref_ag_mxfp8(xq_o, xsf_o, world_size, swizzled=(it % 2 == 0))
+            gq_o, gsf_o = lamport_all_gather_mxfp8(xq_o, xsf_o, odd_buf, swizzled=(it % 2 == 0))
+            _assert_mxfp8_exact(gq_o, gsf_o, rq_o, rsf_o, f"odd_stage it={it}")
+        del odd_buf
         torch.cuda.synchronize(dev)
         dist.barrier(group=group)
 
@@ -718,6 +769,69 @@ def _run_distributed_tests() -> None:
                     xq_big_cg, xsf_big_cg, world_size, swizzled=True, dst_row_indices=idx_big_loc_cg, is_local_idx=True
                 )
                 _assert_mxfp8_exact(oq_big_sc, osf_big_sc, rq, rsf, f"CG big local scatter it={it}")
+
+        # 7b. CUDA Graph capture + 20 replays alternating Large-Direct (~6 MiB) -> Tiny-Direct (192 B)
+        p_d6m = max(1, 864 // world_size)
+        xq_d6m, xsf_d6m = _make_mxfp8_inputs(p_d6m, k_cg, rank, 51000, dev)
+        xq_t192, xsf_t192 = _make_mxfp8_inputs(1, 192, rank, 52000, dev)
+        pm_d6m, pg_d6m = mxfp8_swizzled_scale_shape(world_size * p_d6m, k_cg)
+        pm_t192, pg_t192 = mxfp8_swizzled_scale_shape(world_size, 192)
+        oq_d6m = torch.empty((world_size * p_d6m, k_cg), dtype=torch.float8_e4m3fn, device=dev)
+        osf_d6m = torch.empty((pm_d6m, pg_d6m), dtype=torch.uint8, device=dev)
+        oq_t192 = torch.empty((world_size, 192), dtype=torch.float8_e4m3fn, device=dev)
+        osf_t192 = torch.empty((pm_t192, pg_t192), dtype=torch.uint8, device=dev)
+        oq_t192_sc = torch.empty_like(oq_t192)
+        osf_t192_sc = torch.empty_like(osf_t192)
+        idx_t192_loc = torch.tensor([world_size - 1 - rank], dtype=torch.int32, device=dev)
+
+        lamport_all_gather_mxfp8(xq_d6m, xsf_d6m, cg_buf, swizzled=True, out_q=oq_d6m, out_sf=osf_d6m)
+        lamport_all_gather_mxfp8(xq_t192, xsf_t192, cg_buf, swizzled=True, out_q=oq_t192, out_sf=osf_t192)
+        lamport_all_gather_mxfp8(xq_d6m, xsf_d6m, cg_buf, swizzled=True, out_q=oq_d6m, out_sf=osf_d6m)
+        lamport_all_gather_mxfp8(
+            xq_t192, xsf_t192, cg_buf, swizzled=True, out_q=oq_t192_sc, out_sf=osf_t192_sc, dst_row_indices=idx_t192_loc
+        )
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+
+        g_dir_alt = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_dir_alt):
+            lamport_all_gather_mxfp8(xq_d6m, xsf_d6m, cg_buf, swizzled=True, out_q=oq_d6m, out_sf=osf_d6m)
+            lamport_all_gather_mxfp8(xq_t192, xsf_t192, cg_buf, swizzled=True, out_q=oq_t192, out_sf=osf_t192)
+            lamport_all_gather_mxfp8(xq_d6m, xsf_d6m, cg_buf, swizzled=True, out_q=oq_d6m, out_sf=osf_d6m)
+            lamport_all_gather_mxfp8(
+                xq_t192,
+                xsf_t192,
+                cg_buf,
+                swizzled=True,
+                out_q=oq_t192_sc,
+                out_sf=osf_t192_sc,
+                dst_row_indices=idx_t192_loc,
+            )
+
+        for it in range(20):
+            nq_d6m, nsf_d6m = _make_mxfp8_inputs(p_d6m, k_cg, rank, 53000 + it * 13, dev)
+            nq_t192, nsf_t192 = _make_mxfp8_inputs(1, 192, rank, 54000 + it * 17, dev)
+            xq_d6m.copy_(nq_d6m)
+            xsf_d6m.copy_(nsf_d6m)
+            xq_t192.copy_(nq_t192)
+            xsf_t192.copy_(nsf_t192)
+            gen_da = torch.Generator(device=dev)
+            gen_da.manual_seed(55000 + it)
+            p_da = torch.randperm(world_size, generator=gen_da, device=dev, dtype=torch.int32)
+            idx_t192_loc.copy_(p_da[rank : rank + 1])
+            osf_d6m.fill_(0xAB)
+            osf_t192.fill_(0xAB)
+            osf_t192_sc.fill_(0xAB)
+            g_dir_alt.replay()
+            if it in (0, 10, 19):
+                rq, rsf = _ref_ag_mxfp8(xq_d6m, xsf_d6m, world_size, swizzled=True)
+                _assert_mxfp8_exact(oq_d6m, osf_d6m, rq, rsf, f"CG dir6M->192B big it={it}")
+                rq, rsf = _ref_ag_mxfp8(xq_t192, xsf_t192, world_size, swizzled=True)
+                _assert_mxfp8_exact(oq_t192, osf_t192, rq, rsf, f"CG dir6M->192B tiny contig it={it}")
+                rq, rsf = _ref_ag_mxfp8(
+                    xq_t192, xsf_t192, world_size, swizzled=True, dst_row_indices=idx_t192_loc, is_local_idx=True
+                )
+                _assert_mxfp8_exact(oq_t192_sc, osf_t192_sc, rq, rsf, f"CG dir6M->192B tiny local scatter it={it}")
 
         # 8. Path A: 1-Pass Direct Symmetric Output Hardware Multicast (`out_q_mc_ptr` + `out_sf_mc_ptr`)
         #    Tests num_stages=2 & 3, swizzled=True/False, 0xAB padding zeroing, 256-bit 128-row

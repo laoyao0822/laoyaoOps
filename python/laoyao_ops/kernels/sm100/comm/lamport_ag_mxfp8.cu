@@ -23,8 +23,9 @@
 //      scales in `[0, 254]`, including `-0.0` FP8 and `[0, 0, 0, 128]` scales, while
 //      sharing the exact `0x80000000u` buffer sentinel with BF16 Lamport collectives).
 //      Uses `multimem.st` when `mc_base != 0`, direct register write for own shard,
-//      ready-first out-of-order polling, `st.cs` prev1 clear, hidden swizzle padding
-//      row zeroing, `red.async.release.global.gpu`, and early Blackwell PDL trigger.
+//      ready-first out-of-order polling, 256-bit non-polluting prev1 clear with
+//      CUDA-Graph-safe minimum CTA floor, hidden swizzle padding row zeroing,
+//      `red.async.release.global.gpu`, and early Blackwell PDL trigger.
 //   2. Single-Launch CTA-Major Large-Payload Path (`total_packed_bytes > stage_bytes`
 //      with `stage_bytes >= 1 MiB`; 96 CTAs):
 //      Planar-per-slot staging (`Q` bytes followed immediately by `SF` bytes, 32B aligned)
@@ -64,6 +65,9 @@ constexpr uint32_t kMaxWorldSize = 8u;
 
 // Must match api/comm.py & lamport_comm.cu buffer layout:
 constexpr uint32_t kLargeCtas = 96u;
+// CUDA-Graph-safe minimum CTA floor for Direct-path dirty-stage clearing (host cannot read
+// GPU-resident `epochs[2..4]`; capped by stage capacity for dedicated tiny buffers).
+constexpr uint32_t kMinDirectClearCtas = 64u;
 constexpr uint32_t kLargeFlagsPerCta = 24u;
 constexpr uint32_t kFlagStrideU32 = 32u;
 constexpr uint64_t kLargeFlagBytes =
@@ -366,7 +370,7 @@ __device__ __forceinline__ uint4 ld_l2_u32x4(const uint4* ptr) {
 __device__ __forceinline__ void st_cs_u32x8(uint4* ptr, const uint4& a, const uint4& b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   asm volatile(
-      "st.global.L1::no_allocate.L2::evict_first.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+      "st.global.L1::no_allocate.L2::evict_first.v8.u32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
       :
       : "l"(ptr), "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y), "r"(b.z), "r"(b.w)
       : "memory");
@@ -522,15 +526,36 @@ __device__ __forceinline__ void clear_mc_async_active(const Mxfp8AgParams& p) {
 __device__ __forceinline__ void clear_stage_sentinel_strided(
     uint4* dst, uint32_t packs, uint32_t tid, uint32_t stride) {
   const uint4 sentinel = make_uint4(kSentinelU32, kSentinelU32, kSentinelU32, kSentinelU32);
-  uint32_t idx = tid;
-  for (; idx + stride * 3u < packs; idx += stride * 4u) {
-    st_cs_u32x4(dst + idx, sentinel);
-    st_cs_u32x4(dst + idx + stride, sentinel);
-    st_cs_u32x4(dst + idx + stride * 2u, sentinel);
-    st_cs_u32x4(dst + idx + stride * 3u, sentinel);
-  }
-  for (; idx < packs; idx += stride) {
-    st_cs_u32x4(dst + idx, sentinel);
+  const uint64_t stride64 = static_cast<uint64_t>(stride);
+  if ((reinterpret_cast<uintptr_t>(dst) & 31u) == 0u) {
+    const uint32_t n_v8 = packs >> 1;
+    const uint64_t step = stride64 << 1;
+    uint4* ptr = dst + (static_cast<uint64_t>(tid) << 1);
+    uint4* const end = dst + (static_cast<uint64_t>(n_v8) << 1);
+    uint4* const end4 = (static_cast<uint64_t>(n_v8) > stride64 * 3ull) ? (end - step * 3ull) : dst;
+    for (; ptr < end4; ptr += step * 4ull) {
+      st_cs_u32x8(ptr, sentinel, sentinel);
+      st_cs_u32x8(ptr + step, sentinel, sentinel);
+      st_cs_u32x8(ptr + step * 2ull, sentinel, sentinel);
+      st_cs_u32x8(ptr + step * 3ull, sentinel, sentinel);
+    }
+    for (; ptr < end; ptr += step) {
+      st_cs_u32x8(ptr, sentinel, sentinel);
+    }
+    if ((packs & 1u) != 0u && tid == 0u) {
+      st_cs_u32x4(dst + (packs - 1u), sentinel);
+    }
+  } else {
+    uint64_t idx = tid;
+    for (; idx + stride64 * 3ull < packs; idx += stride64 * 4ull) {
+      st_cs_u32x4(dst + idx, sentinel);
+      st_cs_u32x4(dst + idx + stride64, sentinel);
+      st_cs_u32x4(dst + idx + stride64 * 2ull, sentinel);
+      st_cs_u32x4(dst + idx + stride64 * 3ull, sentinel);
+    }
+    for (; idx < packs; idx += stride64) {
+      st_cs_u32x4(dst + idx, sentinel);
+    }
   }
 }
 
@@ -2728,6 +2753,15 @@ lamport_ag_mxfp8_ring_kernel(Mxfp8AgParams p) {
 // Host Launchers, Validation & TVM-FFI Entrypoint
 // ---------------------------------------------------------------------------
 
+inline uint32_t min_direct_clear_blocks(
+    uint64_t stage_packs, uint32_t unit_threads, uint32_t max_ctas) {
+  const uint64_t stride_packs = static_cast<uint64_t>(unit_threads) * 2ull;
+  const uint64_t stage_blocks = (stage_packs + stride_packs - 1ull) / stride_packs;
+  const uint64_t capped =
+      (stage_blocks < static_cast<uint64_t>(max_ctas)) ? stage_blocks : static_cast<uint64_t>(max_ctas);
+  return static_cast<uint32_t>(capped > 1ull ? capped : 1ull);
+}
+
 inline cudaLaunchConfig_t make_pdl_launch_cfg(
     uint32_t grid_ctas,
     uint32_t block_threads,
@@ -2758,7 +2792,9 @@ inline uint64_t tensor_nbytes(const tvm::ffi::TensorView& t) {
 template <int kWorldSize, typename IdxT>
 void launch_gather_idx_direct(const Mxfp8AgParams& p, cudaStream_t stream) {
   const uint32_t data_blocks = (p.chunk_rows + kDirectThreads - 1u) / kDirectThreads;
-  const uint32_t blocks = (data_blocks > kLargeCtas) ? data_blocks : kLargeCtas;
+  const uint32_t min_clear =
+      min_direct_clear_blocks(p.stage_packs, kDirectThreads, kMinDirectClearCtas);
+  const uint32_t blocks = (data_blocks > min_clear) ? data_blocks : min_clear;
   cudaLaunchAttribute attr{};
   cudaLaunchConfig_t cfg = make_pdl_launch_cfg(blocks, kDirectThreads, stream, &attr);
   cudaError_t err =
@@ -2773,7 +2809,10 @@ void launch_gather_idx_direct(const Mxfp8AgParams& p, cudaStream_t stream) {
 template <int kWorldSize, int kIdxMode, typename IdxT>
 void launch_direct_t(const Mxfp8AgParams& p, cudaStream_t stream) {
   const uint32_t total_packs = p.chunk_q_packs + p.chunk_sf_packs;
-  const uint32_t blocks = (total_packs + kDirectThreads - 1u) / kDirectThreads;
+  const uint32_t data_blocks = (total_packs + kDirectThreads - 1u) / kDirectThreads;
+  const uint32_t min_clear =
+      min_direct_clear_blocks(p.stage_packs, kDirectThreads, kMinDirectClearCtas);
+  const uint32_t blocks = (data_blocks > min_clear) ? data_blocks : min_clear;
   cudaLaunchAttribute attr{};
   cudaLaunchConfig_t cfg = make_pdl_launch_cfg(blocks, kDirectThreads, stream, &attr);
   cudaError_t err =
