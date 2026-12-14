@@ -37,7 +37,9 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     from laoyao_ops.kernels.sm100.basic.topk_topp_mask import get_topk_topp_mask_aot_specs
     from laoyao_ops.kernels.sm100.comm import (
         get_gemm_rs_aot_specs,
+        get_lamport_ag_mxfp8_aot_specs,
         get_lamport_comm_aot_specs,
+        get_mxfp8_gemm_rs_aot_specs,
     )
     from laoyao_ops.kernels.sm100.full_attn import (
         get_paged_gqa_aot_specs,
@@ -126,7 +128,9 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_topk_topp_mask_aot_specs())
     specs.extend(get_skinny_bf16_gemm_aot_specs())
     specs.extend(get_lamport_comm_aot_specs())
+    specs.extend(get_lamport_ag_mxfp8_aot_specs())
     specs.extend(get_gemm_rs_aot_specs())
+    specs.extend(get_mxfp8_gemm_rs_aot_specs())
     specs.extend(get_paged_gqa_aot_specs())
     specs.extend(get_paged_kv_cache_aot_specs())
     specs.extend(get_hisparse_aot_specs())

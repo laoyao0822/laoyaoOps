@@ -27,6 +27,8 @@ from laoyao_ops.api._gated_mxfp8 import (
     mla_output_gate_mxfp8_quant,
 )
 from laoyao_ops.api._gemm_rs import gemm_reduce_scatter
+from laoyao_ops.api._lamport_mxfp8 import lamport_all_gather_mxfp8
+from laoyao_ops.api._mxfp8_gemm_rs import mxfp8_gemm_reduce_scatter
 from laoyao_ops.api._rmsnorm_mxfp8 import (
     fused_add_rmsnorm_mxfp8_quant,
     rmsnorm_mxfp8_quant,
@@ -157,6 +159,7 @@ __all__ = [
     "kda_recoverssm_verify",
     "kda_state_copy",
     "lamport_all_gather",
+    "lamport_all_gather_mxfp8",
     "lamport_reduce_scatter",
     "layernorm_fp32",
     "merge_attn_states",
@@ -176,6 +179,7 @@ __all__ = [
     "mxfp4_moe_decode",
     "mxfp4_moe_prefill",
     "mxfp4_quant",
+    "mxfp8_gemm_reduce_scatter",
     "mxfp8_quant",
     "mxfp8_swizzled_scale_shape",
     "pack_fp32_router_weight_bf16x2",
