@@ -31,10 +31,15 @@ from laoyao_ops import (
 
 
 def _dummy_buf(
-    dev: torch.device, world_size: int = 8, stage_bytes: int = 64 * 1024
+    dev: torch.device,
+    world_size: int = 8,
+    stage_bytes: int = 64 * 1024,
+    *,
+    num_stages: int = 3,
+    mc_base: int = 0,
 ) -> LamportCommBuffer:
     raw = torch.zeros(
-        (3 * stage_bytes + 96 * 24 * 128 + 16384 * 4 + 256,), dtype=torch.uint8, device=dev
+        (num_stages * stage_bytes + 96 * 24 * 128 + 16384 * 4 + 256,), dtype=torch.uint8, device=dev
     )
     base = (raw.data_ptr() + 255) & ~255
     return LamportCommBuffer(
@@ -43,10 +48,11 @@ def _dummy_buf(
         stage_bytes=stage_bytes,
         device=dev,
         peer_ptrs_cpu=torch.tensor([base] * world_size, dtype=torch.int64, device="cpu"),
-        mc_base=0,
+        mc_base=mc_base,
         epochs=torch.zeros((7,), dtype=torch.int32, device=dev),
         _raw_symm=raw,
         _symm_hdl=None,
+        num_stages=num_stages,
     )
 
 
@@ -132,6 +138,11 @@ def test_gemm_rs_fail_fast_contracts() -> None:
     for bad_ctas in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="max_ctas"):
             gemm_reduce_scatter(a_ok, b_ok, buf, max_ctas=bad_ctas)  # type: ignore[arg-type]
+
+    # num_stages=2 without mc_base must fail fast
+    bad_2s_buf = _dummy_buf(dev, world_size=8, stage_bytes=1024 * 1024, num_stages=2, mc_base=0)
+    with pytest.raises(ValueError, match="mc_base != 0"):
+        gemm_reduce_scatter(a_ok, b_ok, bad_2s_buf)
 
     # Empty P=0 early return (verifies AOT bundle presence)
     empty_a = torch.empty((0, 64), dtype=torch.bfloat16, device=dev)
@@ -473,6 +484,64 @@ def _run_distributed_tests() -> None:
                 _assert_gemm_rs_close(out128_cg, ref128_e, ref128_s, f"CG_mix Direct128 it={it}")
                 _assert_ag_exact(out_ag_cg, _ref_ag(x_ag_cg, world_size), f"CG_mix AG it={it}")
                 _assert_rs_parity(out_rs_cg, _ref_rs(x_rs_cg, world_size), f"CG_mix RS it={it}")
+
+        # 7. num_stages=2 MC-only LamportCommBuffer (`stage_bytes=32 MiB`, saves 1/3 symm memory)
+        if buf.use_multicast:
+            if rank == 0:
+                print(f"[W={world_size}] 7/7 num_stages=2 MC-only buffer (eager + CUDA Graph) ...", flush=True)
+            with pytest.raises(ValueError, match="use_multicast=True"):
+                create_lamport_comm_buffer(
+                    group, stage_bytes=32 * 1024 * 1024, device=dev, use_multicast=False, num_stages=2
+                )
+            buf_2s = create_lamport_comm_buffer(
+                group, stage_bytes=32 * 1024 * 1024, device=dev, use_multicast=True, num_stages=2
+            )
+            assert buf_2s.num_stages == 2 and buf_2s.total_bytes == 2 * 32 * 1024 * 1024
+            with pytest.raises(ValueError, match="num_stages == 3"):
+                lamport_all_gather(x_ag_cg, buf_2s)
+            with pytest.raises(ValueError, match="num_stages == 3"):
+                lamport_reduce_scatter(x_rs_cg, buf_2s)
+
+            # Eager across P in {6, 48, 192, 288, 1024, 4096} (P=6 exercises M<=64 -> 1-SM MC single!)
+            b_2s = torch.randn((7168, 1536), dtype=torch.bfloat16, device=dev)
+            for p_2s in (6, 48, 192, 288, 1024, 4096):
+                torch.manual_seed(15000 + rank * 19 + p_2s)
+                a_2s = (
+                    torch.randn((world_size * p_2s, 1536), dtype=torch.bfloat16, device=dev)
+                    * (1.0 / (1536**0.5))
+                )
+                ref_e, ref_s = _ref_gemm_rs_fp32(a_2s, b_2s, rank, world_size)
+                out_2s = gemm_reduce_scatter(a_2s, b_2s, buf_2s)
+                _assert_gemm_rs_close(out_2s, ref_e, ref_s, f"2stage eager P={p_2s}")
+
+            # CUDA Graph capture + 10 replays on num_stages=2 (P=6, P=288, P=1024)
+            cg_ps = (6, 288, 1024)
+            cg_as = [
+                torch.randn((world_size * p_c, 1536), dtype=torch.bfloat16, device=dev)
+                * (1.0 / (1536**0.5))
+                for p_c in cg_ps
+            ]
+            cg_outs = [torch.empty((p_c, 7168), dtype=torch.bfloat16, device=dev) for p_c in cg_ps]
+            for a_c, o_c in zip(cg_as, cg_outs):
+                gemm_reduce_scatter(a_c, b_2s, buf_2s, out=o_c)
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+
+            g_2s = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_2s):
+                for a_c, o_c in zip(cg_as, cg_outs):
+                    gemm_reduce_scatter(a_c, b_2s, buf_2s, out=o_c)
+
+            for it in range(10):
+                torch.manual_seed(16000 + it * 11 + rank)
+                for a_c in cg_as:
+                    a_c.copy_(torch.randn_like(a_c) * (1.0 / (1536**0.5)))
+                g_2s.replay()
+                if it in (0, 5, 9):
+                    for p_c, a_c, o_c in zip(cg_ps, cg_as, cg_outs):
+                        ref_e, ref_s = _ref_gemm_rs_fp32(a_c, b_2s, rank, world_size)
+                        _assert_gemm_rs_close(o_c, ref_e, ref_s, f"2stage CG P={p_c} it={it}")
+            del buf_2s
 
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)

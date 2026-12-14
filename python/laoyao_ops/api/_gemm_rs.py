@@ -48,9 +48,12 @@ def _get_local_state(comm_buf: LamportCommBuffer) -> torch.Tensor:
     return state
 
 
-def _check_bf16_2d(op_name: str, name: str, t: object, dev: torch.device) -> torch.Tensor:
-    if not isinstance(t, torch.Tensor) or not t.is_cuda or t.dtype != torch.bfloat16:
-        raise ValueError(f"{op_name}: {name} must be a CUDA bfloat16 tensor")
+def _check_2d_tensor(
+    op_name: str, name: str, t: object, expected_dtype: torch.dtype, dev: torch.device
+) -> torch.Tensor:
+    if not isinstance(t, torch.Tensor) or not t.is_cuda or t.dtype != expected_dtype:
+        dtype_name = str(expected_dtype).removeprefix("torch.")
+        raise ValueError(f"{op_name}: {name} must be a CUDA {dtype_name} tensor")
     if t.device != dev:
         raise ValueError(f"{op_name}: {name} device {t.device} != comm_buf.device {dev}")
     if t.ndim != 2 or not t.is_contiguous():
@@ -95,6 +98,12 @@ def gemm_reduce_scatter(
     op_name = "gemm_reduce_scatter"
     if not isinstance(comm_buf, LamportCommBuffer):
         raise ValueError(f"{op_name}: comm_buf must be a LamportCommBuffer")
+    if comm_buf.num_stages not in (2, 3):
+        raise ValueError(f"{op_name}: unsupported comm_buf.num_stages={comm_buf.num_stages}")
+    if comm_buf.num_stages == 2 and comm_buf.mc_base == 0:
+        raise ValueError(
+            f"{op_name}: comm_buf with num_stages=2 (MC-only mode) requires mc_base != 0"
+        )
     if max_ctas is not None:
         if isinstance(max_ctas, bool) or not isinstance(max_ctas, int) or max_ctas < 1:
             raise ValueError(f"{op_name}: max_ctas must be a positive int, got {max_ctas!r}")
@@ -102,8 +111,8 @@ def gemm_reduce_scatter(
     dev = comm_buf.device
     world_size = comm_buf.world_size
 
-    a = _check_bf16_2d(op_name, "a", a, dev)
-    b = _check_bf16_2d(op_name, "b", b, dev)
+    a = _check_2d_tensor(op_name, "a", a, torch.bfloat16, dev)
+    b = _check_2d_tensor(op_name, "b", b, torch.bfloat16, dev)
 
     m_total, k = a.shape
     n, kb = b.shape
@@ -127,7 +136,7 @@ def gemm_reduce_scatter(
     if out is None:
         out_buf = torch.empty(out_shape, dtype=torch.bfloat16, device=dev)
     else:
-        out_buf = _check_bf16_2d(op_name, "out", out, dev)
+        out_buf = _check_2d_tensor(op_name, "out", out, torch.bfloat16, dev)
         if tuple(out_buf.shape) != out_shape:
             raise ValueError(
                 f"{op_name}: out must be shape {out_shape}, got {tuple(out_buf.shape)}"
@@ -162,5 +171,6 @@ def gemm_reduce_scatter(
         world_size,
         comm_buf.stage_bytes,
         0 if max_ctas is None else max_ctas,
+        comm_buf.num_stages,
     )
     return out_buf

@@ -30,8 +30,15 @@ from laoyao_ops import (
 )
 
 
-def _dummy_buf(dev: torch.device, world_size: int = 8, stage_bytes: int = 64 * 1024) -> LamportCommBuffer:
-    raw = torch.zeros((3 * stage_bytes + 96 * 24 * 128 + 256,), dtype=torch.uint8, device=dev)
+def _dummy_buf(
+    dev: torch.device,
+    world_size: int = 8,
+    stage_bytes: int = 64 * 1024,
+    *,
+    num_stages: int = 3,
+    mc_base: int = 0,
+) -> LamportCommBuffer:
+    raw = torch.zeros((num_stages * stage_bytes + 96 * 24 * 128 + 16384 * 4 + 256,), dtype=torch.uint8, device=dev)
     base = (raw.data_ptr() + 255) & ~255
     return LamportCommBuffer(
         rank=0,
@@ -39,10 +46,11 @@ def _dummy_buf(dev: torch.device, world_size: int = 8, stage_bytes: int = 64 * 1
         stage_bytes=stage_bytes,
         device=dev,
         peer_ptrs_cpu=torch.tensor([base] * world_size, dtype=torch.int64, device="cpu"),
-        mc_base=0,
+        mc_base=mc_base,
         epochs=torch.zeros((7,), dtype=torch.int32, device=dev),
         _raw_symm=raw,
         _symm_hdl=None,
+        num_stages=num_stages,
     )
 
 
@@ -86,6 +94,11 @@ def test_lamport_comm_fail_fast_contracts() -> None:
             create_lamport_comm_buffer(fake_group, stage_bytes=136)  # not div by 16
         with pytest.raises(ValueError, match="CUDA device"):
             create_lamport_comm_buffer(fake_group, device=torch.device("cpu"))  # type: ignore[arg-type]
+        for bad_ns in (0, 1, 4, True):
+            with pytest.raises(ValueError, match="num_stages"):
+                create_lamport_comm_buffer(fake_group, num_stages=bad_ns)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="use_multicast=True"):
+            create_lamport_comm_buffer(fake_group, use_multicast=False, num_stages=2)  # type: ignore[arg-type]
 
     # Non-CUDA / unsupported dtype / non-contiguous / unaligned nbytes / unaligned ptr
     with pytest.raises(ValueError, match="CUDA"):
@@ -158,6 +171,30 @@ def test_lamport_comm_fail_fast_contracts() -> None:
                 dst_row_indices=torch.empty(idx_sh, dtype=idx_dt, device=dev),
             )
             assert empty_sc.shape == (0, 64) and empty_sc.dtype == torch.bfloat16
+
+    # num_stages=2 & out_mc_ptr fail-fast contracts
+    buf_2s = _dummy_buf(dev, world_size=8, num_stages=2, mc_base=0x10000)
+    assert buf_2s.total_bytes == 2 * buf_2s.stage_bytes
+    with pytest.raises(ValueError, match="num_stages == 3"):
+        lamport_all_gather(x_ag, buf_2s)
+    with pytest.raises(ValueError, match="num_stages == 3"):
+        lamport_reduce_scatter(big, buf_2s)
+    out_mc_t = torch.empty((32, 16), dtype=torch.bfloat16, device=dev)
+    for bad_ptr in (0, -16, True, 0x10004):
+        with pytest.raises(ValueError, match="out_mc_ptr"):
+            lamport_all_gather(x_ag, buf_2s, out=out_mc_t, out_mc_ptr=bad_ptr)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="out must be provided"):
+        lamport_all_gather(x_ag, buf_2s, out_mc_ptr=0x20000)
+    with pytest.raises(ValueError, match="mc_base != 0"):
+        lamport_all_gather(x_ag, buf, out=out_mc_t, out_mc_ptr=0x20000)
+    empty_mc_out = torch.empty((0, 64), dtype=torch.bfloat16, device=dev)
+    empty_mc = lamport_all_gather(
+        torch.empty((0, 64), dtype=torch.bfloat16, device=dev),
+        buf_2s,
+        out=empty_mc_out,
+        out_mc_ptr=0x20000,
+    )
+    assert empty_mc.shape == (0, 64) and empty_mc.data_ptr() == empty_mc_out.data_ptr()
 
 
 # ---------------------------------------------------------------------------
@@ -740,6 +777,154 @@ def _run_distributed_tests() -> None:
         _assert_rs_parity(
             out_rs_c, _ref_reduce_scatter_fp32(x_rs_in, rank, world_size), "dual-stream RS"
         )
+
+        # 7. Path A: Direct Symmetric Output Hardware Multicast (`out_mc_ptr != 0`)
+        #    Tests contiguous, global [W*M], local [M] (int32/int64), -0.0 bitwise exactness,
+        #    ping-pong 2-slot symmetric output, CUDA Graph capture/replay, num_stages=2 & 3,
+        #    and interleaving with Direct/Large AG/RS & gemm_reduce_scatter!
+        if cg_buf.use_multicast:
+            import torch.distributed._symmetric_memory as symm_mem
+            from laoyao_ops import gemm_reduce_scatter
+
+            buf_2s = create_lamport_comm_buffer(
+                group, stage_bytes=32 * 1024 * 1024, device=dev, use_multicast=True, num_stages=2
+            )
+            assert buf_2s.num_stages == 2 and buf_2s.total_bytes == 2 * 32 * 1024 * 1024
+            with pytest.raises(ValueError, match="num_stages == 3"):
+                lamport_all_gather(x_ag_in, buf_2s)
+            with pytest.raises(ValueError, match="num_stages == 3"):
+                lamport_reduce_scatter(x_rs_in, buf_2s)
+
+            max_m_mc = 8192 // world_size  # 1024 for W=8, 4096 for W=2
+            max_elems_mc = world_size * max_m_mc * 7168
+            symm_o0 = symm_mem.empty((max_elems_mc,), dtype=torch.bfloat16, device=dev)
+            hdl_o0 = symm_mem.rendezvous(symm_o0, group=group)
+            symm_o1 = symm_mem.empty((max_elems_mc,), dtype=torch.bfloat16, device=dev)
+            hdl_o1 = symm_mem.rendezvous(symm_o1, group=group)
+            mc_p0 = int(hdl_o0.multicast_ptr)
+            mc_p1 = int(hdl_o1.multicast_ptr)
+            assert mc_p0 != 0 and mc_p1 != 0
+
+            # Shapes: tiny M=3, odd row_packs (144B = 9 packs), 3D, medium, large
+            for use_buf, tag_b in ((buf_2s, "2s"), (cg_buf, "3s")):
+                for shape in ((3, 64), (32, 72), (8, 4, 128), (64, 7168), (max_m_mc, 7168)):
+                    m_mc = shape[0]
+                    torch.manual_seed(14000 + rank * 23 + m_mc)
+                    x_mc = torch.randn(shape, dtype=torch.bfloat16, device=dev)
+                    out_sh = (world_size * m_mc, *shape[1:])
+                    ne = x_mc.numel() * world_size
+                    o0_v = symm_o0[:ne].view(out_sh)
+                    o1_v = symm_o1[:ne].view(out_sh)
+
+                    ref_c = _ref_all_gather(x_mc, world_size)
+                    ret0 = lamport_all_gather(x_mc, use_buf, out=o0_v, out_mc_ptr=mc_p0)
+                    assert ret0.data_ptr() == o0_v.data_ptr()
+                    assert torch.equal(o0_v.view(torch.int16), ref_c.view(torch.int16)), (
+                        f"DirectMC contig {tag_b} {shape}"
+                    )
+
+                    zz32 = _make_zigzag_pcp_perm(m_mc, world_size, dev, torch.int32)
+                    lamport_all_gather(x_mc, use_buf, out=o1_v, dst_row_indices=zz32, out_mc_ptr=mc_p1)
+                    assert torch.equal(
+                        o1_v.view(torch.int16),
+                        _ref_scatter_ag(x_mc, zz32, world_size, is_local=False).view(torch.int16),
+                    ), f"DirectMC global i32 {tag_b} {shape}"
+
+                    loc32 = zz32.view(world_size, m_mc)[rank].contiguous()
+                    lamport_all_gather(x_mc, use_buf, out=o0_v, dst_row_indices=loc32, out_mc_ptr=mc_p0)
+                    assert torch.equal(
+                        o0_v.view(torch.int16),
+                        _ref_scatter_ag(x_mc, loc32, world_size, is_local=True).view(torch.int16),
+                    ), f"DirectMC local i32 {tag_b} {shape}"
+
+                    gen_m = torch.Generator(device=dev)
+                    gen_m.manual_seed(7777 + m_mc)
+                    rp64 = torch.randperm(world_size * m_mc, generator=gen_m, device=dev, dtype=torch.int64)
+                    loc64 = rp64.view(world_size, m_mc)[rank].contiguous()
+                    lamport_all_gather(x_mc, use_buf, out=o1_v, dst_row_indices=loc64, out_mc_ptr=mc_p1)
+                    assert torch.equal(
+                        o1_v.view(torch.int16),
+                        _ref_scatter_ag(x_mc, loc64, world_size, is_local=True).view(torch.int16),
+                    ), f"DirectMC local i64 {tag_b} {shape}"
+
+            # Strict -0.0 (0x80000000U) bitwise exactness on Path A
+            m_sn = 128
+            pat_sn = torch.tensor(
+                [-0x80000000, 0x00008000, -0x7FFF8000, -0x7FFFFFFF, 0x3F800000, 0x00000000],
+                dtype=torch.int32, device=dev,
+            )
+            sn_u32 = pat_sn.repeat((m_sn * 3584 + pat_sn.numel() - 1) // pat_sn.numel())[: m_sn * 3584]
+            x_sn = sn_u32.view(torch.bfloat16).view(m_sn, 7168).contiguous()
+            o0_sn = symm_o0[: world_size * m_sn * 7168].view(world_size * m_sn, 7168)
+            o1_sn = symm_o1[: world_size * m_sn * 7168].view(world_size * m_sn, 7168)
+            lamport_all_gather(x_sn, buf_2s, out=o0_sn, out_mc_ptr=mc_p0)
+            assert torch.equal(o0_sn.view(torch.int16), _ref_all_gather(x_sn, world_size).view(torch.int16))
+            loc_sn = _make_zigzag_pcp_perm(m_sn, world_size, dev, torch.int32).view(world_size, m_sn)[rank].contiguous()
+            lamport_all_gather(x_sn, buf_2s, out=o1_sn, dst_row_indices=loc_sn, out_mc_ptr=mc_p1)
+            assert torch.equal(
+                o1_sn.view(torch.int16),
+                _ref_scatter_ag(x_sn, loc_sn, world_size, is_local=True).view(torch.int16),
+            )
+
+            # 30-round ping-pong + CUDA Graph capture/replay interleaving Path A, gemm_rs, Direct & Large AG/RS
+            x_pp = torch.randn((max_m_mc, 7168), dtype=torch.bfloat16, device=dev)
+            o0_pp = symm_o0[: world_size * max_m_mc * 7168].view(world_size * max_m_mc, 7168)
+            o1_pp = symm_o1[: world_size * max_m_mc * 7168].view(world_size * max_m_mc, 7168)
+            loc_pp = _make_zigzag_pcp_perm(max_m_mc, world_size, dev, torch.int32).view(world_size, max_m_mc)[rank].contiguous()
+            a_grs = torch.randn((world_size * 48, 1536), dtype=torch.bfloat16, device=dev) * (1.0 / (1536 ** 0.5))
+            b_grs = torch.randn((7168, 1536), dtype=torch.bfloat16, device=dev)
+            out_grs = torch.empty((48, 7168), dtype=torch.bfloat16, device=dev)
+
+            for it in range(30):
+                if (it & 1) == 0:
+                    lamport_all_gather(x_pp, buf_2s, out=o0_pp, out_mc_ptr=mc_p0)
+                else:
+                    lamport_all_gather(x_pp, buf_2s, out=o1_pp, dst_row_indices=loc_pp, out_mc_ptr=mc_p1)
+            assert torch.equal(o0_pp, _ref_all_gather(x_pp, world_size))
+            assert torch.equal(o1_pp, _ref_scatter_ag(x_pp, loc_pp, world_size, is_local=True))
+
+            # Warmup & capture mixed CUDA Graph (Path A ping-pong + gemm_rs on 2s + Direct/Large on 3s)
+            lamport_all_gather(x_pp, buf_2s, out=o0_pp, out_mc_ptr=mc_p0)
+            gemm_reduce_scatter(a_grs, b_grs, buf_2s, out=out_grs)
+            lamport_all_gather(x_pp, cg_buf, out=o1_pp, dst_row_indices=loc_pp, out_mc_ptr=mc_p1)
+            lamport_all_gather(x_ag_in, cg_buf, out=out_ag_1)
+            lamport_reduce_scatter(x_rs_in, cg_buf, out=out_rs_1)
+            lamport_all_gather(x_big_ag_cg, cg_buf, out=out_big_ag_cg)
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+
+            g_mc = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_mc):
+                lamport_all_gather(x_pp, buf_2s, out=o0_pp, out_mc_ptr=mc_p0)
+                gemm_reduce_scatter(a_grs, b_grs, buf_2s, out=out_grs)
+                lamport_all_gather(x_pp, cg_buf, out=o1_pp, dst_row_indices=loc_pp, out_mc_ptr=mc_p1)
+                lamport_all_gather(x_ag_in, cg_buf, out=out_ag_1)
+                lamport_reduce_scatter(x_rs_in, cg_buf, out=out_rs_1)
+                lamport_all_gather(x_big_ag_cg, cg_buf, out=out_big_ag_cg)
+
+            for it in range(20):
+                torch.manual_seed(18000 + it * 13 + rank)
+                x_pp.copy_(torch.randn_like(x_pp))
+                x_ag_in.copy_(torch.randn_like(x_ag_in))
+                x_rs_in.copy_(torch.randn_like(x_rs_in) * 0.25)
+                x_big_ag_cg.copy_(torch.randn_like(x_big_ag_cg))
+                gen_pp = torch.Generator(device=dev)
+                gen_pp.manual_seed(22000 + it)
+                loc_pp.copy_(
+                    torch.randperm(world_size * max_m_mc, generator=gen_pp, device=dev, dtype=torch.int32)
+                    .view(world_size, max_m_mc)[rank]
+                )
+                g_mc.replay()
+                if it in (0, 10, 19):
+                    assert torch.equal(o0_pp, _ref_all_gather(x_pp, world_size)), f"CG DirectMC contig it={it}"
+                    assert torch.equal(
+                        o1_pp, _ref_scatter_ag(x_pp, loc_pp, world_size, is_local=True)
+                    ), f"CG DirectMC local scatter it={it}"
+                    _assert_ag_exact(out_ag_1, _ref_all_gather(x_ag_in, world_size), f"CG DirectMC+DirectAG it={it}")
+                    _assert_rs_parity(out_rs_1, _ref_reduce_scatter_fp32(x_rs_in, rank, world_size), f"CG DirectMC+DirectRS it={it}")
+                    _assert_ag_exact(out_big_ag_cg, _ref_all_gather(x_big_ag_cg, world_size), f"CG DirectMC+LargeAG it={it}")
+
+            del buf_2s, symm_o0, symm_o1, hdl_o0, hdl_o1
 
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)

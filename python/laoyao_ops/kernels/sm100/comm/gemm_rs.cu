@@ -57,7 +57,7 @@ constexpr uint32_t kFlagStrideU32 = 32u;
 constexpr uint64_t kLargeFlagBytes =
     static_cast<uint64_t>(kLargeCtas) * kLargeFlagsPerCta * kFlagStrideU32 * 4ull;  // 294,912 B
 
-// Dedicated 64 KiB (16,384 int32s) MC flag region at offset `3*stage_bytes + kLargeFlagBytes`:
+// Dedicated 64 KiB (16,384 int32s) MC flag region at offset `num_stages*stage_bytes + kLargeFlagBytes`:
 constexpr uint32_t kMcSlotFlagStride = 7680u;
 constexpr uint32_t kMcSlotDone0Off = 16000u;   // monotonic NVSwitch done count for slot 0
 constexpr uint32_t kMcSlotDone1Off = 16032u;   // monotonic NVSwitch done count for slot 1
@@ -119,6 +119,7 @@ struct GemmRsParams {
   uint32_t* epochs;                   // LamportCommBuffer epochs[7]
   uint32_t* local_ws;                 // zero-initialized self-resetting local GPU counters[128]
   uint64_t stage_packs;               // stage_bytes / 16
+  uint64_t flag_base_bytes;           // num_stages * stage_bytes (2* or 3*stage_bytes)
   uint64_t slice_packs;               // P2P: 16B packs per peer slice
   uint64_t slot_packs;                // P2P: (W - 1) * slice_packs
   uint32_t P;                         // rows per rank
@@ -135,6 +136,7 @@ struct GemmRsParams {
   FastDivU32 div_grid_m;              // exact fast division by grid_m
   uint32_t rank;                      // my_rank in [0, W)
   uint32_t stream_out;                // 1 = use st.global.cs for output (large Prefill)
+  uint32_t num_stages;                // 2 (MC-only) or 3 (full Direct+Large+MC)
 };
 
 __host__ __device__ __forceinline__ uint32_t div_ceil_u32(uint32_t a, uint32_t b) {
@@ -655,7 +657,7 @@ __device__ __forceinline__ void wait_ge_u32_gpu_tight(const uint32_t* ptr, uint3
 
 __device__ __forceinline__ void drain_mc_async_slots(const GemmRsParams& p) {
   if (p.mc_base == 0ull) return;
-  const uint64_t mc_flag_off = 3ull * p.stage_packs * 16ull + kLargeFlagBytes;
+  const uint64_t mc_flag_off = p.flag_base_bytes + kLargeFlagBytes;
   uint32_t* const flags_uc = reinterpret_cast<uint32_t*>(p.self_base + mc_flag_off);
   if (ld_relaxed_gpu_u32(flags_uc + kMcAsyncActiveOff) == 0u) return;
   if (threadIdx.x == 0u) {
@@ -729,7 +731,7 @@ __device__ __forceinline__ void finish_direct_stage(
     st_relaxed_gpu_u32(&p.epochs[6], 0u);
     st_relaxed_gpu_u32(&p.epochs[1], 0u);
     if (p.mc_base != 0ull) {
-      const uint64_t mc_flag_off = 3ull * p.stage_packs * 16ull + kLargeFlagBytes;
+      const uint64_t mc_flag_off = p.flag_base_bytes + kLargeFlagBytes;
       st_relaxed_gpu_u32(
           reinterpret_cast<uint32_t*>(p.self_base + mc_flag_off) + kMcAsyncActiveOff, 0u);
     }
@@ -996,7 +998,7 @@ __global__ __launch_bounds__(kSmallThreads, 2) void gemm_rs_direct_small64n_kern
 
 template <int kWorldSize, uint32_t kSyncThreads = kPersistThreads>
 __device__ __forceinline__ void mc_enter_two_stage(const GemmRsParams& p) {
-  const uint64_t large_flag_off = 3ull * p.stage_packs * 16ull;
+  const uint64_t large_flag_off = p.flag_base_bytes;
   const uint64_t mc_flag_off = large_flag_off + kLargeFlagBytes;
   const uint32_t ep6_snap = ld_relaxed_gpu_u32(&p.epochs[6]);
   const uint32_t ep5_snap = ld_relaxed_gpu_u32(&p.epochs[5]);
@@ -1328,7 +1330,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_single_kernel(
     mc_enter_two_stage<kWorldSize, 256u>(p);
 
     const uint64_t stage_bytes = p.stage_packs * 16ull;
-    const uint64_t mc_flag_off = 3ull * stage_bytes + kLargeFlagBytes;
+    const uint64_t mc_flag_off = p.flag_base_bytes + kLargeFlagBytes;
     flags_uc_base = reinterpret_cast<uint32_t*>(p.self_base + mc_flag_off);
     uint32_t* const flags_mc_base = reinterpret_cast<uint32_t*>(p.mc_base + mc_flag_off);
     slot = ld_relaxed_gpu_u32(flags_uc_base + kMcPingSlotOff) & 1u;
@@ -1698,7 +1700,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
     mc_enter_two_stage<kWorldSize, 256u>(p);
 
     const uint64_t stage_bytes = p.stage_packs * 16ull;
-    const uint64_t mc_flag_off = 3ull * stage_bytes + kLargeFlagBytes;
+    const uint64_t mc_flag_off = p.flag_base_bytes + kLargeFlagBytes;
     flags_uc_base = reinterpret_cast<uint32_t*>(p.self_base + mc_flag_off);
     uint32_t* const flags_mc_base = reinterpret_cast<uint32_t*>(p.mc_base + mc_flag_off);
     uint32_t* const done0_mc = flags_mc_base + kMcSlotDone0Off;
@@ -2023,7 +2025,7 @@ __global__ __launch_bounds__(kP2pThreads, 1) void gemm_rs_p2p_swapped_kernel(
 
   const uint32_t tid = threadIdx.x;
   const uint32_t wid = tid >> 5;
-  const uint64_t flag_off = 3ull * p.stage_packs * 16ull;
+  const uint64_t flag_off = p.flag_base_bytes;
 
   if (wid == 0u) {
     tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
@@ -2426,10 +2428,11 @@ inline void launch_mc_single(
   p.num_chunks = 1u;
   p.num_slots = 1u;
   const uint32_t total_tiles = p.grid_m * p.grid_n;
-  // For Decode single-shot (`M <= 2560`), capping default CTAs at 112 avoids NVSwitch SHARP
-  // queue contention and exit-barrier overhead (saves 1-3 us at P=48..288) while reserving SMs
-  // for concurrent auxiliary streams; larger single-shot M keeps full SM count.
-  const uint32_t eff_cap = (M_total <= 2560u && cta_cap > 112u) ? 112u : cta_cap;
+  // For small/medium Decode single-shot (`M <= 1536`), capping default CTAs at 112 avoids
+  // NVSwitch SHARP queue contention (saves 1-3 us at P=48..192) while reserving SMs for
+  // concurrent auxiliary streams; larger single-shot M (e.g. BS=384, M=2304 -> 7 vs 9 waves)
+  // keeps full SM count unless caller explicitly passes `max_ctas`.
+  const uint32_t eff_cap = (M_total <= 1536u && cta_cap > 112u) ? 112u : cta_cap;
   uint32_t max_grid = (total_tiles < eff_cap) ? total_tiles : eff_cap;
   max_grid = (max_grid / kCtaGroup) * kCtaGroup;
   if (max_grid < kCtaGroup) max_grid = kCtaGroup;
@@ -2560,8 +2563,9 @@ inline void dispatch_for_world(
   const uint64_t small_stage_packs =
       static_cast<uint64_t>(div_ceil_u32(p.N, 64u)) * 8ull * static_cast<uint64_t>(M_total);
 
-  // 1. Small Decode M <= 64: Swapped 1-SM 64_N x {16,32,48,64}_M + Zero-Exit-Barrier Direct 3-Stage.
-  if (M_total <= 64u && small_stage_packs <= p.stage_packs) {
+  // 1. Small Decode M <= 64: Swapped 1-SM 64_N x {16,32,48,64}_M + Zero-Exit-Barrier Direct 3-Stage
+  //    (requires 3-stage buffer; num_stages==2 MC-only routes directly to 1-SM launch_mc_single).
+  if (p.num_stages == 3u && M_total <= 64u && small_stage_packs <= p.stage_packs) {
     if (M_total <= 16u) {
       launch_direct_small64n<kWorldSize, 16u, 8u, kBitBase + 0u>(
           dev_id, a_ptr, b_ptr, p, cta_cap, stream);
@@ -2643,7 +2647,8 @@ void RunGemmReduceScatter(
     int64_t rank,
     int64_t world_size,
     int64_t stage_bytes,
-    int64_t max_ctas) {
+    int64_t max_ctas,
+    int64_t num_stages) {
   TVM_FFI_ICHECK(a.device().device_type == kDLCUDA && b.device().device_type == kDLCUDA &&
                  out.device().device_type == kDLCUDA);
   const int dev_id = a.device().device_id;
@@ -2659,6 +2664,12 @@ void RunGemmReduceScatter(
   TVM_FFI_ICHECK(rank >= 0 && rank < world_size);
   TVM_FFI_ICHECK(stage_bytes > 0 && (stage_bytes % 16) == 0 && stage_bytes >= world_size * 16);
   TVM_FFI_ICHECK(max_ctas >= 0);
+  TVM_FFI_ICHECK(num_stages == 2 || num_stages == 3)
+      << "gemm_reduce_scatter: num_stages must be 2 or 3, got " << num_stages;
+  if (num_stages == 2) {
+    TVM_FFI_ICHECK(mc_base != 0)
+        << "gemm_reduce_scatter: num_stages=2 (MC-only mode) requires mc_base != 0";
+  }
 
   const int64_t M_total = a.size(0);
   const int64_t K64 = a.size(1);
@@ -2713,6 +2724,8 @@ void RunGemmReduceScatter(
   p.epochs = static_cast<uint32_t*>(epochs.data_ptr());
   p.local_ws = static_cast<uint32_t*>(local_ws.data_ptr());
   p.stage_packs = static_cast<uint64_t>(stage_bytes) / 16ull;
+  p.flag_base_bytes = static_cast<uint64_t>(num_stages) * static_cast<uint64_t>(stage_bytes);
+  p.num_stages = static_cast<uint32_t>(num_stages);
   p.P = static_cast<uint32_t>(P64);
   p.N = static_cast<uint32_t>(N64);
   p.K = static_cast<uint32_t>(K64);
