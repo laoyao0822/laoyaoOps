@@ -92,7 +92,7 @@ from laoyao_ops.api.quant import (
     mxfp8_quant,
     mxfp8_swizzled_scale_shape,
 )
-from laoyao_ops.api.residual import attn_residual
+from laoyao_ops.api.residual import attn_residual, attn_residual_mxfp8_quant
 from laoyao_ops.api.rope import index_rope, rotary_embedding
 from laoyao_ops.api.sampling import (
     argmax_sample,
@@ -111,6 +111,7 @@ __all__ = [
     "MegaMoESymmBuffer",
     "argmax_sample",
     "attn_residual",
+    "attn_residual_mxfp8_quant",
     "create_lamport_comm_buffer",
     "create_mxfp4_mega_moe_buffer",
     "deepgemm_packed_scale_shape",
