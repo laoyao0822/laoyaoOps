@@ -1,0 +1,594 @@
+"""Tests & benchmarks for SM100/SM103 fused `gemm_reduce_scatter`.
+
+Run single-GPU contract tests via pytest:
+    pytest -v tests/test_gemm_rs.py
+
+Run multi-GPU distributed correctness tests (world_size in {2, 4, 6, 8}):
+    torchrun --nproc_per_node=8 tests/test_gemm_rs.py --distributed
+
+Run 8-GPU head-to-head benchmark (K=1536, N=7168 BF16):
+    torchrun --nproc_per_node=8 tests/test_gemm_rs.py --bench
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+import pytest
+import torch
+import torch.distributed as dist
+
+import laoyao_ops
+from laoyao_ops import (
+    LamportCommBuffer,
+    create_lamport_comm_buffer,
+    gemm_reduce_scatter,
+    lamport_all_gather,
+    lamport_reduce_scatter,
+)
+
+
+def _dummy_buf(
+    dev: torch.device, world_size: int = 8, stage_bytes: int = 64 * 1024
+) -> LamportCommBuffer:
+    raw = torch.zeros((3 * stage_bytes + 96 * 24 * 128 + 256,), dtype=torch.uint8, device=dev)
+    base = (raw.data_ptr() + 255) & ~255
+    return LamportCommBuffer(
+        rank=0,
+        world_size=world_size,
+        stage_bytes=stage_bytes,
+        device=dev,
+        peer_ptrs_cpu=torch.tensor([base] * world_size, dtype=torch.int64, device="cpu"),
+        mc_base=0,
+        epochs=torch.zeros((7,), dtype=torch.int32, device=dev),
+        _raw_symm=raw,
+        _symm_hdl=None,
+    )
+
+
+def test_gemm_rs_exports_and_zero_cutlass() -> None:
+    assert hasattr(laoyao_ops, "gemm_reduce_scatter")
+    assert "cutlass" not in sys.modules
+
+
+def test_gemm_rs_fail_fast_contracts() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    dev = torch.device("cuda", torch.cuda.current_device())
+    buf = _dummy_buf(dev, world_size=8, stage_bytes=1024 * 1024)
+
+    a_ok = torch.zeros((8 * 16, 64), dtype=torch.bfloat16, device=dev)
+    b_ok = torch.zeros((128, 64), dtype=torch.bfloat16, device=dev)
+
+    # Bad comm_buf / device / dtype / rank / contiguity
+    with pytest.raises(ValueError, match="LamportCommBuffer"):
+        gemm_reduce_scatter(a_ok, b_ok, None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="CUDA bfloat16"):
+        gemm_reduce_scatter(torch.zeros((8 * 16, 64), dtype=torch.bfloat16), b_ok, buf)
+    with pytest.raises(ValueError, match="CUDA bfloat16"):
+        gemm_reduce_scatter(a_ok.float(), b_ok, buf)
+    with pytest.raises(ValueError, match="CUDA bfloat16"):
+        gemm_reduce_scatter(a_ok, b_ok.half(), buf)
+    with pytest.raises(ValueError, match="contiguous 2D"):
+        gemm_reduce_scatter(a_ok.view(8, 16, 64), b_ok, buf)
+    with pytest.raises(ValueError, match="contiguous 2D"):
+        gemm_reduce_scatter(a_ok.t(), b_ok, buf)
+    with pytest.raises(ValueError, match="contiguous 2D"):
+        gemm_reduce_scatter(a_ok, b_ok.t(), buf)
+
+    # Bad shapes / divisibility
+    with pytest.raises(ValueError, match="divisible by world_size"):
+        gemm_reduce_scatter(torch.zeros((15, 64), dtype=torch.bfloat16, device=dev), b_ok, buf)
+    with pytest.raises(ValueError, match="K mismatch"):
+        gemm_reduce_scatter(
+            a_ok, torch.zeros((128, 32), dtype=torch.bfloat16, device=dev), buf
+        )
+    with pytest.raises(ValueError, match="K must be a multiple of 16"):
+        gemm_reduce_scatter(
+            torch.zeros((8 * 4, 24), dtype=torch.bfloat16, device=dev),
+            torch.zeros((32, 24), dtype=torch.bfloat16, device=dev),
+            buf,
+        )
+    with pytest.raises(ValueError, match="N must be a multiple of 16"):
+        gemm_reduce_scatter(
+            torch.zeros((8 * 4, 32), dtype=torch.bfloat16, device=dev),
+            torch.zeros((24, 32), dtype=torch.bfloat16, device=dev),
+            buf,
+        )
+
+    # Unaligned pointers
+    unaligned = torch.zeros((8 * 16 * 64 + 8,), dtype=torch.bfloat16, device=dev)[1:]
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        gemm_reduce_scatter(unaligned[: 8 * 16 * 64].view(8 * 16, 64), b_ok, buf)
+
+    # Bad out shape / dtype / contiguity / overlap
+    with pytest.raises(ValueError, match="out must be"):
+        gemm_reduce_scatter(
+            a_ok, b_ok, buf, out=torch.empty((8, 128), dtype=torch.bfloat16, device=dev)
+        )
+    with pytest.raises(ValueError, match="out must be"):
+        gemm_reduce_scatter(
+            a_ok, b_ok, buf, out=torch.empty((16, 128), dtype=torch.float16, device=dev)
+        )
+    with pytest.raises(ValueError, match="overlap"):
+        gemm_reduce_scatter(a_ok, b_ok, buf, out=a_ok[:32].view(16, 128))
+    with pytest.raises(ValueError, match="overlap"):
+        gemm_reduce_scatter(a_ok, b_ok, buf, out=b_ok[:32].view(16, 128))
+
+    # stage_bytes too small for even 1 row
+    tiny_buf = _dummy_buf(dev, world_size=8, stage_bytes=1024)
+    with pytest.raises(ValueError, match="too small"):
+        gemm_reduce_scatter(
+            torch.zeros((8 * 4, 64), dtype=torch.bfloat16, device=dev),
+            torch.zeros((7168, 64), dtype=torch.bfloat16, device=dev),
+            tiny_buf,
+        )
+
+    # Empty P=0 early return (verifies AOT bundle presence)
+    empty_a = torch.empty((0, 64), dtype=torch.bfloat16, device=dev)
+    empty_out = gemm_reduce_scatter(empty_a, b_ok, buf)
+    assert empty_out.shape == (0, 128) and empty_out.dtype == torch.bfloat16
+
+
+# ---------------------------------------------------------------------------
+# Distributed Multi-GPU Tests & Benchmarks (torchrun --nproc_per_node=2/4/6/8)
+# ---------------------------------------------------------------------------
+
+_ALL_GATHER_FN = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
+_REDUCE_SCATTER_FN = getattr(dist, "reduce_scatter_single", dist.reduce_scatter_tensor)
+
+
+def _ref_gemm_rs_fp32(
+    a: torch.Tensor, b: torch.Tensor, rank: int, world_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (exact_fp32_sum_bf16, bf16_gemm_then_fp32_rs_bf16) for rank."""
+    p = a.shape[0] // world_size
+    n = b.shape[0]
+    local_fp32 = torch.mm(a.float(), b.float().t())  # [W*P, N] fp32
+    local_bf16 = local_fp32.to(torch.bfloat16)
+
+    # Gather rank's slice [P, N] from every rank via reduce_scatter in FP32
+    ref_exact_fp32 = torch.empty((p, n), dtype=torch.float32, device=a.device)
+    _REDUCE_SCATTER_FN(ref_exact_fp32, local_fp32)
+
+    ref_staged_fp32 = torch.empty((p, n), dtype=torch.float32, device=a.device)
+    _REDUCE_SCATTER_FN(ref_staged_fp32, local_bf16.float())
+
+    return ref_exact_fp32.to(torch.bfloat16), ref_staged_fp32.to(torch.bfloat16)
+
+
+def _assert_gemm_rs_close(
+    actual: torch.Tensor,
+    ref_exact: torch.Tensor,
+    ref_staged: torch.Tensor,
+    label: str,
+    *,
+    exact_zero_err: bool = False,
+) -> None:
+    assert actual.shape == ref_exact.shape and actual.dtype == torch.bfloat16, (
+        f"{label}: meta mismatch {actual.shape}/{actual.dtype} vs {ref_exact.shape}"
+    )
+    if actual.numel() == 0:
+        return
+    if exact_zero_err:
+        assert torch.equal(actual, ref_exact), (
+            f"{label}: expected bit-exact match, max_diff={(actual.float() - ref_exact.float()).abs().max().item()}"
+        )
+        return
+
+    a_f = actual.float()
+    re_f = ref_exact.float()
+    rs_f = ref_staged.float()
+
+    # Check against exact FP32 reference (standard BF16 GEMM + cross-rank sum tolerance)
+    abs_err_exact = (a_f - re_f).abs()
+    max_err_exact = abs_err_exact.max().item()
+    rms_ref = re_f.pow(2).mean().sqrt().item()
+    rms_err = abs_err_exact.pow(2).mean().sqrt().item()
+    rel_rms = rms_err / max(rms_ref, 1e-6)
+    cos = torch.nn.functional.cosine_similarity(
+        a_f.flatten().unsqueeze(0), re_f.flatten().unsqueeze(0)
+    ).item()
+
+    # Check near-0-ULP parity against BF16 GEMM -> FP32 RS reference
+    max_err_staged = (a_f - rs_f).abs().max().item()
+    scale = max(1.0, rs_f.abs().max().item())
+
+    assert cos > 0.9999, f"{label}: low cosine sim={cos:.6f} (rel_rms={rel_rms:.5f})"
+    assert rel_rms < 0.015, (
+        f"{label}: high rel_rms={rel_rms:.5f} (max_exact={max_err_exact:.5f}, max_staged={max_err_staged:.5f})"
+    )
+    assert max_err_staged <= 0.025 * scale + 0.02, (
+        f"{label}: staged mismatch max_err_staged={max_err_staged:.5f} (scale={scale:.3f})"
+    )
+
+
+def _assert_ag_exact(actual: torch.Tensor, ref: torch.Tensor, label: str) -> None:
+    a_u32 = actual.view(torch.uint8).view(torch.int32)
+    r_u32 = ref.view(torch.uint8).view(torch.int32)
+    bad = (a_u32 != r_u32) & ~((r_u32 == -0x80000000) & (a_u32 == 0))
+    assert bad.sum().item() == 0, f"{label}: {bad.sum().item()} words differ"
+
+
+def _assert_rs_parity(actual: torch.Tensor, ref: torch.Tensor, label: str) -> None:
+    diff_mask = (actual != ref) & ((actual.float() - ref.float()).abs() > 1e-5)
+    if diff_mask.any():
+        a_i = actual.view(torch.int16).to(torch.int32)
+        r_i = ref.view(torch.int16).to(torch.int32)
+        a_ord = torch.where(a_i < 0, -0x8000 - a_i, a_i)
+        r_ord = torch.where(r_i < 0, -0x8000 - r_i, r_i)
+        max_ulp = (a_ord - r_ord).abs()[diff_mask].max().item()
+        assert max_ulp <= 1, f"{label}: max_ulp={max_ulp}"
+
+
+def _ref_ag(x: torch.Tensor, world_size: int) -> torch.Tensor:
+    out = torch.empty((world_size * x.shape[0], *x.shape[1:]), dtype=x.dtype, device=x.device)
+    _ALL_GATHER_FN(out, x)
+    return out
+
+
+def _ref_rs(x: torch.Tensor, world_size: int) -> torch.Tensor:
+    out = torch.empty((x.shape[0] // world_size, *x.shape[1:]), dtype=torch.float32, device=x.device)
+    _REDUCE_SCATTER_FN(out, x.float())
+    return out.to(x.dtype)
+
+
+def _run_distributed_tests() -> None:
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    dev = torch.device("cuda", local_rank)
+    dist.init_process_group(backend="nccl", device_id=dev)
+    try:
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        group = dist.group.WORLD
+
+        buf = create_lamport_comm_buffer(
+            group, stage_bytes=64 * 1024 * 1024, device=dev, use_multicast=True
+        )
+
+        # 1. Bit-exact integer test across ALL kernel regimes (Small-16, Small-64, Med-128, 2SM-128, 2SM-256)
+        exact_cases = [
+            (1, 16, 16),
+            (7, 48, 144),
+            (16, 128, 128),
+            (37, 128, 256),
+            (64, 48, 144),
+            (64, 128, 512),
+            (128, 80, 304),
+            (128, 128, 512),
+            (131, 80, 304),
+            (256, 128, 128),
+            (257, 128, 512),
+            (512, 128, 768),
+        ]
+        if rank == 0:
+            print(f"[W={world_size}] 1/6 exact integer tests ...", flush=True)
+        for p, k, n in exact_cases:
+            torch.manual_seed(100 + rank * 19 + p + n)
+            a = torch.randint(-2, 3, (world_size * p, k), device=dev).to(torch.bfloat16)
+            b = torch.randint(-2, 3, (n, k), device=dev).to(torch.bfloat16)
+            # Keep sums <= 128 (exact in BF16) by zeroing all but 8 K-cols
+            a[:, 8:] = 0
+            b[:, 8:] = 0
+            ref_e, ref_s = _ref_gemm_rs_fp32(a, b, rank, world_size)
+            out = gemm_reduce_scatter(a, b, buf)
+            _assert_gemm_rs_close(
+                out, ref_e, ref_s, f"exact P={p} K={k} N={n}", exact_zero_err=True
+            )
+
+        # 2. Comprehensive random BF16 sweep covering production & edge shapes
+        sweep_cases = [
+            (1, 128, 128),
+            (7, 128, 128),
+            (16, 1536, 7168),
+            (32, 1536, 7168),
+            (64, 1536, 7168),
+            (128, 1536, 7168),
+            (257, 1536, 7168),
+            (512, 1536, 7168),
+            (1024, 1536, 7168),
+            (4096, 1536, 7168),
+            (512, 3584, 7168),
+            (256, 128, 128),
+            (300, 144, 144),
+        ]
+        if rank == 0:
+            print(f"[W={world_size}] 2/6 BF16 sweep tests ...", flush=True)
+        for p, k, n in sweep_cases:
+            torch.manual_seed(1000 + rank * 37 + p + k + n)
+            scale = 1.0 / (k**0.5)
+            a = (torch.randn((world_size * p, k), dtype=torch.bfloat16, device=dev) * scale).contiguous()
+            b = torch.randn((n, k), dtype=torch.bfloat16, device=dev)
+            ref_e, ref_s = _ref_gemm_rs_fp32(a, b, rank, world_size)
+            out = gemm_reduce_scatter(a, b, buf)
+            _assert_gemm_rs_close(out, ref_e, ref_s, f"sweep P={p} K={k} N={n}")
+
+            # Pre-allocated out= test on representative shapes
+            if p in (7, 64, 128, 512, 1024):
+                out_pre = torch.empty((p, n), dtype=torch.bfloat16, device=dev)
+                ret = gemm_reduce_scatter(a, b, buf, out=out_pre)
+                assert ret.data_ptr() == out_pre.data_ptr()
+                _assert_gemm_rs_close(out_pre, ref_e, ref_s, f"out= P={p} K={k} N={n}")
+
+        # 3. 60 consecutive calls with varying P (ring wraparound & monotonic epochs)
+        p_cycle = [16, 256, 64, 512, 7, 128, 300, 1024]
+        if rank == 0:
+            print(f"[W={world_size}] 3/6 60x consecutive wraparound ...", flush=True)
+        for it in range(60):
+            p = p_cycle[it % len(p_cycle)]
+            k, n = 1536, 7168
+            torch.manual_seed(4000 + it * 17 + rank)
+            a = torch.randn((world_size * p, k), dtype=torch.bfloat16, device=dev) * (1.0 / (k**0.5))
+            b = torch.randn((n, k), dtype=torch.bfloat16, device=dev)
+            out = gemm_reduce_scatter(a, b, buf)
+            if it in (0, 1, 7, 15, 31, 59):
+                ref_e, ref_s = _ref_gemm_rs_fp32(a, b, rank, world_size)
+                _assert_gemm_rs_close(out, ref_e, ref_s, f"consec it={it} P={p}")
+
+        # 4. Aggressive multi-chunk test on small LamportCommBuffer (stage_bytes = 256 KiB)
+        small_buf = create_lamport_comm_buffer(
+            group, stage_bytes=256 * 1024, device=dev, use_multicast=True
+        )
+        if rank == 0:
+            print(f"[W={world_size}] 4/6 small_buf multi-chunk ...", flush=True)
+        for p, k, n in ((257, 128, 128), (128, 128, 512), (45, 64, 1024)):
+            torch.manual_seed(6000 + rank * 23 + p)
+            a = torch.randn((world_size * p, k), dtype=torch.bfloat16, device=dev) * (1.0 / (k**0.5))
+            b = torch.randn((n, k), dtype=torch.bfloat16, device=dev)
+            ref_e, ref_s = _ref_gemm_rs_fp32(a, b, rank, world_size)
+            out = gemm_reduce_scatter(a, b, small_buf)
+            _assert_gemm_rs_close(out, ref_e, ref_s, f"small_buf P={p} K={k} N={n}")
+        del small_buf
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+
+        # 5. Interleaving gemm_reduce_scatter <-> lamport_all_gather <-> lamport_reduce_scatter
+        #    (both Direct and Large Lamport paths!) on the SAME LamportCommBuffer!
+        t_large = 8192 // world_size  # 1024 for W=8 (> 64 MiB -> Large path)
+        if rank == 0:
+            print(f"[W={world_size}] 5/6 Lamport AG/RS interleaving ...", flush=True)
+        for rep in range(6):
+            torch.manual_seed(7000 + rep * 31 + rank)
+            # Direct AG -> Direct RS -> Direct AG (ensures dirty stage 2 can be hit across reps)
+            x_sm_ag = torch.randn((16, 7168), dtype=torch.bfloat16, device=dev)
+            _assert_ag_exact(lamport_all_gather(x_sm_ag, buf), _ref_ag(x_sm_ag, world_size), f"int Direct AG1 r={rep}")
+            x_sm_rs = torch.randn((world_size * 16, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+            _assert_rs_parity(lamport_reduce_scatter(x_sm_rs, buf), _ref_rs(x_sm_rs, world_size), f"int Direct RS1 r={rep}")
+            x_sm_ag2 = torch.randn((32, 7168), dtype=torch.bfloat16, device=dev)
+            _assert_ag_exact(lamport_all_gather(x_sm_ag2, buf), _ref_ag(x_sm_ag2, world_size), f"int Direct AG2 r={rep}")
+
+            # Direct -> Large gemm_reduce_scatter -> 2x consecutive Direct gemm_rs (P=64, P=128)
+            a_i = torch.randn((world_size * 512, 1536), dtype=torch.bfloat16, device=dev) * (1.0 / (1536**0.5))
+            b_i = torch.randn((7168, 1536), dtype=torch.bfloat16, device=dev)
+            ref_e, ref_s = _ref_gemm_rs_fp32(a_i, b_i, rank, world_size)
+            _assert_gemm_rs_close(gemm_reduce_scatter(a_i, b_i, buf), ref_e, ref_s, f"int Direct->GemmRS r={rep}")
+
+            a_64 = torch.randn((world_size * 64, 1536), dtype=torch.bfloat16, device=dev) * (1.0 / (1536**0.5))
+            ref64_e, ref64_s = _ref_gemm_rs_fp32(a_64, b_i, rank, world_size)
+            _assert_gemm_rs_close(gemm_reduce_scatter(a_64, b_i, buf), ref64_e, ref64_s, f"int Large->Direct64 r={rep}")
+
+            a_128 = torch.randn((world_size * 128, 1536), dtype=torch.bfloat16, device=dev) * (1.0 / (1536**0.5))
+            ref128_e, ref128_s = _ref_gemm_rs_fp32(a_128, b_i, rank, world_size)
+            _assert_gemm_rs_close(gemm_reduce_scatter(a_128, b_i, buf), ref128_e, ref128_s, f"int Direct64->Direct128 r={rep}")
+
+            # Direct128 -> Direct AG & Direct RS -> Large gemm_rs -> Direct AG & Direct RS
+            _assert_ag_exact(lamport_all_gather(x_sm_ag, buf), _ref_ag(x_sm_ag, world_size), f"int Direct128->DirectAG r={rep}")
+            _assert_gemm_rs_close(gemm_reduce_scatter(a_i, b_i, buf), ref_e, ref_s, f"int DirectAG->GemmRSLarge r={rep}")
+            _assert_ag_exact(lamport_all_gather(x_sm_ag, buf), _ref_ag(x_sm_ag, world_size), f"int GemmRS->DirectAG r={rep}")
+            _assert_rs_parity(lamport_reduce_scatter(x_sm_rs, buf), _ref_rs(x_sm_rs, world_size), f"int GemmRS->DirectRS r={rep}")
+
+            # Large AG -> gemm_reduce_scatter -> Large RS -> gemm_reduce_scatter
+            x_lg_ag = torch.randn((t_large, 7168), dtype=torch.bfloat16, device=dev)
+            _assert_ag_exact(lamport_all_gather(x_lg_ag, buf), _ref_ag(x_lg_ag, world_size), f"int LargeAG r={rep}")
+            _assert_gemm_rs_close(gemm_reduce_scatter(a_i, b_i, buf), ref_e, ref_s, f"int LargeAG->GemmRS r={rep}")
+
+            x_lg_rs = torch.randn((world_size * t_large, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+            _assert_rs_parity(lamport_reduce_scatter(x_lg_rs, buf), _ref_rs(x_lg_rs, world_size), f"int GemmRS->LargeRS r={rep}")
+            _assert_gemm_rs_close(gemm_reduce_scatter(a_i, b_i, buf), ref_e, ref_s, f"int LargeRS->GemmRS r={rep}")
+
+        # 6. Full CUDA Graph capture & replay (Large GemmRS + Direct64/128 GemmRS + AG + RS)
+        p_cg = 1024
+        k_cg, n_cg = 1536, 7168
+        a_cg = torch.randn((world_size * p_cg, k_cg), dtype=torch.bfloat16, device=dev) * (1.0 / (k_cg**0.5))
+        a64_cg = torch.randn((world_size * 64, k_cg), dtype=torch.bfloat16, device=dev) * (1.0 / (k_cg**0.5))
+        a128_cg = torch.randn((world_size * 128, k_cg), dtype=torch.bfloat16, device=dev) * (1.0 / (k_cg**0.5))
+        b_cg = torch.randn((n_cg, k_cg), dtype=torch.bfloat16, device=dev)
+        out_cg = torch.empty((p_cg, n_cg), dtype=torch.bfloat16, device=dev)
+        out64_cg = torch.empty((64, n_cg), dtype=torch.bfloat16, device=dev)
+        out128_cg = torch.empty((128, n_cg), dtype=torch.bfloat16, device=dev)
+        x_ag_cg = torch.randn((32, n_cg), dtype=torch.bfloat16, device=dev)
+        out_ag_cg = torch.empty((world_size * 32, n_cg), dtype=torch.bfloat16, device=dev)
+        x_rs_cg = torch.randn((world_size * 32, n_cg), dtype=torch.bfloat16, device=dev) * 0.25
+        out_rs_cg = torch.empty((32, n_cg), dtype=torch.bfloat16, device=dev)
+
+        # Warmup outside capture
+        gemm_reduce_scatter(a_cg, b_cg, buf, out=out_cg)
+        gemm_reduce_scatter(a64_cg, b_cg, buf, out=out64_cg)
+        gemm_reduce_scatter(a128_cg, b_cg, buf, out=out128_cg)
+        lamport_all_gather(x_ag_cg, buf, out=out_ag_cg)
+        lamport_reduce_scatter(x_rs_cg, buf, out=out_rs_cg)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+
+        g_mix = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_mix):
+            gemm_reduce_scatter(a_cg, b_cg, buf, out=out_cg)
+            gemm_reduce_scatter(a64_cg, b_cg, buf, out=out64_cg)
+            gemm_reduce_scatter(a128_cg, b_cg, buf, out=out128_cg)
+            lamport_all_gather(x_ag_cg, buf, out=out_ag_cg)
+            lamport_reduce_scatter(x_rs_cg, buf, out=out_rs_cg)
+
+        if rank == 0:
+            print(f"[W={world_size}] 6/6 mixed CUDA Graph 20x replay ...", flush=True)
+        for it in range(20):
+            torch.manual_seed(9000 + it * 29 + rank)
+            a_cg.copy_(torch.randn_like(a_cg) * (1.0 / (k_cg**0.5)))
+            a64_cg.copy_(torch.randn_like(a64_cg) * (1.0 / (k_cg**0.5)))
+            a128_cg.copy_(torch.randn_like(a128_cg) * (1.0 / (k_cg**0.5)))
+            b_cg.copy_(torch.randn_like(b_cg))
+            x_ag_cg.copy_(torch.randn_like(x_ag_cg))
+            x_rs_cg.copy_(torch.randn_like(x_rs_cg) * 0.25)
+            g_mix.replay()
+            if it in (0, 10, 19):
+                ref_e, ref_s = _ref_gemm_rs_fp32(a_cg, b_cg, rank, world_size)
+                _assert_gemm_rs_close(out_cg, ref_e, ref_s, f"CG_mix GemmRS it={it}")
+                ref64_e, ref64_s = _ref_gemm_rs_fp32(a64_cg, b_cg, rank, world_size)
+                _assert_gemm_rs_close(out64_cg, ref64_e, ref64_s, f"CG_mix Direct64 it={it}")
+                ref128_e, ref128_s = _ref_gemm_rs_fp32(a128_cg, b_cg, rank, world_size)
+                _assert_gemm_rs_close(out128_cg, ref128_e, ref128_s, f"CG_mix Direct128 it={it}")
+                _assert_ag_exact(out_ag_cg, _ref_ag(x_ag_cg, world_size), f"CG_mix AG it={it}")
+                _assert_rs_parity(out_rs_cg, _ref_rs(x_rs_cg, world_size), f"CG_mix RS it={it}")
+
+        assert "cutlass" not in sys.modules
+        dist.barrier(group=group)
+        if rank == 0:
+            print(
+                f"[PASS] gemm_reduce_scatter distributed suite (world_size={world_size}, "
+                f"exact int, P=1..4096 sweep, 60x consec, small_buf multi-chunk, "
+                f"Direct+Large AG/RS interop, 20x mixed CUDA Graph)!"
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def _bench_eager(fn, warmup: int, iters: int, dev: torch.device, group: dist.ProcessGroup) -> float:
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize(dev)
+    dist.barrier(group=group)
+
+    samples = []
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    for _ in range(iters):
+        start.record()
+        fn()
+        end.record()
+        torch.cuda.synchronize(dev)
+        samples.append(start.elapsed_time(end) * 1000.0)
+    t_med = sorted(samples)[len(samples) // 2]
+    t_tensor = torch.tensor([t_med], dtype=torch.float32, device=dev)
+    dist.all_reduce(t_tensor, op=dist.ReduceOp.MAX, group=group)
+    return float(t_tensor.item())
+
+
+def _bench_cuda_graph(
+    fn, warmup: int, iters: int, unroll: int, dev: torch.device, group: dist.ProcessGroup
+) -> float:
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize(dev)
+    dist.barrier(group=group)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        for _ in range(unroll):
+            fn()
+    torch.cuda.synchronize(dev)
+    dist.barrier(group=group)
+
+    for _ in range(3):
+        g.replay()
+    torch.cuda.synchronize(dev)
+    dist.barrier(group=group)
+
+    samples = []
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    for _ in range(iters):
+        start.record()
+        g.replay()
+        end.record()
+        torch.cuda.synchronize(dev)
+        samples.append(start.elapsed_time(end) * 1000.0 / unroll)
+    t_med = sorted(samples)[len(samples) // 2]
+    t_tensor = torch.tensor([t_med], dtype=torch.float32, device=dev)
+    dist.all_reduce(t_tensor, op=dist.ReduceOp.MAX, group=group)
+    return float(t_tensor.item())
+
+
+def _run_benchmarks() -> None:
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    dev = torch.device("cuda", local_rank)
+    dist.init_process_group(backend="nccl", device_id=dev)
+    try:
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        group = dist.group.WORLD
+        k, n = 1536, 7168
+        buf = create_lamport_comm_buffer(
+            group, stage_bytes=64 * 1024 * 1024, device=dev, use_multicast=True
+        )
+
+        if rank == 0:
+            print(
+                f"\n=== Fused gemm_reduce_scatter vs Baselines "
+                f"(world_size={world_size}, K={k}, N={n} BF16, 8-rank MAX median) ==="
+            )
+            print(
+                f"{'P':>5} | {'M_tot':>6} | {'mm only':>9} | {'mm+LampRS':>10} | {'mm+NCCLRS':>10} | "
+                f"{'GemmRS(CG)':>10} | {'GemmRS(Eg)':>10} | {'vs Lamp':>8} | {'vs NCCL':>8} | {'69L Save':>9}"
+            )
+            print("-" * 116)
+
+        for p in (64, 128, 256, 512, 1024, 2048, 4096, 8192):
+            m_tot = world_size * p
+            a = torch.randn((m_tot, k), dtype=torch.bfloat16, device=dev) * (1.0 / (k**0.5))
+            b = torch.randn((n, k), dtype=torch.bfloat16, device=dev)
+            b_t = b.t()
+            mm_out = torch.empty((m_tot, n), dtype=torch.bfloat16, device=dev)
+            rs_out = torch.empty((p, n), dtype=torch.bfloat16, device=dev)
+
+            # Warmup NCCL outside capture
+            _REDUCE_SCATTER_FN(rs_out, mm_out, group=group)
+            torch.cuda.synchronize(dev)
+
+            unroll = 6 if p <= 512 else (4 if p <= 4096 else 2)
+            iters = 20 if p <= 512 else (12 if p <= 4096 else 10)
+
+            def _mm_only():
+                torch.mm(a, b_t, out=mm_out)
+
+            def _mm_lamp():
+                torch.mm(a, b_t, out=mm_out)
+                lamport_reduce_scatter(mm_out, buf, out=rs_out)
+
+            def _mm_nccl():
+                torch.mm(a, b_t, out=mm_out)
+                _REDUCE_SCATTER_FN(rs_out, mm_out, group=group)
+
+            def _fused():
+                gemm_reduce_scatter(a, b, buf, out=rs_out)
+
+            t_mm = _bench_cuda_graph(_mm_only, 4, iters, unroll, dev, group)
+            t_lamp = _bench_cuda_graph(_mm_lamp, 4, iters, unroll, dev, group)
+            t_nccl = _bench_cuda_graph(_mm_nccl, 4, iters, unroll, dev, group)
+            t_cg = _bench_cuda_graph(_fused, 4, iters, unroll, dev, group)
+            t_eg = _bench_eager(_fused, 6, iters, dev, group)
+
+            if rank == 0:
+                save_69l_ms = (t_lamp - t_cg) * 69.0 / 1000.0
+                print(
+                    f"{p:>5} | {m_tot:>6} | {t_mm:>6.1f} us | {t_lamp:>7.1f} us | {t_nccl:>7.1f} us | "
+                    f"{t_cg:>7.1f} us | {t_eg:>7.1f} us | {t_lamp/t_cg:>7.2f}x | {t_nccl/t_cg:>7.2f}x | "
+                    f"{save_69l_ms:>+6.2f} ms"
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--distributed", action="store_true")
+    parser.add_argument("--bench", action="store_true")
+    args = parser.parse_args()
+    if args.distributed:
+        _run_distributed_tests()
+    elif args.bench:
+        _run_benchmarks()
+    else:
+        pytest.main([__file__, "-v"])

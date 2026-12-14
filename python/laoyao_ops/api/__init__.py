@@ -22,6 +22,7 @@ from laoyao_ops.api.attention import (
     sparse_mla_fwd_fp8,
     sparse_mla_fwd_fp8_ds,
 )
+from laoyao_ops.api._gemm_rs import gemm_reduce_scatter
 from laoyao_ops.api.comm import (
     LamportCommBuffer,
     create_lamport_comm_buffer,
@@ -130,6 +131,7 @@ __all__ = [
     "fused_mtp_input",
     "fused_q_kv_rmsnorm",
     "fused_rmsnorm_gated",
+    "gemm_reduce_scatter",
     "gumbel_noised_argmax",
     "hisparse_gather_compact",
     "hisparse_gather_plan",
