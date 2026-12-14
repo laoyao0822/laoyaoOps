@@ -22,7 +22,15 @@ from laoyao_ops.api.attention import (
     sparse_mla_fwd_fp8,
     sparse_mla_fwd_fp8_ds,
 )
+from laoyao_ops.api._gated_mxfp8 import (
+    fused_rmsnorm_gated_mxfp8_quant,
+    mla_output_gate_mxfp8_quant,
+)
 from laoyao_ops.api._gemm_rs import gemm_reduce_scatter
+from laoyao_ops.api._rmsnorm_mxfp8 import (
+    fused_add_rmsnorm_mxfp8_quant,
+    rmsnorm_mxfp8_quant,
+)
 from laoyao_ops.api.comm import (
     LamportCommBuffer,
     create_lamport_comm_buffer,
@@ -129,9 +137,11 @@ __all__ = [
     "fp8_quant",
     "fp8_static_quant",
     "fused_add_rmsnorm",
+    "fused_add_rmsnorm_mxfp8_quant",
     "fused_mtp_input",
     "fused_q_kv_rmsnorm",
     "fused_rmsnorm_gated",
+    "fused_rmsnorm_gated_mxfp8_quant",
     "gemm_reduce_scatter",
     "gumbel_noised_argmax",
     "hisparse_gather_compact",
@@ -153,6 +163,7 @@ __all__ = [
     "mla_kv_cache_insert",
     "mla_kv_gather_upconvert",
     "mla_output_gate",
+    "mla_output_gate_mxfp8_quant",
     "mla_q_concat_quant",
     "mla_value_gate",
     "moe_align_permute_mxfp8",
@@ -174,6 +185,7 @@ __all__ = [
     "paged_gqa_fwd",
     "paged_kv_cache_insert",
     "rmsnorm",
+    "rmsnorm_mxfp8_quant",
     "rotary_embedding",
     "silu_and_mul",
     "silu_and_mul_mxfp8_quant",
