@@ -352,10 +352,10 @@ def _run_distributed_tests() -> None:
                             out, _ref_reduce_scatter_fp32(x, rank, world_size), f"wrap RS it={it}"
                         )
 
-            # 3. Large Prefill paths (Ring2Lane TMA AG + 1-Hop Burst RS) & Direct <-> Large transitions
-            # Tested for BOTH use_multicast=True and use_multicast=False across all W in {2, 4, 6, 8}!
+            # 3. Large Prefill paths (1-Hop Latin-Square TMA AG / Ring2Lane AG + 1-Hop Burst RS)
+            # & Direct <-> Large transitions tested for BOTH use_multicast=True/False across W in {2,4,6,8}!
             large_t_list = (
-                [512, 768, 1024, 1152, 1536, 2304, 4096]
+                [512, 768, 1024, 1152, 1536, 2048, 2304, 4096]
                 if (world_size == 8 and use_mc)
                 else ([1024, 4096] if world_size == 8 else [5120 // world_size, 9216 // world_size])
             )
@@ -480,7 +480,46 @@ def _run_distributed_tests() -> None:
                         )
 
             if use_mc:
-                # Large odd-row-packs (non-32B-aligned row_bytes) Ring2Lane test (144 B/row)
+                # Large AG strict bitwise exactness including -0.0 (0x80000000U, zero sanitization!)
+                m_sent_big = (70 * 1024 * 1024) // (world_size * 7168 * 2) + 1
+                sent_u32 = patterns.repeat((m_sent_big * 3584 + patterns.numel() - 1) // patterns.numel())
+                x_sent_big = sent_u32[: m_sent_big * 3584].view(torch.bfloat16).view(m_sent_big, 7168).contiguous()
+                ref_sent_big = _ref_all_gather(x_sent_big, world_size)
+                out_sent_big = lamport_all_gather(x_sent_big, buf)
+                assert torch.equal(
+                    out_sent_big.view(torch.int16), ref_sent_big.view(torch.int16)
+                ), "Large AG must preserve -0.0 (0x80000000) bitwise exactly"
+                loc_sent = _make_zigzag_pcp_perm(m_sent_big, world_size, dev, torch.int32).view(
+                    world_size, m_sent_big
+                )[rank].contiguous()
+                out_sent_sc = lamport_all_gather(x_sent_big, buf, dst_row_indices=loc_sent)
+                ref_sent_sc = _ref_scatter_ag(x_sent_big, loc_sent, world_size, is_local=True)
+                assert torch.equal(
+                    out_sent_sc.view(torch.int16), ref_sent_sc.view(torch.int16)
+                ), "Large AG local scatter must preserve -0.0 bitwise exactly"
+
+                # Weight-AG shape [4608, 3584] (264 MB at W=8) contiguous + global/local scatter
+                m_wag = 36864 // world_size
+                x_wag = torch.randn((m_wag, 3584), dtype=torch.bfloat16, device=dev)
+                _assert_ag_exact(
+                    lamport_all_gather(x_wag, buf),
+                    _ref_all_gather(x_wag, world_size),
+                    f"AG large weight-AG contiguous M={m_wag}",
+                )
+                zz_wag = _make_zigzag_pcp_perm(m_wag, world_size, dev, torch.int32)
+                _assert_ag_exact(
+                    lamport_all_gather(x_wag, buf, dst_row_indices=zz_wag),
+                    _ref_scatter_ag(x_wag, zz_wag, world_size, is_local=False),
+                    f"AG large weight-AG global scatter M={m_wag}",
+                )
+                loc_wag = zz_wag.view(world_size, m_wag)[rank].contiguous()
+                _assert_ag_exact(
+                    lamport_all_gather(x_wag, buf, dst_row_indices=loc_wag),
+                    _ref_scatter_ag(x_wag, loc_wag, world_size, is_local=True),
+                    f"AG large weight-AG local scatter M={m_wag}",
+                )
+
+                # Large odd-row-packs (non-32B-aligned row_bytes) test (144 B/row)
                 m_odd_big = (70 * 1024 * 1024) // (world_size * 144) + 1
                 x_odd_big = torch.randn((m_odd_big, 72), dtype=torch.bfloat16, device=dev)
                 _assert_ag_exact(
@@ -817,7 +856,7 @@ def _run_benchmarks() -> None:
                 f"{'AG+idxSel':>10} | {'NCCL+idxSel':>11} | {'vs NCCL+idx':>11}"
             )
             print("-" * 82)
-        for t_sc in (128, 512, 1024, 2304, 4096):
+        for t_sc in (128, 512, 1024, 2048, 2304, 4096):
             x_sc = torch.randn((t_sc, h), dtype=torch.bfloat16, device=dev)
             out_sc = torch.empty((world_size * t_sc, h), dtype=torch.bfloat16, device=dev)
             out_sc2 = torch.empty_like(out_sc)
