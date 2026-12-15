@@ -16,6 +16,7 @@ from laoyao_ops.api._dsa_topk import (
     dsa_topk_select,
     sparse_mla_index_remap,
 )
+from laoyao_ops.api._pcp_dsa_ws import pcp_dsa_ws_scatter_persist
 
 __all__ = [
     "dsa_fused_mqa_topk_paged",
@@ -27,5 +28,6 @@ __all__ = [
     "dsa_indexer_mqa_logits_prefill",
     "dsa_indexer_q_quant_fold",
     "dsa_topk_select",
+    "pcp_dsa_ws_scatter_persist",
     "sparse_mla_index_remap",
 ]

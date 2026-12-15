@@ -42,6 +42,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     )
     from laoyao_ops.kernels.sm100.comm import (
         get_gemm_rs_aot_specs,
+        get_lamport_ag_2d_batch_aot_specs,
         get_lamport_ag_mxfp8_aot_specs,
         get_lamport_comm_aot_specs,
         get_mxfp8_gemm_rs_aot_specs,
@@ -65,6 +66,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     from laoyao_ops.kernels.sm100.kimi_k3.attn_res import get_attn_res_aot_specs
     from laoyao_ops.kernels.sm100.mla_dsa.cache.mla_kv_cache import get_mla_kv_cache_aot_specs
     from laoyao_ops.kernels.sm100.mla_dsa.cache.mla_q_value import get_mla_q_value_aot_specs
+    from laoyao_ops.kernels.sm100.mla_dsa.cache.pcp_dsa_ws import get_pcp_dsa_ws_aot_specs
     from laoyao_ops.kernels.sm100.mla_dsa.indexer.fused_mqa_topk_paged import (
         get_dsa_fused_mqa_topk_paged_aot_specs,
     )
@@ -140,6 +142,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_mxfp8_gemm_aot_specs())
     specs.extend(get_lamport_comm_aot_specs())
     specs.extend(get_lamport_ag_mxfp8_aot_specs())
+    specs.extend(get_lamport_ag_2d_batch_aot_specs())
     specs.extend(get_gemm_rs_aot_specs())
     specs.extend(get_mxfp8_gemm_rs_aot_specs())
     specs.extend(get_paged_gqa_aot_specs())
@@ -162,6 +165,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_kda_state_copy_aot_specs())
     specs.extend(get_mla_kv_cache_aot_specs())
     specs.extend(get_mla_q_value_aot_specs())
+    specs.extend(get_pcp_dsa_ws_aot_specs())
     specs.extend(get_dsa_prologue_aot_specs())
     specs.extend(get_dsa_mqa_logits_prefill_aot_specs())
     specs.extend(get_dsa_mqa_logits_paged_aot_specs())

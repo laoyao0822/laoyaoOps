@@ -29,6 +29,7 @@ from laoyao_ops.api._gated_mxfp8 import (
     mla_output_gate_mxfp8_quant,
 )
 from laoyao_ops.api._gemm_rs import gemm_reduce_scatter
+from laoyao_ops.api._lamport_ag_2d_batch import lamport_all_gather_2d_batch
 from laoyao_ops.api._lamport_mxfp8 import lamport_all_gather_mxfp8
 from laoyao_ops.api._mxfp8_gemm import mxfp8_gemm
 from laoyao_ops.api._mxfp8_gemm_rs import mxfp8_gemm_reduce_scatter
@@ -53,6 +54,7 @@ from laoyao_ops.api.dsa import (
     dsa_indexer_mqa_logits_prefill,
     dsa_indexer_q_quant_fold,
     dsa_topk_select,
+    pcp_dsa_ws_scatter_persist,
     sparse_mla_index_remap,
 )
 from laoyao_ops.api.gemm import skinny_bf16_gemm
@@ -166,6 +168,7 @@ __all__ = [
     "kda_recoverssm_verify",
     "kda_state_copy",
     "lamport_all_gather",
+    "lamport_all_gather_2d_batch",
     "lamport_all_gather_mxfp8",
     "lamport_reduce_scatter",
     "layernorm_fp32",
@@ -196,6 +199,7 @@ __all__ = [
     "pack_mxfp4_moe_weights",
     "paged_gqa_fwd",
     "paged_kv_cache_insert",
+    "pcp_dsa_ws_scatter_persist",
     "rmsnorm",
     "rmsnorm_mxfp8_quant",
     "rotary_embedding",
