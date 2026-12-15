@@ -506,46 +506,47 @@ __device__ __forceinline__ void exec_2sm_phase_a12(
   const uint32_t total_local_slots = p.T_local * p.K;
   const uint32_t need_blks = (total_local_slots == 0u) ? 1u : div_ceil_u32(total_local_slots, kNumThreads2Sm);
   const uint32_t active_blks = (need_blks < gridDim.x) ? need_blks : gridDim.x;
-  if (blockIdx.x >= active_blks) return;
-  const int32_t base_off = (ep == 1u) ? static_cast<int32_t>(p.expert_offset) : 0;
-  const bool ids_i64 = (p.flags & 1u) != 0u;
-  const bool has_pad = (p.flags & 4u) != 0u;
-  const bool pad_i32 = (p.flags & 8u) != 0u;
-  const uint64_t my_symm_base = p.peer_bases[rank];
-  uint64_t* const my_send_cnt =
-      reinterpret_cast<uint64_t*>(my_symm_base + p.pull_send_cnt_off) + size_t(slot) * size_t(E_glob);
-  uint32_t* const smem_ecnt = reinterpret_cast<uint32_t*>(smem.slots);
+  if (blockIdx.x < active_blks) {
+    const int32_t base_off = (ep == 1u) ? static_cast<int32_t>(p.expert_offset) : 0;
+    const bool ids_i64 = (p.flags & 1u) != 0u;
+    const bool has_pad = (p.flags & 4u) != 0u;
+    const bool pad_i32 = (p.flags & 8u) != 0u;
+    const uint64_t my_symm_base = p.peer_bases[rank];
+    uint64_t* const my_send_cnt =
+        reinterpret_cast<uint64_t*>(my_symm_base + p.pull_send_cnt_off) + size_t(slot) * size_t(E_glob);
+    uint32_t* const smem_ecnt = reinterpret_cast<uint32_t*>(smem.slots);
 
-  for (uint32_t ge = tid; ge < E_glob; ge += kNumThreads2Sm) {
-    smem_ecnt[ge] = 0u;
-  }
-  __syncthreads();
-  for (uint32_t s = gtid; s < total_local_slots; s += total_threads) {
-    uint32_t ge;
-    if (read_valid_ge_2sm(p, s, base_off, E_glob, ids_i64, has_pad, pad_i32, ge)) {
-      atomicAdd_block(&smem_ecnt[ge], 1u);
+    for (uint32_t ge = tid; ge < E_glob; ge += kNumThreads2Sm) {
+      smem_ecnt[ge] = 0u;
     }
-  }
-  __syncthreads();
+    __syncthreads();
+    for (uint32_t s = gtid; s < total_local_slots; s += total_threads) {
+      uint32_t ge;
+      if (read_valid_ge_2sm(p, s, base_off, E_glob, ids_i64, has_pad, pad_i32, ge)) {
+        atomicAdd_block(&smem_ecnt[ge], 1u);
+      }
+    }
+    __syncthreads();
 
-  for (uint32_t ge = tid; ge < E_glob; ge += kNumThreads2Sm) {
-    const uint32_t cnt = smem_ecnt[ge];
-    const uint64_t send_v = (1ull << 32) | uint64_t(cnt);
-    const uint64_t old = atomic_add_relaxed_gpu_u64(my_send_cnt + ge, send_v);
-    smem_ecnt[ge] = static_cast<uint32_t>(old);
-    if (static_cast<uint32_t>(old >> 32) == active_blks - 1u) {
-      const uint32_t total_c = static_cast<uint32_t>(old) + cnt;
-      const uint32_t dst_r = (ep == 1u) ? 0u : (ge / E_local);
-      const uint32_t dst_le = ge - dst_r * E_local;
-      const uint64_t status = (1ull << 32) | uint64_t(total_c);
-      uint64_t* const peer_rc =
-          reinterpret_cast<uint64_t*>(p.peer_bases[dst_r] + p.pull_recv_cnt_off) +
-          size_t(slot) * size_t(E_glob) + size_t(dst_le) * size_t(ep) + rank;
-      uint64_t* const peer_rcs =
-          reinterpret_cast<uint64_t*>(p.peer_bases[dst_r] + p.pull_recv_cnt_sum_off) +
-          size_t(slot) * size_t(E_local) + dst_le;
-      st_relaxed_sys_u64(peer_rc, status);
-      red_add_relaxed_sys_u64(peer_rcs, status);
+    for (uint32_t ge = tid; ge < E_glob; ge += kNumThreads2Sm) {
+      const uint32_t cnt = smem_ecnt[ge];
+      const uint64_t send_v = (1ull << 32) | uint64_t(cnt);
+      const uint64_t old = atomic_add_relaxed_gpu_u64(my_send_cnt + ge, send_v);
+      smem_ecnt[ge] = static_cast<uint32_t>(old);
+      if (static_cast<uint32_t>(old >> 32) == active_blks - 1u) {
+        const uint32_t total_c = static_cast<uint32_t>(old) + cnt;
+        const uint32_t dst_r = (ep == 1u) ? 0u : (ge / E_local);
+        const uint32_t dst_le = ge - dst_r * E_local;
+        const uint64_t status = (1ull << 32) | uint64_t(total_c);
+        uint64_t* const peer_rc =
+            reinterpret_cast<uint64_t*>(p.peer_bases[dst_r] + p.pull_recv_cnt_off) +
+            size_t(slot) * size_t(E_glob) + size_t(dst_le) * size_t(ep) + rank;
+        uint64_t* const peer_rcs =
+            reinterpret_cast<uint64_t*>(p.peer_bases[dst_r] + p.pull_recv_cnt_sum_off) +
+            size_t(slot) * size_t(E_local) + dst_le;
+        st_relaxed_sys_u64(peer_rc, status);
+        red_add_relaxed_sys_u64(peer_rcs, status);
+      }
     }
   }
 }
@@ -567,24 +568,25 @@ __device__ __forceinline__ void exec_2sm_phase_a3(
   const uint32_t total_local_slots = p.T_local * p.K;
   const uint32_t need_blks = (total_local_slots == 0u) ? 1u : div_ceil_u32(total_local_slots, kNumThreads2Sm);
   const uint32_t active_blks = (need_blks < gridDim.x) ? need_blks : gridDim.x;
-  if (blockIdx.x >= active_blks) return;
-  const int32_t base_off = (ep == 1u) ? static_cast<int32_t>(p.expert_offset) : 0;
-  const bool ids_i64 = (p.flags & 1u) != 0u;
-  const bool has_pad = (p.flags & 4u) != 0u;
-  const bool pad_i32 = (p.flags & 8u) != 0u;
-  uint32_t* const smem_ecnt = reinterpret_cast<uint32_t*>(smem.slots);
-  const size_t src_slot_base_elems = size_t(slot) * size_t(E_glob) * size_t(p.pull_src_stride);
+  if (blockIdx.x < active_blks) {
+    const int32_t base_off = (ep == 1u) ? static_cast<int32_t>(p.expert_offset) : 0;
+    const bool ids_i64 = (p.flags & 1u) != 0u;
+    const bool has_pad = (p.flags & 4u) != 0u;
+    const bool pad_i32 = (p.flags & 8u) != 0u;
+    uint32_t* const smem_ecnt = reinterpret_cast<uint32_t*>(smem.slots);
+    const size_t src_slot_base_elems = size_t(slot) * size_t(E_glob) * size_t(p.pull_src_stride);
 
-  for (uint32_t s = gtid; s < total_local_slots; s += total_threads) {
-    uint32_t ge;
-    if (read_valid_ge_2sm(p, s, base_off, E_glob, ids_i64, has_pad, pad_i32, ge)) {
-      const uint32_t dst_slot = atomicAdd_block(&smem_ecnt[ge], 1u);
-      const uint32_t dst_r = (ep == 1u) ? 0u : (ge / E_local);
-      const uint32_t dst_le = ge - dst_r * E_local;
-      uint32_t* const dst_ptr =
-          reinterpret_cast<uint32_t*>(p.peer_bases[dst_r] + p.pull_src_idx_off) +
-          src_slot_base_elems + (size_t(dst_le) * size_t(ep) + rank) * size_t(p.pull_src_stride) + dst_slot;
-      st_relaxed_sys_u32(dst_ptr, s + 1u);
+    for (uint32_t s = gtid; s < total_local_slots; s += total_threads) {
+      uint32_t ge;
+      if (read_valid_ge_2sm(p, s, base_off, E_glob, ids_i64, has_pad, pad_i32, ge)) {
+        const uint32_t dst_slot = atomicAdd_block(&smem_ecnt[ge], 1u);
+        const uint32_t dst_r = (ep == 1u) ? 0u : (ge / E_local);
+        const uint32_t dst_le = ge - dst_r * E_local;
+        uint32_t* const dst_ptr =
+            reinterpret_cast<uint32_t*>(p.peer_bases[dst_r] + p.pull_src_idx_off) +
+            src_slot_base_elems + (size_t(dst_le) * size_t(ep) + rank) * size_t(p.pull_src_stride) + dst_slot;
+        st_relaxed_sys_u32(dst_ptr, s + 1u);
+      }
     }
   }
   __syncthreads();
@@ -1924,7 +1926,11 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
 
   if (warp_id < 4u) {
     setmaxnreg_dec<88u>();
-    const uint32_t cta_r = kAdapt ? get_cta_rank_in_cluster() : cta_rank;
+    // Re-fetch uniform cluster rank & reconverge warp after setmaxnreg so CUDA 13.0 ptxas
+    // preserves warp-uniformity on WARP_TMA / WARP_SF / WARP_MMA (zero ELECT peel loops).
+    __syncwarp();
+    const uint32_t cta_r = get_cta_rank_in_cluster();
+    const uint32_t tmem_b = __shfl_sync(0xFFFFFFFFu, tmem_base, 0);
     if (warp_id == WARP_TMA) {
       // Keep pure `if (elect_one_lane())` without compound predicates so ptxas emits 0 ELECT peel loops.
       if (elect_one_lane()) {
@@ -1958,9 +1964,9 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
       if (cta_r == 0u) {
         if (elect_one_lane()) {
           if (kAdapt && use_wide != 0u) {
-            exec_2sm_warp_mma<kWideBn>(smem, tmem_base);
+            exec_2sm_warp_mma<kWideBn>(smem, tmem_b);
           } else {
-            exec_2sm_warp_mma<kBlockN>(smem, tmem_base);
+            exec_2sm_warp_mma<kBlockN>(smem, tmem_b);
           }
         }
       }
