@@ -502,7 +502,17 @@ __device__ __forceinline__ uint32_t pack_f32x2_to_bf16x2(float lo, float hi) {
 
 __device__ __forceinline__ uint32_t cvt_mul_fp8x2_bf16x2(uint16_t fp8x2, uint32_t sc_bf2) {
   uint32_t bf2, out;
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 1))
   asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(bf2) : "h"(fp8x2));
+#else
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(fp8x2));
+  float lo, hi;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(lo) : "h"(static_cast<uint16_t>(h2 & 0xFFFFu)));
+  asm("cvt.f32.f16 %0, %1;" : "=f"(hi) : "h"(static_cast<uint16_t>(h2 >> 16)));
+  asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(bf2) : "f"(lo), "f"(hi));
+#endif
   asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(bf2), "r"(sc_bf2));
   return out;
 }
