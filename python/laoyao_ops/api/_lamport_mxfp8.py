@@ -22,6 +22,7 @@ from laoyao_ops.api.comm import (
     _buffers_overlap,
     _get_empty_i32,
     _validate_dst_row_indices,
+    _validate_max_ctas,
 )
 from laoyao_ops.api.quant import mxfp8_swizzled_scale_shape
 
@@ -56,6 +57,7 @@ def lamport_all_gather_mxfp8(
     dst_row_indices: Optional[torch.Tensor] = None,
     out_q_mc_ptr: Optional[int] = None,
     out_sf_mc_ptr: Optional[int] = None,
+    max_ctas: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Native joint MNNVL Lamport AllGather for OCP MXFP8 (`x_q` + linear `x_sf`).
 
@@ -66,7 +68,9 @@ def lamport_all_gather_mxfp8(
       even for per-rank local `(P,)` scatter, rank-0 multicast padding zeroing, and a
       single fused NVSwitch exit barrier). Compatible with both `num_stages=2` and `3`.
     - **Path B Direct (`out_q_mc_ptr is None`, `<= stage_bytes`, `num_stages == 3`)**:
-      3-stage lock-free Lamport multicast with fused local-index exchange.
+      Concurrency-friendly multi-pack grid-stride 3-stage lock-free Lamport multicast
+      with 256-bit `Q` transfers, coalesced `SWIZZLE_32_4_4` scale writeback, and fused
+      local-index exchange.
     - **Path B Large (`out_q_mc_ptr is None`, `> stage_bytes`, `num_stages == 3`)**:
       Single-launch L2-resident 1-Hop Latin-Square TMA (`mc_base != 0`) or 2-Lane Ring.
 
@@ -95,6 +99,9 @@ def lamport_all_gather_mxfp8(
             Must be provided together with `out_sf_mc_ptr`.
         out_sf_mc_ptr: Optional positive 16-byte aligned NVSwitch multicast address of `out_sf`.
             Must be provided together with `out_q_mc_ptr`.
+        max_ctas: Optional positive int capping launched CTAs (e.g. `24` or `32` to reserve
+            SMs for a concurrent compute stream; must match across all ranks in `comm_buf`).
+            `None` uses the regime default.
 
     Returns:
         `(out_q, out_sf)`.
@@ -106,6 +113,7 @@ def lamport_all_gather_mxfp8(
         raise ValueError(f"{op_name}: unsupported comm_buf.num_stages={comm_buf.num_stages}")
     if not isinstance(swizzled, bool):
         raise ValueError(f"{op_name}: swizzled must be a bool, got {type(swizzled).__name__}")
+    max_ctas_i = _validate_max_ctas(op_name, max_ctas)
 
     use_direct_mc = (out_q_mc_ptr is not None) or (out_sf_mc_ptr is not None)
     if use_direct_mc:
@@ -288,5 +296,6 @@ def lamport_all_gather_mxfp8(
         0 if out_q_mc_ptr is None else out_q_mc_ptr,
         0 if out_sf_mc_ptr is None else out_sf_mc_ptr,
         comm_buf.num_stages,
+        max_ctas_i,
     )
     return out_q_buf, out_sf_buf

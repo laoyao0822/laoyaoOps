@@ -487,19 +487,24 @@ def _run_distributed_tests() -> None:
         dist.barrier(group=group)
 
         # 4c. 2-Stage MC-only buffer (`num_stages=2`, saves 1/3 symmetric memory):
-        #     exercises `mc_single` (P=6..192, default & max_ctas=112) & `mc_chunked` (P=512)!
+        #     exercises small/direct 2-slot (`P=6..288`), SHARP `mc_chunked` (`P=512..1024`),
+        #     BF16<->MXFP8 interop, and mixed Decode+Prefill CUDA Graph replay (`kMcSlotClean` reset)!
         if buf.mc_base != 0:
             mc2_buf = create_lamport_comm_buffer(
                 group, stage_bytes=2 * 1024 * 1024, device=dev, use_multicast=True, num_stages=2
             )
             if rank == 0:
-                print(f"[W={world_size}] 4c/6 2-stage MC-only buffer (mc_single & mc_chunked) ...", flush=True)
+                print(
+                    f"[W={world_size}] 4c/6 2-stage MC-only buffer (eager + mixed CUDA Graph) ...",
+                    flush=True,
+                )
             for p, k, n, cap in (
                 (6, 128, 256, None),
                 (48, 128, 512, None),
                 (96, 256, 512, 112),
                 (192, 128, 512, None),
                 (512, 256, 1024, None),
+                (48, 128, 512, None),  # post-SHARP re-init of 2-slot Lamport sentinels
             ):
                 torch.manual_seed(6800 + rank * 37 + p)
                 a_q, a_sf, b_q, b_sf = _make_random_mxfp8(world_size * p, n, k, dev)
@@ -507,6 +512,64 @@ def _run_distributed_tests() -> None:
                 out = mxfp8_gemm_reduce_scatter(a_q, a_sf, b_q, b_sf, mc2_buf, max_ctas=cap)
                 _assert_gemm_rs_close(out, ref_e, ref_s, f"mc2_buf P={p} K={k} N={n} cap={cap}")
             del mc2_buf
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+
+            mc2_big = create_lamport_comm_buffer(
+                group, stage_bytes=64 * 1024 * 1024, device=dev, use_multicast=True, num_stages=2
+            )
+            k2, n2 = 1536, 7168
+            a2_sm, asf2_sm, b2_q, b2_sf = _make_random_mxfp8(world_size * 6, n2, k2, dev)
+            a2_dec, asf2_dec, _, _ = _make_random_mxfp8(world_size * 288, n2, k2, dev)
+            a2_pre, asf2_pre, _, _ = _make_random_mxfp8(world_size * 1024, n2, k2, dev)
+            a2_bf = torch.randn((world_size * 192, k2), dtype=torch.bfloat16, device=dev) * (1.0 / (k2**0.5))
+            b2_bf = torch.randn((n2, k2), dtype=torch.bfloat16, device=dev)
+            o2_sm = torch.empty((6, n2), dtype=torch.bfloat16, device=dev)
+            o2_dec = torch.empty((288, n2), dtype=torch.bfloat16, device=dev)
+            o2_pre = torch.empty((1024, n2), dtype=torch.bfloat16, device=dev)
+            o2_bf = torch.empty((192, n2), dtype=torch.bfloat16, device=dev)
+
+            # Warmup outside capture
+            mxfp8_gemm_reduce_scatter(a2_sm, asf2_sm, b2_q, b2_sf, mc2_big, out=o2_sm)
+            mxfp8_gemm_reduce_scatter(a2_dec, asf2_dec, b2_q, b2_sf, mc2_big, out=o2_dec, max_ctas=112)
+            mxfp8_gemm_reduce_scatter(a2_pre, asf2_pre, b2_q, b2_sf, mc2_big, out=o2_pre)
+            gemm_reduce_scatter(a2_bf, b2_bf, mc2_big, out=o2_bf, max_ctas=112)
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+
+            g_2s = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_2s):
+                mxfp8_gemm_reduce_scatter(a2_sm, asf2_sm, b2_q, b2_sf, mc2_big, out=o2_sm)
+                mxfp8_gemm_reduce_scatter(a2_dec, asf2_dec, b2_q, b2_sf, mc2_big, out=o2_dec, max_ctas=112)
+                mxfp8_gemm_reduce_scatter(a2_pre, asf2_pre, b2_q, b2_sf, mc2_big, out=o2_pre)
+                gemm_reduce_scatter(a2_bf, b2_bf, mc2_big, out=o2_bf, max_ctas=112)
+
+            for it in range(10):
+                torch.manual_seed(16800 + it * 13 + rank)
+                n_sm, nsf_sm, nb, nbsf = _make_random_mxfp8(world_size * 6, n2, k2, dev)
+                n_dec, nsf_dec, _, _ = _make_random_mxfp8(world_size * 288, n2, k2, dev)
+                n_pre, nsf_pre, _, _ = _make_random_mxfp8(world_size * 1024, n2, k2, dev)
+                a2_sm.copy_(n_sm)
+                asf2_sm.copy_(nsf_sm)
+                a2_dec.copy_(n_dec)
+                asf2_dec.copy_(nsf_dec)
+                a2_pre.copy_(n_pre)
+                asf2_pre.copy_(nsf_pre)
+                b2_q.copy_(nb)
+                b2_sf.copy_(nbsf)
+                a2_bf.copy_(torch.randn_like(a2_bf) * (1.0 / (k2**0.5)))
+                b2_bf.copy_(torch.randn_like(b2_bf))
+                g_2s.replay()
+                if it in (0, 5, 9):
+                    r_e, r_s = _ref_mxfp8_gemm_rs_fp32(a2_sm, asf2_sm, b2_q, b2_sf, world_size)
+                    _assert_gemm_rs_close(o2_sm, r_e, r_s, f"mc2_CG sm it={it}")
+                    r_e, r_s = _ref_mxfp8_gemm_rs_fp32(a2_dec, asf2_dec, b2_q, b2_sf, world_size)
+                    _assert_gemm_rs_close(o2_dec, r_e, r_s, f"mc2_CG dec288 it={it}")
+                    r_e, r_s = _ref_mxfp8_gemm_rs_fp32(a2_pre, asf2_pre, b2_q, b2_sf, world_size)
+                    _assert_gemm_rs_close(o2_pre, r_e, r_s, f"mc2_CG pre1024 it={it}")
+                    r_e, r_s = _ref_bf16_gemm_rs(a2_bf, b2_bf, world_size)
+                    _assert_gemm_rs_close(o2_bf, r_e, r_s, f"mc2_CG bf192 it={it}")
+            del mc2_big
             torch.cuda.synchronize(dev)
             dist.barrier(group=group)
 

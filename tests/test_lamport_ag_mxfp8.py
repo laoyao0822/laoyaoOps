@@ -219,9 +219,21 @@ def test_lamport_ag_mxfp8_fail_fast_contracts() -> None:
     assert oq_l.shape == (0, 128) and osf_l.shape == (0, 4)
     oq_mc0, osf_mc0 = lamport_all_gather_mxfp8(
         eq, esf, buf_2s, swizzled=True, out_q=oq_s, out_sf=osf_s,
-        out_q_mc_ptr=0x20000, out_sf_mc_ptr=0x30000,
+        out_q_mc_ptr=0x20000, out_sf_mc_ptr=0x30000, max_ctas=24,
     )
     assert oq_mc0.shape == (0, 128) and osf_mc0.shape == (0, 4)
+
+    # max_ctas fail-fast contracts
+    for bad_mcta in (0, -1, -16, True, False, 2.5, "32"):
+        with pytest.raises(ValueError, match="max_ctas"):
+            lamport_all_gather_mxfp8(x_q, x_sf, buf, max_ctas=bad_mcta)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_ctas"):
+            lamport_all_gather_mxfp8(
+                x_q, x_sf, buf_2s, out_q=out_q_mc_t, out_sf=out_sf_mc_t,
+                out_q_mc_ptr=0x20000, out_sf_mc_ptr=0x30000, max_ctas=bad_mcta,  # type: ignore[arg-type]
+            )
+    oq_m0, osf_m0 = lamport_all_gather_mxfp8(eq, esf, buf, swizzled=True, max_ctas=16)
+    assert oq_m0.shape == (0, 128) and osf_m0.shape == (0, 4)
     for idx_dt in (torch.int32, torch.int64):
         for idx_sh in ((0,), (8, 0)):
             oq_i, osf_i = lamport_all_gather_mxfp8(
@@ -1054,6 +1066,163 @@ def _run_distributed_tests() -> None:
                     )
 
             del buf_2s, symm_q0, symm_q1, symm_sf0, symm_sf1, hdl_q0, hdl_q1, hdl_sf0, hdl_sf1
+
+        # 9. max_ctas Eager + CUDA Graph matrix across Direct Decode, Large, and Direct MC paths
+        for p_mcta, k_mcta in ((192, 7168), (17, 160)):
+            xq_m, xsf_m = _make_mxfp8_inputs(p_mcta, k_mcta, rank, 91000 + p_mcta, dev)
+            zz_m = _make_zigzag_pcp_perm(p_mcta, world_size, dev, torch.int32)
+            loc_m = zz_m.view(world_size, p_mcta)[rank].contiguous()
+            pm_m, pg_m = mxfp8_swizzled_scale_shape(world_size * p_mcta, k_mcta)
+            for sw in (True, False):
+                rq_c, rsf_c = _ref_ag_mxfp8(xq_m, xsf_m, world_size, swizzled=sw)
+                rq_g, rsf_g = _ref_ag_mxfp8(
+                    xq_m, xsf_m, world_size, swizzled=sw, dst_row_indices=zz_m, is_local_idx=False
+                )
+                rq_l, rsf_l = _ref_ag_mxfp8(
+                    xq_m, xsf_m, world_size, swizzled=sw, dst_row_indices=loc_m, is_local_idx=True
+                )
+                for mc in (1, 16, 48, 96):
+                    osf_p = torch.full(
+                        (pm_m, pg_m) if sw else (world_size * p_mcta, k_mcta // 32),
+                        0xAB, dtype=torch.uint8, device=dev,
+                    )
+                    gq, gsf = lamport_all_gather_mxfp8(
+                        xq_m, xsf_m, cg_buf, swizzled=sw, out_sf=osf_p, max_ctas=mc
+                    )
+                    _assert_mxfp8_exact(gq, gsf, rq_c, rsf_c, f"Direct MXFP8 contig ({p_mcta},{k_mcta}) sw={sw} max_ctas={mc}")
+                    osf_p.fill_(0xAB)
+                    gq, gsf = lamport_all_gather_mxfp8(
+                        xq_m, xsf_m, cg_buf, swizzled=sw, out_sf=osf_p, dst_row_indices=zz_m, max_ctas=mc
+                    )
+                    _assert_mxfp8_exact(gq, gsf, rq_g, rsf_g, f"Direct MXFP8 glob ({p_mcta},{k_mcta}) sw={sw} max_ctas={mc}")
+                    osf_p.fill_(0xAB)
+                    gq, gsf = lamport_all_gather_mxfp8(
+                        xq_m, xsf_m, cg_buf, swizzled=sw, out_sf=osf_p, dst_row_indices=loc_m, max_ctas=mc
+                    )
+                    _assert_mxfp8_exact(gq, gsf, rq_l, rsf_l, f"Direct MXFP8 loc ({p_mcta},{k_mcta}) sw={sw} max_ctas={mc}")
+
+        # Large MXFP8 AG max_ctas switching + gemm_reduce_scatter interop
+        for mc in (24, None, 32):
+            osf_big_cg.fill_(0xAB)
+            gq, gsf = lamport_all_gather_mxfp8(
+                xq_big_cg, xsf_big_cg, cg_buf, swizzled=True, out_q=oq_big_cg, out_sf=osf_big_cg, max_ctas=mc
+            )
+            rq, rsf = _ref_ag_mxfp8(xq_big_cg, xsf_big_cg, world_size, swizzled=True)
+            _assert_mxfp8_exact(gq, gsf, rq, rsf, f"Large MXFP8 contig max_ctas={mc}")
+            osf_big_sc.fill_(0xAB)
+            gq, gsf = lamport_all_gather_mxfp8(
+                xq_big_cg, xsf_big_cg, cg_buf, swizzled=True, out_q=oq_big_sc, out_sf=osf_big_sc,
+                dst_row_indices=idx_big_loc_cg, max_ctas=mc,
+            )
+            rq, rsf = _ref_ag_mxfp8(
+                xq_big_cg, xsf_big_cg, world_size, swizzled=True, dst_row_indices=idx_big_loc_cg, is_local_idx=True
+            )
+            _assert_mxfp8_exact(gq, gsf, rq, rsf, f"Large MXFP8 local scatter max_ctas={mc}")
+        _ = gemm_reduce_scatter(a_cg, b_cg, cg_buf, out=out_grs_cg)
+
+        if cg_buf.use_multicast:
+            import torch.distributed._symmetric_memory as symm_mem
+
+            p_dm = 8192 // world_size
+            pm_dm, pg_dm = mxfp8_swizzled_scale_shape(world_size * p_dm, 7168)
+            sq0 = symm_mem.empty((world_size * p_dm * 7168,), dtype=torch.uint8, device=dev)
+            hq0 = symm_mem.rendezvous(sq0, group=group)
+            sq1 = symm_mem.empty((world_size * p_dm * 7168,), dtype=torch.uint8, device=dev)
+            hq1 = symm_mem.rendezvous(sq1, group=group)
+            ssf0 = symm_mem.empty((pm_dm * pg_dm,), dtype=torch.uint8, device=dev)
+            hsf0 = symm_mem.rendezvous(ssf0, group=group)
+            ssf1 = symm_mem.empty((pm_dm * pg_dm,), dtype=torch.uint8, device=dev)
+            hsf1 = symm_mem.rendezvous(ssf1, group=group)
+            mcq0, mcq1 = int(hq0.multicast_ptr), int(hq1.multicast_ptr)
+            mcsf0, mcsf1 = int(hsf0.multicast_ptr), int(hsf1.multicast_ptr)
+
+            xq_dm, xsf_dm = _make_mxfp8_inputs(p_dm, 7168, rank, 95000, dev)
+            loc_dm = _make_zigzag_pcp_perm(p_dm, world_size, dev, torch.int32).view(world_size, p_dm)[rank].contiguous()
+            oq0_dm = sq0.view(world_size * p_dm, 7168).view(torch.float8_e4m3fn)
+            oq1_dm = sq1.view(world_size * p_dm, 7168).view(torch.float8_e4m3fn)
+            osf0_dm = ssf0.view(pm_dm, pg_dm)
+            osf1_dm = ssf1.view(pm_dm, pg_dm)
+
+            for mc in (1, 24, 32, None):
+                lamport_all_gather_mxfp8(
+                    xq_dm, xsf_dm, cg_buf, swizzled=True, out_q=oq0_dm, out_sf=osf0_dm,
+                    out_q_mc_ptr=mcq0, out_sf_mc_ptr=mcsf0, max_ctas=mc,
+                )
+                _assert_mxfp8_exact(
+                    oq0_dm, osf0_dm, *_ref_ag_mxfp8(xq_dm, xsf_dm, world_size, swizzled=True),
+                    f"DirectMC MXFP8 contig max_ctas={mc}",
+                )
+                lamport_all_gather_mxfp8(
+                    xq_dm, xsf_dm, cg_buf, swizzled=True, out_q=oq1_dm, out_sf=osf1_dm,
+                    dst_row_indices=loc_dm, out_q_mc_ptr=mcq1, out_sf_mc_ptr=mcsf1, max_ctas=mc,
+                )
+                _assert_mxfp8_exact(
+                    oq1_dm, osf1_dm,
+                    *_ref_ag_mxfp8(xq_dm, xsf_dm, world_size, swizzled=True, dst_row_indices=loc_dm, is_local_idx=True),
+                    f"DirectMC MXFP8 local scatter max_ctas={mc}",
+                )
+
+            # CUDA Graph mixing Direct Decode (max_ctas=48), Direct MC (max_ctas=24), Large (max_ctas=32)
+            xq_d192, xsf_d192 = _make_mxfp8_inputs(192, 7168, rank, 96000, dev)
+            pm_192, pg_192 = mxfp8_swizzled_scale_shape(world_size * 192, 7168)
+            oq_d192 = torch.empty((world_size * 192, 7168), dtype=torch.float8_e4m3fn, device=dev)
+            osf_d192 = torch.empty((pm_192, pg_192), dtype=torch.uint8, device=dev)
+            lamport_all_gather_mxfp8(xq_d192, xsf_d192, cg_buf, swizzled=True, out_q=oq_d192, out_sf=osf_d192, max_ctas=48)
+            lamport_all_gather_mxfp8(
+                xq_dm, xsf_dm, cg_buf, swizzled=True, out_q=oq0_dm, out_sf=osf0_dm,
+                out_q_mc_ptr=mcq0, out_sf_mc_ptr=mcsf0, max_ctas=24,
+            )
+            lamport_all_gather_mxfp8(
+                xq_big_cg, xsf_big_cg, cg_buf, swizzled=True, out_q=oq_big_cg, out_sf=osf_big_cg, max_ctas=32
+            )
+            lamport_all_gather_mxfp8(
+                xq_dm, xsf_dm, cg_buf, swizzled=True, out_q=oq1_dm, out_sf=osf1_dm,
+                dst_row_indices=loc_dm, out_q_mc_ptr=mcq1, out_sf_mc_ptr=mcsf1, max_ctas=24,
+            )
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+
+            g_mcta = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_mcta):
+                lamport_all_gather_mxfp8(
+                    xq_d192, xsf_d192, cg_buf, swizzled=True, out_q=oq_d192, out_sf=osf_d192, max_ctas=48
+                )
+                lamport_all_gather_mxfp8(
+                    xq_dm, xsf_dm, cg_buf, swizzled=True, out_q=oq0_dm, out_sf=osf0_dm,
+                    out_q_mc_ptr=mcq0, out_sf_mc_ptr=mcsf0, max_ctas=24,
+                )
+                lamport_all_gather_mxfp8(
+                    xq_big_cg, xsf_big_cg, cg_buf, swizzled=True, out_q=oq_big_cg, out_sf=osf_big_cg, max_ctas=32
+                )
+                lamport_all_gather_mxfp8(
+                    xq_dm, xsf_dm, cg_buf, swizzled=True, out_q=oq1_dm, out_sf=osf1_dm,
+                    dst_row_indices=loc_dm, out_q_mc_ptr=mcq1, out_sf_mc_ptr=mcsf1, max_ctas=24,
+                )
+
+            for it in range(10):
+                nq_192, nsf_192 = _make_mxfp8_inputs(192, 7168, rank, 97000 + it * 7, dev)
+                nq_dm, nsf_dm = _make_mxfp8_inputs(p_dm, 7168, rank, 98000 + it * 11, dev)
+                xq_d192.copy_(nq_192)
+                xsf_d192.copy_(nsf_192)
+                xq_dm.copy_(nq_dm)
+                xsf_dm.copy_(nsf_dm)
+                osf_d192.fill_(0xAB)
+                g_mcta.replay()
+                if it in (0, 9):
+                    _assert_mxfp8_exact(
+                        oq_d192, osf_d192, *_ref_ag_mxfp8(xq_d192, xsf_d192, world_size, swizzled=True),
+                        f"CG max_ctas Direct Decode it={it}",
+                    )
+                    _assert_mxfp8_exact(
+                        oq0_dm, osf0_dm, *_ref_ag_mxfp8(xq_dm, xsf_dm, world_size, swizzled=True),
+                        f"CG max_ctas DirectMC contig it={it}",
+                    )
+                    _assert_mxfp8_exact(
+                        oq1_dm, osf1_dm,
+                        *_ref_ag_mxfp8(xq_dm, xsf_dm, world_size, swizzled=True, dst_row_indices=loc_dm, is_local_idx=True),
+                        f"CG max_ctas DirectMC local scatter it={it}",
+                    )
+            del sq0, sq1, ssf0, ssf1, hq0, hq1, hsf0, hsf1
 
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)

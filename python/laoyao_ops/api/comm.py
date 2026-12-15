@@ -74,6 +74,14 @@ def _get_aot_fn(op_name: str, key: StaticKey, device_index: int) -> Any:
     return fn
 
 
+def _validate_max_ctas(op_name: str, max_ctas: Optional[int]) -> int:
+    if max_ctas is None:
+        return 0
+    if isinstance(max_ctas, bool) or not isinstance(max_ctas, int) or max_ctas < 1:
+        raise ValueError(f"{op_name}: max_ctas must be a positive int, got {max_ctas!r}")
+    return max_ctas
+
+
 def _validate_dst_row_indices(
     op_name: str,
     dst_row_indices: torch.Tensor,
@@ -320,6 +328,7 @@ def lamport_all_gather(
     out: Optional[torch.Tensor] = None,
     dst_row_indices: Optional[torch.Tensor] = None,
     out_mc_ptr: Optional[int] = None,
+    max_ctas: Optional[int] = None,
 ) -> torch.Tensor:
     """Lock-free MNNVL Lamport AllGather along dim 0 (`[M, ...] -> [W * M, ...]`).
 
@@ -345,9 +354,13 @@ def lamport_all_gather(
               automatically gathered across ranks otherwise).
         out_mc_ptr: Optional 16-byte aligned NVSwitch multicast base address of `out`
             (enables 1-pass zero-entry-barrier direct hardware multicast into `out`).
+        max_ctas: Optional positive int capping launched CTAs (e.g. `24` or `32` to reserve
+            SMs for a concurrent compute stream; must match across all ranks in `comm_buf`).
+            `None` uses the regime default.
     """
     op_name = "lamport_all_gather"
     dev, world_size = _validate_comm_input(op_name, x, comm_buf)
+    max_ctas_i = _validate_max_ctas(op_name, max_ctas)
     if comm_buf.num_stages not in (2, 3):
         raise ValueError(f"{op_name}: unsupported comm_buf.num_stages={comm_buf.num_stages}")
     if out_mc_ptr is not None:
@@ -418,6 +431,7 @@ def lamport_all_gather(
         comm_buf.stage_bytes,
         0 if out_mc_ptr is None else out_mc_ptr,
         comm_buf.num_stages,
+        max_ctas_i,
     )
     return out_buf
 

@@ -308,8 +308,10 @@ def _run_distributed_tests() -> None:
             (64, 1536, 7168),
             (96, 1536, 7168),
             (128, 1536, 7168),
+            (192, 768, 7168),
             (192, 1536, 7168),
             (257, 1536, 7168),
+            (288, 768, 7168),
             (288, 1536, 7168),
             (512, 1536, 7168),
             (1024, 1536, 7168),
@@ -514,8 +516,8 @@ def _run_distributed_tests() -> None:
                 out_2s = gemm_reduce_scatter(a_2s, b_2s, buf_2s)
                 _assert_gemm_rs_close(out_2s, ref_e, ref_s, f"2stage eager P={p_2s}")
 
-            # CUDA Graph capture + 10 replays on num_stages=2 (P=6, P=288, P=1024)
-            cg_ps = (6, 288, 1024)
+            # CUDA Graph capture + 10 replays on num_stages=2 (P=6 small, P=192 direct, P=288, P=1024 SHARP)
+            cg_ps = (6, 192, 288, 1024)
             cg_as = [
                 torch.randn((world_size * p_c, 1536), dtype=torch.bfloat16, device=dev)
                 * (1.0 / (1536**0.5))
@@ -542,6 +544,21 @@ def _run_distributed_tests() -> None:
                         ref_e, ref_s = _ref_gemm_rs_fp32(a_c, b_2s, rank, world_size)
                         _assert_gemm_rs_close(o_c, ref_e, ref_s, f"2stage CG P={p_c} it={it}")
             del buf_2s
+
+            # Also verify 64 MiB num_stages=2 where P=288 runs direct_persist 2-slot + P=1024 SHARP
+            buf_2s64 = create_lamport_comm_buffer(
+                group, stage_bytes=64 * 1024 * 1024, device=dev, use_multicast=True, num_stages=2
+            )
+            for p_2s, cap_2s in ((6, None), (192, 112), (288, None), (1024, None), (288, 112)):
+                torch.manual_seed(17000 + rank * 19 + p_2s + (cap_2s or 0))
+                a_2s = (
+                    torch.randn((world_size * p_2s, 1536), dtype=torch.bfloat16, device=dev)
+                    * (1.0 / (1536**0.5))
+                )
+                ref_e, ref_s = _ref_gemm_rs_fp32(a_2s, b_2s, rank, world_size)
+                out_2s = gemm_reduce_scatter(a_2s, b_2s, buf_2s64, max_ctas=cap_2s)
+                _assert_gemm_rs_close(out_2s, ref_e, ref_s, f"2stage64 eager P={p_2s} cap={cap_2s}")
+            del buf_2s64
 
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)

@@ -193,8 +193,22 @@ def test_lamport_comm_fail_fast_contracts() -> None:
         buf_2s,
         out=empty_mc_out,
         out_mc_ptr=0x20000,
+        max_ctas=24,
     )
     assert empty_mc.shape == (0, 64) and empty_mc.data_ptr() == empty_mc_out.data_ptr()
+
+    # max_ctas fail-fast contracts
+    for bad_mcta in (0, -1, -32, True, False, 1.5, "24"):
+        with pytest.raises(ValueError, match="max_ctas"):
+            lamport_all_gather(x_ag, buf, max_ctas=bad_mcta)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_ctas"):
+            lamport_all_gather(
+                x_ag, buf_2s, out=out_mc_t, out_mc_ptr=0x20000, max_ctas=bad_mcta  # type: ignore[arg-type]
+            )
+    empty_mcta = lamport_all_gather(
+        torch.empty((0, 64), dtype=torch.bfloat16, device=dev), buf, max_ctas=16
+    )
+    assert empty_mcta.shape == (0, 64)
 
 
 # ---------------------------------------------------------------------------
@@ -1054,6 +1068,111 @@ def _run_distributed_tests() -> None:
                     _assert_ag_exact(out_big_ag_cg, _ref_all_gather(x_big_ag_cg, world_size), f"CG DirectMC+LargeAG it={it}")
 
             del buf_2s, symm_o0, symm_o1, hdl_o0, hdl_o1
+
+        # 8. max_ctas Eager + CUDA Graph matrix across Direct, Large, and Direct MC paths
+        #    (exercises grid-stride Direct AG, local idx gather, Large CTA-count switching + RS
+        #    interop, and Direct MC with max_ctas=1/24/32/None).
+        x_dir_mc = torch.randn((192, 7168), dtype=torch.bfloat16, device=dev)
+        zz_dir = _make_zigzag_pcp_perm(192, world_size, dev, torch.int32)
+        loc_dir = zz_dir.view(world_size, 192)[rank].contiguous()
+        ref_dir_c = _ref_all_gather(x_dir_mc, world_size)
+        ref_dir_g = _ref_scatter_ag(x_dir_mc, zz_dir, world_size, is_local=False)
+        ref_dir_l = _ref_scatter_ag(x_dir_mc, loc_dir, world_size, is_local=True)
+        for mc in (1, 16, 48):
+            _assert_ag_exact(
+                lamport_all_gather(x_dir_mc, cg_buf, max_ctas=mc),
+                ref_dir_c,
+                f"Direct AG max_ctas={mc}",
+            )
+            _assert_ag_exact(
+                lamport_all_gather(x_dir_mc, cg_buf, dst_row_indices=zz_dir, max_ctas=mc),
+                ref_dir_g,
+                f"Direct AG global scatter max_ctas={mc}",
+            )
+            _assert_ag_exact(
+                lamport_all_gather(x_dir_mc, cg_buf, dst_row_indices=loc_dir, max_ctas=mc),
+                ref_dir_l,
+                f"Direct AG local scatter max_ctas={mc}",
+            )
+
+        # Large AG with max_ctas=24 -> max_ctas=None (96) -> Large RS interop
+        t_lg_mcta = 8192 // world_size
+        x_lg_mcta = torch.randn((t_lg_mcta, 7168), dtype=torch.bfloat16, device=dev)
+        loc_lg_mcta = _make_zigzag_pcp_perm(t_lg_mcta, world_size, dev, torch.int32).view(
+            world_size, t_lg_mcta
+        )[rank].contiguous()
+        for mc in (24, None, 32):
+            _assert_ag_exact(
+                lamport_all_gather(x_lg_mcta, cg_buf, max_ctas=mc),
+                _ref_all_gather(x_lg_mcta, world_size),
+                f"Large AG max_ctas={mc}",
+            )
+            _assert_ag_exact(
+                lamport_all_gather(x_lg_mcta, cg_buf, dst_row_indices=loc_lg_mcta, max_ctas=mc),
+                _ref_scatter_ag(x_lg_mcta, loc_lg_mcta, world_size, is_local=True),
+                f"Large AG local scatter max_ctas={mc}",
+            )
+        x_rs_after = torch.randn((world_size * t_lg_mcta, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+        _assert_rs_parity(
+            lamport_reduce_scatter(x_rs_after, cg_buf),
+            _ref_reduce_scatter_fp32(x_rs_after, rank, world_size),
+            "Large RS after Large AG max_ctas=32",
+        )
+
+        if cg_buf.use_multicast:
+            import torch.distributed._symmetric_memory as symm_mem
+
+            m_dm = 8192 // world_size
+            symm_dm0 = symm_mem.empty((world_size * m_dm * 7168,), dtype=torch.bfloat16, device=dev)
+            hdl_dm0 = symm_mem.rendezvous(symm_dm0, group=group)
+            symm_dm1 = symm_mem.empty((world_size * m_dm * 7168,), dtype=torch.bfloat16, device=dev)
+            hdl_dm1 = symm_mem.rendezvous(symm_dm1, group=group)
+            mc_dm0, mc_dm1 = int(hdl_dm0.multicast_ptr), int(hdl_dm1.multicast_ptr)
+            o_dm0 = symm_dm0.view(world_size * m_dm, 7168)
+            o_dm1 = symm_dm1.view(world_size * m_dm, 7168)
+            for mc in (1, 24, 32, None):
+                lamport_all_gather(x_lg_mcta, cg_buf, out=o_dm0, out_mc_ptr=mc_dm0, max_ctas=mc)
+                assert torch.equal(o_dm0, _ref_all_gather(x_lg_mcta, world_size)), f"DirectMC max_ctas={mc}"
+                lamport_all_gather(
+                    x_lg_mcta, cg_buf, out=o_dm1, dst_row_indices=loc_lg_mcta, out_mc_ptr=mc_dm1, max_ctas=mc
+                )
+                assert torch.equal(
+                    o_dm1, _ref_scatter_ag(x_lg_mcta, loc_lg_mcta, world_size, is_local=True)
+                ), f"DirectMC local scatter max_ctas={mc}"
+
+            # CUDA Graph mixing max_ctas across Direct MC (24), Direct (32), Large (32), and default
+            o_dir_cg = torch.empty((world_size * 192, 7168), dtype=torch.bfloat16, device=dev)
+            o_lg_cg = torch.empty((world_size * m_dm, 7168), dtype=torch.bfloat16, device=dev)
+            lamport_all_gather(x_lg_mcta, cg_buf, out=o_dm0, out_mc_ptr=mc_dm0, max_ctas=24)
+            lamport_all_gather(x_dir_mc, cg_buf, out=o_dir_cg, max_ctas=32)
+            lamport_all_gather(x_lg_mcta, cg_buf, out=o_lg_cg, max_ctas=32)
+            lamport_all_gather(x_lg_mcta, cg_buf, out=o_dm1, dst_row_indices=loc_lg_mcta, out_mc_ptr=mc_dm1, max_ctas=24)
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+
+            g_mcta = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_mcta):
+                lamport_all_gather(x_lg_mcta, cg_buf, out=o_dm0, out_mc_ptr=mc_dm0, max_ctas=24)
+                lamport_all_gather(x_dir_mc, cg_buf, out=o_dir_cg, max_ctas=32)
+                lamport_all_gather(x_lg_mcta, cg_buf, out=o_lg_cg, max_ctas=32)
+                lamport_all_gather(
+                    x_lg_mcta, cg_buf, out=o_dm1, dst_row_indices=loc_lg_mcta, out_mc_ptr=mc_dm1, max_ctas=24
+                )
+
+            for it in range(10):
+                torch.manual_seed(29000 + it * 11 + rank)
+                x_lg_mcta.copy_(torch.randn_like(x_lg_mcta))
+                x_dir_mc.copy_(torch.randn_like(x_dir_mc))
+                g_mcta.replay()
+                if it in (0, 9):
+                    ref_l = _ref_all_gather(x_lg_mcta, world_size)
+                    assert torch.equal(o_dm0, ref_l), f"CG max_ctas DirectMC it={it}"
+                    _assert_ag_exact(o_dir_cg, _ref_all_gather(x_dir_mc, world_size), f"CG max_ctas Direct it={it}")
+                    _assert_ag_exact(o_lg_cg, ref_l, f"CG max_ctas Large it={it}")
+                    assert torch.equal(
+                        o_dm1, _ref_scatter_ag(x_lg_mcta, loc_lg_mcta, world_size, is_local=True)
+                    ), f"CG max_ctas DirectMC scatter it={it}"
+            del symm_dm0, symm_dm1, hdl_dm0, hdl_dm1
 
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)
