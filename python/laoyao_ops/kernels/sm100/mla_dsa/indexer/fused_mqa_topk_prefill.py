@@ -85,7 +85,11 @@ def dsa_fused_mqa_topk_prefill_workspace_bytes(
         grid_ctas = min(num_q_tokens, sm_count)
         slab_rows_per_cta = (num_q_tokens + grid_ctas - 1) // grid_ctas
     slab_bytes = _align_up_256(grid_ctas * slab_rows_per_cta * _SLAB_U32_PER_ROW * 4)
-    return slab_bytes + 256
+    dyn_bytes = 0
+    if num_q_tokens > sm_count * 6 and num_q_tokens < (1 << 29):
+        max_items = (num_q_tokens + 5) // 6 + sm_count
+        dyn_bytes = 256 + 3 * _align_up_256(max_items * 4)
+    return slab_bytes + dyn_bytes + 256
 
 
 def get_dsa_fused_mqa_topk_prefill_aot_specs() -> list[CudaAotSpec]:

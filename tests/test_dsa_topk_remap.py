@@ -786,6 +786,88 @@ def test_dsa_fused_mqa_topk_prefill_skewed() -> None:
     print("[PASS] test_dsa_fused_mqa_topk_prefill_skewed")
 
 
+def test_dsa_fused_mqa_topk_prefill_dynamic_lpt_and_t32() -> None:
+    """Verify LPT dynamic work-stealing, short-row pre-pass, T=25..32 tau fix, and CUDA Graph replay."""
+    torch.manual_seed(850)
+    dev = torch.device("cuda")
+    top_k = 2048
+    m_pcp, n_pcp = 4096, 36864
+
+    q = torch.randint(0, 256, (m_pcp, 32, 64), dtype=torch.uint8, device=dev)
+    q_sc = torch.full((m_pcp, 32), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+    k = torch.randint(0, 256, (n_pcp, 64), dtype=torch.uint8, device=dev)
+    k_sc = torch.full((n_pcp,), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+    w = torch.rand((m_pcp, 32), dtype=torch.float32, device=dev) + 0.1
+    cu_ks = torch.zeros((m_pcp,), dtype=torch.int32, device=dev)
+
+    # 1. All-short (M=4096, all <= top_k): fast short-row pre-pass exits before dynamic queue
+    ke_short = torch.randint(0, top_k + 1, (m_pcp,), dtype=torch.int32, device=dev)
+    out_short = dsa_fused_mqa_topk_prefill(
+        q, k, k_sc, w, cu_ks, ke_short, q_scales=q_sc, kv_format=KVCacheFormat.MXFP4, top_k=top_k
+    )
+    for r in (0, 1, 511, 2047, 4095):
+        ln = int(ke_short[r].item())
+        exp = torch.cat([torch.arange(ln, dtype=torch.int32, device=dev), torch.full((top_k - ln,), -1, dtype=torch.int32, device=dev)])
+        assert torch.equal(out_short[r], exp), f"all-short row {r} mismatch"
+
+    # 2. Single-active row surrounded by short rows (exercises [first_act, last_act] span = 1)
+    ke_one = torch.full((m_pcp,), 500, dtype=torch.int32, device=dev)
+    ke_one[2500] = 4096
+    _check_fused_mqa_topk(
+        q, k, k_sc, w, cu_ks, ke_one,
+        q_scales=q_sc, kv_format=KVCacheFormat.MXFP4, top_k=top_k,
+        label="single_active_t32", check_rows=[0, 2499, 2500, 2501, 4095],
+    )
+
+    # 3. T=25..32 (ke = 3200..4096) + mixed packed varlen + alternating short/long holes
+    ke_t32 = torch.cat([
+        torch.full((1024,), 3328, dtype=torch.int32, device=dev),   # T=26
+        torch.full((1024,), 4096, dtype=torch.int32, device=dev),   # T=32
+        torch.full((1024,), 1000, dtype=torch.int32, device=dev),   # short hole
+        torch.full((1024,), n_pcp, dtype=torch.int32, device=dev),  # long tail
+    ])
+    _check_fused_mqa_topk(
+        q, k, k_sc, w, cu_ks, ke_t32,
+        q_scales=q_sc, kv_format=KVCacheFormat.MXFP4, top_k=top_k,
+        label="packed_t26_t32_hole_long", check_rows=[0, 1023, 1024, 2047, 2048, 3071, 3072, 4095],
+    )
+
+    # 4. PCP8 Zigzag Rank0 & Rank1 (two separated causal intervals per rank)
+    for rank in (0, 1):
+        seg = 2048
+        p0 = torch.arange(rank * seg, (rank + 1) * seg, dtype=torch.int32, device=dev) + 1
+        p1 = torch.arange(32768 - (rank + 1) * seg, 32768 - rank * seg, dtype=torch.int32, device=dev) + 1
+        ke_zig = torch.cat([p0, p1])
+        _check_fused_mqa_topk(
+            q, k, k_sc, w, cu_ks, ke_zig,
+            q_scales=q_sc, kv_format=KVCacheFormat.MXFP4, top_k=top_k,
+            label=f"pcp8_zigzag_rank{rank}", check_rows=[0, 1024, 2047, 2048, 3072, 4095],
+        )
+
+    # 5. CUDA Graph capture/replay with dynamic LPT queue mutated across replays
+    g_ke = ke_t32.clone()
+    g_out = torch.empty((m_pcp, top_k), dtype=torch.int32, device=dev)
+    dsa_fused_mqa_topk_prefill(
+        q, k, k_sc, w, cu_ks, g_ke, q_scales=q_sc, kv_format=KVCacheFormat.MXFP4, top_k=top_k, out=g_out
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        dsa_fused_mqa_topk_prefill(
+            q, k, k_sc, w, cu_ks, g_ke, q_scales=q_sc, kv_format=KVCacheFormat.MXFP4, top_k=top_k, out=g_out
+        )
+    for new_ke in (ke_short, ke_one, ke_t32):
+        g_ke.copy_(new_ke)
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = dsa_fused_mqa_topk_prefill(
+            q, k, k_sc, w, cu_ks, new_ke, q_scales=q_sc, kv_format=KVCacheFormat.MXFP4, top_k=top_k
+        )
+        assert torch.equal(torch.sort(g_out, dim=-1).values, torch.sort(eager, dim=-1).values)
+
+    print("[PASS] test_dsa_fused_mqa_topk_prefill_dynamic_lpt_and_t32")
+
+
 # ---------------------------------------------------------------------------
 # 3. sparse_mla_index_remap Tests
 # ---------------------------------------------------------------------------
@@ -939,6 +1021,7 @@ def main() -> None:
     test_dsa_topk_select()
     test_dsa_fused_mqa_topk_prefill()
     test_dsa_fused_mqa_topk_prefill_skewed()
+    test_dsa_fused_mqa_topk_prefill_dynamic_lpt_and_t32()
     test_sparse_mla_index_remap()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
     print("ALL DSA TOPK & INDEX REMAP TESTS PASSED!")
