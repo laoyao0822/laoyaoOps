@@ -3188,17 +3188,17 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
           const uint32_t rem_tiles = __shfl_sync(0xFFFFFFFFu, m_T2 - kSampTiles, 0);
           uint32_t mc_init = max(max4_uniform(sm.sel[wg].warp_aux[0]), max4_uniform(sm.sel[wg].warp_aux[1]));
           if constexpr (!kShortSample) {
-            uint32_t cta_st = 0u;
             if (__shfl_sync(0xFFFFFFFFu, sm.sel[wg].meta[8], 0) == 0x3Fu) {
               bar_sync(4u, 384u);
               if ((sm.sel[0].meta[9] | sm.sel[1].meta[9] | sm.sel[2].meta[9]) != 0u) {
                 if (tid_wg == 0u) sm.wg_mc[0][wg] = mc_init;
                 bar_sync(4u, 384u);
                 mc_init = max(sm.wg_mc[0][0], max(sm.wg_mc[0][1], sm.wg_mc[0][2]));
-                cta_st = 3u;  // bit 0: sync_cta=1, bit 1: next mc_slot=1
+                if (tid_wg == 0u) sm.sel[wg].meta[9] = 3u;  // bit 0: sync_cta=1, bit 1: next mc_slot=1
               }
+            } else {
+              if (tid_wg == 0u) sm.sel[wg].meta[9] = 0u;
             }
-            if (tid_wg == 0u) sm.sel[wg].meta[9] = cta_st;
             bar_sync(bar_id, 128u);
           }
           const uint32_t init_stride =
@@ -3272,10 +3272,12 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
                       const uint32_t slot = (cta_st >> 1) & 1u;
                       if (tid_wg == 0u) {
                         sm.wg_mc[slot][wg] = trigger_mc;
-                        sm.sel[wg].meta[9] = cta_st ^ 2u;
                       }
                       bar_sync(4u, 384u);
                       trigger_mc = max(sm.wg_mc[slot][0], max(sm.wg_mc[slot][1], sm.wg_mc[slot][2]));
+                      if (tid_wg == 0u) {
+                        sm.sel[wg].meta[9] = cta_st ^ 2u;
+                      }
                     }
                   }
                   uint32_t mc_post = trigger_mc;
