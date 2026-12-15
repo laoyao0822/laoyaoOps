@@ -455,6 +455,12 @@ __global__ void __launch_bounds__(kThreads, 16)
   }
 
   if (role == kRoleKvMla) {
+    const int64_t slot = (p.mla_cache_u8 != nullptr)
+                             ? load_slot(p.mla_slot_mapping, tok, p.num_mla_slots, p.mla_slot_is_i64)
+                             : -1;
+    if (p.out_kv == nullptr && slot < 0) {
+      return;
+    }
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31u;
     const int64_t col = static_cast<int64_t>(tid) * 4;
@@ -477,11 +483,10 @@ __global__ void __launch_bounds__(kThreads, 16)
       const float yv[4] = {f0.x * rstd * w[0], f0.y * rstd * w[1], f1.x * rstd * w[2], f1.y * rstd * w[3]};
       y_u2 = pack_f32x4_to_bf16x4(yv);
     }
-    *reinterpret_cast<uint2*>(p.out_kv + tok * p.out_kv_stride + col) = y_u2;
+    if (p.out_kv != nullptr) {
+      *reinterpret_cast<uint2*>(p.out_kv + tok * p.out_kv_stride + col) = y_u2;
+    }
 
-    const int64_t slot = (p.mla_cache_u8 != nullptr)
-                             ? load_slot(p.mla_slot_mapping, tok, p.num_mla_slots, p.mla_slot_is_i64)
-                             : -1;
     if (slot < 0) {
       return;
     }
@@ -680,13 +685,16 @@ __global__ void __launch_bounds__(kThreads)
     const float inv_kv = __fdiv_rn(1.0f, static_cast<float>(kv_dim));
 
     for (int64_t tok = tok_start; tok < tok_end; ++tok) {
-      const __nv_bfloat16* kv_row = p.kv_c + tok * p.kv_c_stride;
-      const __nv_bfloat16* k_pe_row = p.k_pe + tok * p.k_pe_stride;
-      __nv_bfloat16* kv_out_row = p.out_kv + tok * p.out_kv_stride;
-
       const int64_t slot = (p.mla_cache_u8 != nullptr)
                                ? load_slot(p.mla_slot_mapping, tok, p.num_mla_slots, p.mla_slot_is_i64)
                                : -1;
+      if (p.out_kv == nullptr && slot < 0) {
+        continue;
+      }
+      const __nv_bfloat16* kv_row = p.kv_c + tok * p.kv_c_stride;
+      const __nv_bfloat16* k_pe_row = p.k_pe + tok * p.k_pe_stride;
+      __nv_bfloat16* kv_out_row = (p.out_kv != nullptr) ? (p.out_kv + tok * p.out_kv_stride) : nullptr;
+
       uint8_t* mla_dst = nullptr;
       if (slot >= 0) {
         int64_t b_idx = 0;
@@ -713,7 +721,9 @@ __global__ void __launch_bounds__(kThreads)
             const float v = __bfloat162float(kv_row[col + i]) * rstd *
                             load_weight_f32(p.kv_norm_weight, col + i, p.kv_w_is_fp32);
             const __nv_bfloat16 vb = __float2bfloat16(v);
-            kv_out_row[col + i] = vb;
+            if (kv_out_row != nullptr) {
+              kv_out_row[col + i] = vb;
+            }
             yf[i] = __bfloat162float(vb);
           }
           if (mla_dst != nullptr) {
@@ -742,7 +752,9 @@ __global__ void __launch_bounds__(kThreads)
           const float v = __bfloat162float(kv_row[i]) * rstd *
                           load_weight_f32(p.kv_norm_weight, i, p.kv_w_is_fp32);
           const __nv_bfloat16 vb = __float2bfloat16(v);
-          kv_out_row[i] = vb;
+          if (kv_out_row != nullptr) {
+            kv_out_row[i] = vb;
+          }
           if (mla_dst != nullptr) {
             const float vf = __bfloat162float(vb);
             mla_dst[i] = cvt_f32_to_e4m3(has_scale ? __fdiv_rn(vf, k_scale) : vf);
@@ -759,7 +771,9 @@ __global__ void __launch_bounds__(kThreads)
           const float v = __bfloat162float(kv_row[i]) * rstd *
                           load_weight_f32(p.kv_norm_weight, i, p.kv_w_is_fp32);
           const __nv_bfloat16 vb = __float2bfloat16(v);
-          kv_out_row[i] = vb;
+          if (kv_out_row != nullptr) {
+            kv_out_row[i] = vb;
+          }
           if (mla_dst != nullptr) {
             store_u16_any(mla_dst + i * 2, bf16_to_u16(vb));
           }
@@ -946,12 +960,13 @@ void RunDsaFusedPrologue(
     int32_t has_mla_cache,
     int32_t has_mla_k_scale,
     int32_t has_index_cache,
-    int32_t index_mx_scale) {
+    int32_t index_mx_scale,
+    int32_t write_kv_out) {
   TVM_FFI_ICHECK_EQ(q_c.device().device_type, kDLCUDA);
   const int dev_id = q_c.device().device_id;
 
   TVM_FFI_ICHECK(is_bf16(q_c) && is_bf16(kv_c) && is_bf16(k_pe) && is_bf16(index_k));
-  TVM_FFI_ICHECK(is_bf16(out_q) && is_bf16(out_kv));
+  TVM_FFI_ICHECK(is_bf16(out_q));
   TVM_FFI_ICHECK(is_bf16(q_norm_weight) || is_fp32(q_norm_weight));
   TVM_FFI_ICHECK(is_bf16(kv_norm_weight) || is_fp32(kv_norm_weight));
   TVM_FFI_ICHECK(is_bf16(k_norm_weight) || is_fp32(k_norm_weight));
@@ -962,7 +977,6 @@ void RunDsaFusedPrologue(
   TVM_FFI_ICHECK_EQ(k_pe.ndim(), 2);
   TVM_FFI_ICHECK_EQ(index_k.ndim(), 2);
   TVM_FFI_ICHECK_EQ(out_q.ndim(), 2);
-  TVM_FFI_ICHECK_EQ(out_kv.ndim(), 2);
 
   const int64_t T = q_c.size(0);
   const int64_t q_dim = q_c.size(1);
@@ -982,15 +996,18 @@ void RunDsaFusedPrologue(
   TVM_FFI_ICHECK_EQ(index_k.size(0), T);
   TVM_FFI_ICHECK_EQ(out_q.size(0), T);
   TVM_FFI_ICHECK_EQ(out_q.size(1), q_dim);
-  TVM_FFI_ICHECK_EQ(out_kv.size(0), T);
-  TVM_FFI_ICHECK_EQ(out_kv.size(1), kv_dim);
 
   TVM_FFI_ICHECK_EQ(q_c.stride(1), 1);
   TVM_FFI_ICHECK_EQ(kv_c.stride(1), 1);
   TVM_FFI_ICHECK(rope_dim == 0 || k_pe.stride(1) == 1);
   TVM_FFI_ICHECK_EQ(index_k.stride(1), 1);
   TVM_FFI_ICHECK_EQ(out_q.stride(1), 1);
-  TVM_FFI_ICHECK_EQ(out_kv.stride(1), 1);
+  if (write_kv_out != 0) {
+    TVM_FFI_ICHECK(is_bf16(out_kv) && out_kv.ndim() == 2);
+    TVM_FFI_ICHECK_EQ(out_kv.size(0), T);
+    TVM_FFI_ICHECK_EQ(out_kv.size(1), kv_dim);
+    TVM_FFI_ICHECK_EQ(out_kv.stride(1), 1);
+  }
 
   TVM_FFI_ICHECK(q_norm_weight.ndim() == 1 && q_norm_weight.IsContiguous() && q_norm_weight.size(0) == q_dim);
   TVM_FFI_ICHECK(kv_norm_weight.ndim() == 1 && kv_norm_weight.IsContiguous() && kv_norm_weight.size(0) == kv_dim);
@@ -1018,14 +1035,14 @@ void RunDsaFusedPrologue(
   params.k_norm_weight = k_norm_weight.data_ptr();
   params.k_norm_bias = k_norm_bias.data_ptr();
   params.out_q = static_cast<__nv_bfloat16*>(out_q.data_ptr());
-  params.out_kv = static_cast<__nv_bfloat16*>(out_kv.data_ptr());
+  params.out_kv = (write_kv_out != 0) ? static_cast<__nv_bfloat16*>(out_kv.data_ptr()) : nullptr;
 
   params.q_c_stride = q_c.stride(0);
   params.kv_c_stride = kv_c.stride(0);
   params.k_pe_stride = k_pe.stride(0);
   params.index_k_stride = index_k.stride(0);
   params.out_q_stride = out_q.stride(0);
-  params.out_kv_stride = out_kv.stride(0);
+  params.out_kv_stride = (write_kv_out != 0) ? out_kv.stride(0) : 0;
 
   params.num_tokens = T;
   params.q_dim = q_dim;
@@ -1135,8 +1152,9 @@ void RunDsaFusedPrologue(
       ((reinterpret_cast<uintptr_t>(params.q_norm_weight) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(params.kv_c) & 7u) == 0u) &&
       ((static_cast<uint64_t>(params.kv_c_stride) & 3ull) == 0ull) &&
-      ((reinterpret_cast<uintptr_t>(params.out_kv) & 7u) == 0u) &&
-      ((static_cast<uint64_t>(params.out_kv_stride) & 3ull) == 0ull) &&
+      (params.out_kv == nullptr ||
+       (((reinterpret_cast<uintptr_t>(params.out_kv) & 7u) == 0u) &&
+        ((static_cast<uint64_t>(params.out_kv_stride) & 3ull) == 0ull))) &&
       ((reinterpret_cast<uintptr_t>(params.kv_norm_weight) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(params.k_pe) & 7u) == 0u) &&
       ((static_cast<uint64_t>(params.k_pe_stride) & 3ull) == 0ull) &&
@@ -1154,7 +1172,9 @@ void RunDsaFusedPrologue(
   if (has_index_cache != 0 && params.num_index_slots > 0) {
     params.role_map[num_roles++] = kRoleIndexK;
   }
-  params.role_map[num_roles++] = kRoleKvMla;
+  if (params.out_kv != nullptr || (has_mla_cache != 0 && params.num_mla_slots > 0)) {
+    params.role_map[num_roles++] = kRoleKvMla;
+  }
   params.role_map[num_roles++] = kRoleQNorm;
   if (has_topk != 0 && params.topk > 0) {
     params.role_map[num_roles++] = kRoleFillTopk;

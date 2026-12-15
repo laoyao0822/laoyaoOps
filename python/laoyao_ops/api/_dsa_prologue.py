@@ -293,22 +293,29 @@ def dsa_fused_prologue(
     k_norm_eps: Optional[float] = None,
     out_q: Optional[torch.Tensor] = None,
     out_kv: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    write_kv_out: bool = True,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Fused 4-CTA/token Blackwell SM100/SM103 DSA prologue with PDL.
 
-    In one launch (`grid=(T, 4)`):
+    In one launch (`grid=(T, num_active_roles)`):
     - `q_c` RMSNorm -> `out_q` (`[T, q_dim]` BF16)
-    - `kv_c` RMSNorm -> `out_kv` (`[T, kv_dim]` BF16) + paged MLA KV cache insert
-      (`FP8_E4M3` plain 576B, `FP8_DS_MLA` 656B, or `BF16` 1152B)
+    - `kv_c` RMSNorm -> optional `out_kv` (`[T, kv_dim]` BF16 when `write_kv_out=True`)
+      + paged MLA KV cache insert (`FP8_E4M3` plain 576B, `FP8_DS_MLA` 656B, or `BF16` 1152B)
     - `index_k` LayerNorm (BF16-rounded) + `FP8_E4M3` (132B) or `MXFP4` (68B)
       block-planar paged insert
     - Vectorized `int4` `-1` fill of `topk_indices_buffer[:T, :]`
 
+    When `write_kv_out=False`, skips allocating and writing `out_kv` (returns `(out_q, None)`)
+    and early-exits padding tokens (`mla_slot_mapping < 0`) before reading `kv_c`.
     When `mla_kv_format == KVCacheFormat.FP8_E4M3` and `mla_k_scale is None`, uses unit scale `1.0`.
     """
     op = "dsa_fused_prologue"
     if not isinstance(index_mx_scale, bool):
         raise ValueError(f"{op}: index_mx_scale must be a bool, got {type(index_mx_scale).__name__}")
+    if not isinstance(write_kv_out, bool):
+        raise ValueError(f"{op}: write_kv_out must be a bool, got {type(write_kv_out).__name__}")
+    if not write_kv_out and out_kv is not None:
+        raise ValueError(f"{op}: out_kv must be None when write_kv_out=False")
 
     mla_fmt, mla_fmt_code = _parse_kv_format(op, "mla_kv_format", mla_kv_format, _MLA_FMT_CODES)
     idx_fmt, idx_fmt_code = _parse_kv_format(op, "index_kv_format", index_kv_format, _IDX_FMT_CODES)
@@ -402,8 +409,12 @@ def dsa_fused_prologue(
             raise ValueError(f"{op}: out_q must be on {dev}, got {out_q.device}")
         oq = out_q
 
-    if out_kv is None:
-        okv = torch.empty((t_tokens, kv_dim), dtype=torch.bfloat16, device=dev)
+    if not write_kv_out:
+        okv_arg = _dummy(torch.bfloat16, (1, 1), dev)
+        okv_ret: Optional[torch.Tensor] = None
+    elif out_kv is None:
+        okv_arg = torch.empty((t_tokens, kv_dim), dtype=torch.bfloat16, device=dev)
+        okv_ret = okv_arg
     else:
         if out_kv.shape != (t_tokens, kv_dim) or out_kv.dtype != torch.bfloat16 or out_kv.stride(1) != 1:
             raise ValueError(
@@ -412,11 +423,12 @@ def dsa_fused_prologue(
             )
         if out_kv.device != dev:
             raise ValueError(f"{op}: out_kv must be on {dev}, got {out_kv.device}")
-        okv = out_kv
+        okv_arg = out_kv
+        okv_ret = out_kv
 
     fn = require_aot_kernel(op, _PROLOGUE_KEY, device_index=dev.index)
     if t_tokens == 0:
-        return oq, okv
+        return oq, okv_ret
 
     fn(
         q_c,
@@ -428,7 +440,7 @@ def dsa_fused_prologue(
         k_norm_weight,
         k_norm_bias,
         oq,
-        okv,
+        okv_arg,
         topk_arg,
         mla_u8,
         mla_slot_arg,
@@ -444,8 +456,9 @@ def dsa_fused_prologue(
         has_mla_scale,
         has_idx,
         1 if index_mx_scale else 0,
+        1 if write_kv_out else 0,
     )
-    return oq, okv
+    return oq, okv_ret
 
 
 # ---------------------------------------------------------------------------

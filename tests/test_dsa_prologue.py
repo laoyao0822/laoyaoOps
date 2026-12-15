@@ -928,6 +928,71 @@ def test_fail_fast_and_zero_cutlass_import() -> None:
         "padded_num_heads < num_heads",
     )
 
+    _assert_raises(
+        ValueError,
+        lambda: dsa_fused_prologue(
+            q_c, kv_c, k_pe, idx_k, q_w, kv_w, k_w, k_b, 1e-6,
+            out_kv=torch.empty((4, 512), dtype=torch.bfloat16, device=dev),
+            write_kv_out=False,
+        ),
+        "out_kv with write_kv_out=False",
+    )
+    _assert_raises(
+        ValueError,
+        lambda: dsa_fused_prologue(
+            q_c, kv_c, k_pe, idx_k, q_w, kv_w, k_w, k_b, 1e-6,
+            write_kv_out=1,  # type: ignore[arg-type]
+        ),
+        "non-bool write_kv_out",
+    )
+
+    # Verify write_kv_out=False produces bit-exact out_q and caches without allocating out_kv
+    for kv_dim, is_fast in ((512, True), (256, False)):
+        t_n = 12
+        qc = torch.randn((t_n, 1536), dtype=torch.bfloat16, device=dev)
+        kvc = torch.randn((t_n, kv_dim), dtype=torch.bfloat16, device=dev)
+        kpe = torch.randn((t_n, 64), dtype=torch.bfloat16, device=dev)
+        ik = torch.randn((t_n, 128), dtype=torch.bfloat16, device=dev)
+        qw = torch.randn((1536,), dtype=torch.bfloat16, device=dev)
+        kvw = torch.randn((kv_dim,), dtype=torch.bfloat16, device=dev)
+        kw = torch.randn((128,), dtype=torch.bfloat16, device=dev)
+        kb = torch.randn((128,), dtype=torch.bfloat16, device=dev)
+        slots = torch.tensor([-1, 0, 5, 65, -1, 70, 2, 127, -1, 3, 19, 64], dtype=torch.int32, device=dev)
+        for mla_fmt, mla_eb in (
+            (KVCacheFormat.FP8_E4M3, kv_dim + 64),
+            (KVCacheFormat.FP8_DS_MLA, kv_dim + (kv_dim // 128) * 4 + 128),
+            (KVCacheFormat.BF16, (kv_dim + 64) * 2),
+        ):
+            _, mc_ref = _make_strided_cache(4, 64, mla_eb, 64 * mla_eb, 0x5A, dev)
+            _, mc_nw = _make_strided_cache(4, 64, mla_eb, 64 * mla_eb, 0x5A, dev)
+            _, ic_ref = _make_strided_cache(4, 64, 68, 64 * 68, 0x3C, dev)
+            _, ic_nw = _make_strided_cache(4, 64, 68, 64 * 68, 0x3C, dev)
+            oq_ref, okv_ref = dsa_fused_prologue(
+                qc, kvc, kpe, ik, qw, kvw, kw, kb, 1e-6, None, mc_ref, slots, ic_ref, slots,
+                mla_kv_format=mla_fmt, index_kv_format=KVCacheFormat.MXFP4, write_kv_out=True,
+            )
+            oq_nw, okv_nw = dsa_fused_prologue(
+                qc, kvc, kpe, ik, qw, kvw, kw, kb, 1e-6, None, mc_nw, slots, ic_nw, slots,
+                mla_kv_format=mla_fmt, index_kv_format=KVCacheFormat.MXFP4, write_kv_out=False,
+            )
+            assert okv_ref is not None and okv_nw is None
+            assert torch.equal(oq_ref, oq_nw), f"out_q mismatch (fast={is_fast}, fmt={mla_fmt})"
+            assert torch.equal(mc_ref, mc_nw), f"mla_cache mismatch (fast={is_fast}, fmt={mla_fmt})"
+            assert torch.equal(ic_ref, ic_nw), f"idx_cache mismatch (fast={is_fast}, fmt={mla_fmt})"
+
+        # T=0 and no-cache write_kv_out=False
+        oq_no_cache, okv_no_cache = dsa_fused_prologue(
+            qc, kvc, kpe, ik, qw, kvw, kw, kb, 1e-6, write_kv_out=False
+        )
+        oq_no_cache_ref, _ = dsa_fused_prologue(
+            qc, kvc, kpe, ik, qw, kvw, kw, kb, 1e-6, write_kv_out=True
+        )
+        assert okv_no_cache is None and torch.equal(oq_no_cache, oq_no_cache_ref)
+        oq_z, okv_z = dsa_fused_prologue(
+            qc[:0], kvc[:0], kpe[:0], ik[:0], qw, kvw, kw, kb, 1e-6, write_kv_out=False
+        )
+        assert oq_z.shape == (0, 1536) and okv_z is None
+
     # Verify clear_loader_cache() + clear_workspaces() cleanly reloads all 4 AOT symbols.
     clear_loader_cache()
     clear_workspaces()
