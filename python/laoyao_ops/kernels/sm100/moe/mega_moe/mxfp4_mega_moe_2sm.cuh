@@ -3,13 +3,15 @@
 // Blackwell SM100/SM103 2-SM Cluster Cooperative (`cta_group::2`) MegaMoE (`kBlockN` in {64, 128, 192, 240}):
 //   - Cluster = (2, 1, 1): cooperative 2-SM clusters, M = 256 (128/CTA), dynamic N = align_up_16(n_tok) <= kBlockN.
 //   - Decoupled Weight+SFA (`WARP_TMA`) and Act+SFB (`WARP_SF`) 2D TMA (`UTMALDG.2D.2CTA`) complete directly on
-//     CTA 0's `full[s]`; 4 pull-dispatch warps overlap rank-rotated 1D-TMA pulls into L2-hot `l1_x`/`act` rings
-//     with drift-bounded dual-die Bresenham FC1/FC2 scheduling (`setmaxnreg 88/160`) and register bitonic LPT sort.
+//     CTA 0's `full[s]`; pull-dispatch warps overlap rank-rotated 1D-TMA pulls into L2-hot `l1_x`/`act` rings
+//     with lead-bounded Bresenham FC1/FC2 scheduling (`setmaxnreg 88/160`) and register bitonic LPT sort.
 //   - Zero-barrier adaptive regime selection for `kBlockN=64`: after Phase A, each rank independently chooses
-//     `bn=64` (9 stages, 4 acc) or switches in-place to `bn=128` (8 stages, 3 acc) when skewed (100% CUDA Graph safe).
-//   - Unified 227 KiB `Smem2SmUnified`:
-//       bn= 64: 4 acc, 9 stages (400/512 TMEM cols) | bn=128: 3 acc, 8 stages (512/512 TMEM cols)
-//       bn=192: 2 acc, 6 stages (480/512 TMEM cols) | bn=240: 2 acc, 6 stages (512/512 TMEM cols)
+//     `bn=64` (10 stages, 4 acc) or switches in-place to `bn=128` (8 stages, 3 acc) when skewed (100% CUDA Graph safe).
+//   - Per-regime 227 KiB `Smem2Sm<kBlockN>`:
+//       bn= 64: 4 acc, 10 stages (416/512 TMEM cols, 2 disp warps, STG.128 act)
+//       bn=128: 3 acc,  8 stages (512/512 TMEM cols, 4 disp warps, TMA double-buf act)
+//       bn=192: 2 acc,  7 stages (496/512 TMEM cols, 2 disp warps, STG.128 act)
+//       bn=240: 2 acc,  6 stages (512/512 TMEM cols, 4 disp warps, TMA double-buf act)
 //
 // Included inside the anonymous namespace of `mxfp4_mega_moe.cu` after shared primitives & `MegaMoeParams`.
 
@@ -18,12 +20,6 @@
 __device__ __forceinline__ uint32_t get_cta_rank_in_cluster() {
   uint32_t r;
   asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
-  return r;
-}
-
-__device__ __forceinline__ uint32_t get_sm_id() {
-  uint32_t r;
-  asm volatile("mov.u32 %0, %%smid;" : "=r"(r));
   return r;
 }
 
@@ -41,7 +37,7 @@ __device__ __forceinline__ void setmaxnreg_inc() {
   asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(kRegs));
 }
 
-__device__ __forceinline__ float2 eval_situ_pair_f16x2(
+__device__ __forceinline__ float2 eval_situ_pair_fast(
     float g0,
     float g1,
     float u0,
@@ -49,34 +45,67 @@ __device__ __forceinline__ float2 eval_situ_pair_f16x2(
     float act_scale,
     float inv_beta,
     float inv_linear_beta,
-    bool has_lb) {
+    bool has_lb,
+    bool is_beta4) {
   float tg0, tg1;
   asm("tanh.approx.f32 %0, %1;" : "=f"(tg0) : "f"(g0 * inv_beta));
   asm("tanh.approx.f32 %0, %1;" : "=f"(tg1) : "f"(g1 * inv_beta));
-  const __half2 h_s = __float22half2_rn(make_float2(g0 * 0.5f, g1 * 0.5f));
-  uint32_t t_s;
-  asm("tanh.approx.f16x2 %0, %1;" : "=r"(t_s) : "r"(*reinterpret_cast<const uint32_t*>(&h_s)));
-  const float2 fs = __half22float2(*reinterpret_cast<const __half2*>(&t_s));
-  const float z0 = act_scale * tg0 * (fs.x + 1.0f);
-  const float z1 = act_scale * tg1 * (fs.y + 1.0f);
+  float tu0 = u0, tu1 = u1;
   if (has_lb) {
-    float tu0, tu1;
     asm("tanh.approx.f32 %0, %1;" : "=f"(tu0) : "f"(u0 * inv_linear_beta));
     asm("tanh.approx.f32 %0, %1;" : "=f"(tu1) : "f"(u1 * inv_linear_beta));
-    return make_float2(z0 * tu0, z1 * tu1);
   }
-  return make_float2(z0 * u0, z1 * u1);
+  float z0, z1;
+  if (is_beta4) {
+    // Exact double-angle identity for beta=4 (inv_beta=0.25):
+    //   1 + tanh(g/2) = (1 + t)^2 / (1 + t^2), where t = tanh(g/4), s = t^2 in [0, 1].
+    // Degree-4 Chebyshev minimax approx for 1/(1+s) on [0, 1] (max err 2.97e-4, 0 MUFU ops).
+    auto situ_z_b4 = [&](float t) -> float {
+      const float s = t * t;
+      const float s2 = s * s;
+      const float lo = fmaf(-0.98483497f, s, 0.99970265f);
+      const float hi = fmaf(-0.53285757f, s, 0.86589355f);
+      const float r = fmaf(fmaf(0.15224502f, s2, hi), s2, lo);
+      const float one_p_t = t + 1.0f;
+      return (act_scale * t) * ((one_p_t * one_p_t) * r);
+    };
+    z0 = situ_z_b4(tg0);
+    z1 = situ_z_b4(tg1);
+  } else {
+    float ts0, ts1;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(ts0) : "f"(g0 * 0.5f));
+    asm("tanh.approx.f32 %0, %1;" : "=f"(ts1) : "f"(g1 * 0.5f));
+    z0 = act_scale * tg0 * (ts0 + 1.0f);
+    z1 = act_scale * tg1 * (ts1 + 1.0f);
+  }
+  return make_float2(z0 * tu0, z1 * tu1);
 }
 
-__device__ __forceinline__ __nv_bfloat162 half16_reduce_max_abs_bf16x2(float v0, float v1) {
-  const __nv_bfloat162 b = __float22bfloat162_rn(make_float2(v0, v1));
-  const uint32_t u = *reinterpret_cast<const uint32_t*>(&b) & 0x7FFF7FFFu;
-  __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(&u);
-  a = __hmax2(a, __shfl_xor_sync(0xFFFFFFFFu, a, 1));
-  a = __hmax2(a, __shfl_xor_sync(0xFFFFFFFFu, a, 2));
-  a = __hmax2(a, __shfl_xor_sync(0xFFFFFFFFu, a, 4));
-  a = __hmax2(a, __shfl_xor_sync(0xFFFFFFFFu, a, 16));
-  return a;
+__device__ __forceinline__ void tcgen05_ld_16x256b_x1(uint32_t taddr, float (&r)[4]) {
+  asm volatile(
+      "tcgen05.ld.sync.aligned.16x256b.x1.b32 {%0, %1, %2, %3}, [%4];"
+      : "=f"(r[0]), "=f"(r[1]), "=f"(r[2]), "=f"(r[3])
+      : "r"(taddr));
+}
+
+__device__ __forceinline__ void tcgen05_ld_16x256b_x2(uint32_t taddr, float (&r)[8]) {
+  asm volatile(
+      "tcgen05.ld.sync.aligned.16x256b.x2.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+      : "=f"(r[0]), "=f"(r[1]), "=f"(r[2]), "=f"(r[3]), "=f"(r[4]), "=f"(r[5]), "=f"(r[6]), "=f"(r[7])
+      : "r"(taddr));
+}
+
+__device__ __forceinline__ void stsm_m16n8_x2_trans_b8(void* smem_dst, uint32_t v0, uint32_t v1) {
+  asm volatile("stmatrix.sync.aligned.m16n8.x2.trans.shared::cta.b8 [%0], {%1, %2};"
+               ::"r"(to_shared(smem_dst)), "r"(v0), "r"(v1)
+               : "memory");
+}
+
+__device__ __forceinline__ void stsm_m8n8_x4_trans_b16(
+    void* smem_dst, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
+  asm volatile("stmatrix.sync.aligned.x4.m8n8.shared::cta.b16.trans [%0], {%1, %2, %3, %4};"
+               ::"r"(to_shared(smem_dst)), "r"(v0), "r"(v1), "r"(v2), "r"(v3)
+               : "memory");
 }
 
 __device__ __forceinline__ uint32_t mapa_shared_cluster(uint32_t addr, uint32_t cta_rank) {
@@ -206,7 +235,7 @@ __device__ __forceinline__ void tcgen05_commit_2sm_mcast(uint64_t* bar, uint16_t
 
 // Exact 128-element descending warp bitonic sort (4 elements/lane: idx = 4 * lane_id + i).
 // Deterministic across all warps (zero SMEM/barriers) for LPT expert scheduling.
-__device__ __forceinline__ void warp_bitonic_sort_128_desc(uint32_t (&v)[4], uint32_t lane_id) {
+__device__ __forceinline__ void warp_bitonic_sort_128_desc(uint4& v, uint32_t lane_id) {
   auto cmp_swap = [](uint32_t& a, uint32_t& b, bool desc) {
     const bool swap = desc ? (a < b) : (a > b);
     if (swap) {
@@ -216,23 +245,26 @@ __device__ __forceinline__ void warp_bitonic_sort_128_desc(uint32_t (&v)[4], uin
     }
   };
   auto local_merge_4 = [&](bool desc) {
-    cmp_swap(v[0], v[2], desc);
-    cmp_swap(v[1], v[3], desc);
-    cmp_swap(v[0], v[1], desc);
-    cmp_swap(v[2], v[3], desc);
+    cmp_swap(v.x, v.z, desc);
+    cmp_swap(v.y, v.w, desc);
+    cmp_swap(v.x, v.y, desc);
+    cmp_swap(v.z, v.w, desc);
   };
   auto cross_lane_step = [&](uint32_t lane_stride, bool desc) {
     const bool hi = (lane_id & lane_stride) != 0u;
     const bool take_min = desc ? hi : !hi;
-#pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
-      const uint32_t p = __shfl_xor_sync(0xFFFFFFFFu, v[i], lane_stride);
-      v[i] = take_min ? ((v[i] < p) ? v[i] : p) : ((v[i] > p) ? v[i] : p);
-    }
+    auto xchg = [&](uint32_t& x) {
+      const uint32_t p = __shfl_xor_sync(0xFFFFFFFFu, x, lane_stride);
+      x = take_min ? ((x < p) ? x : p) : ((x > p) ? x : p);
+    };
+    xchg(v.x);
+    xchg(v.y);
+    xchg(v.z);
+    xchg(v.w);
   };
 
-  cmp_swap(v[0], v[1], true);
-  cmp_swap(v[2], v[3], false);
+  cmp_swap(v.x, v.y, true);
+  cmp_swap(v.z, v.w, false);
   local_merge_4((lane_id & 1u) == 0u);
 
 #pragma unroll
@@ -259,6 +291,7 @@ struct SfTmaMaps {
   CUtensorMap w2;
   CUtensorMap x;
   CUtensorMap act;
+  CUtensorMap act_store32;
 };
 
 struct alignas(16) Info2Sm {
@@ -273,50 +306,53 @@ struct alignas(16) Info2Sm {
 };
 static_assert(sizeof(Info2Sm) == 16, "Info2Sm must be 16 bytes (1 x uint4)");
 
-constexpr uint32_t kNumThreads2Sm = 512u;  // 4 TMA/MMA/sched/SF + 8 epilogue + 4 pull-dispatch warps
+constexpr uint32_t kNumThreads2Sm = 512u;  // 4 TMA/MMA/sched/SF + 8 epilogue + up to 4 pull-dispatch warps
 constexpr uint32_t WARP_DISP_START = 12u;
-constexpr uint32_t kNumDispWarps = 4u;
 constexpr uint32_t kBarEpiWg0 = 4u;
 constexpr uint32_t kBarEpiWg1 = 5u;
-constexpr uint32_t kBarDisp = 6u;
 constexpr uint32_t kPullChunkBytes = 3584u;  // 28*128B (1-chunk pull for H<=3584; 2 chunks for H=7168)
-constexpr uint32_t kMaxStages2Sm = 9u;
 constexpr uint32_t kMaxAccStages2Sm = 4u;
-constexpr uint32_t kMaxSlotsBytes2Sm = 200u * 1024u;  // Exact fit for 9x21KiB, 8x25KiB, 6x30KiB, 6x33KiB
-constexpr uint32_t kMaxDomDriftBlocks = 4u;
 
-struct Smem2SmUnified {
-  uint8_t slots[kMaxSlotsBytes2Sm];
+template <uint32_t kBlockN>
+struct Smem2Sm {
+  static constexpr bool kCompact = (kBlockN == 64u || kBlockN == 192u);
+  static constexpr uint32_t kSlotsBytes =
+      (kBlockN == 240u) ? (198u * 1024u) : (kCompact ? (210u * 1024u) : (200u * 1024u));
+  static constexpr uint32_t kDispWarps = kCompact ? 2u : 4u;
+  static constexpr uint32_t kEpiBufs = kCompact ? 1u : 2u;
+  static constexpr uint32_t kMaxPeerRows = (kBlockN == 64u) ? 128u : kBlockN;
+  static constexpr uint32_t kMaxStages =
+      (kBlockN == 64u) ? 10u : ((kBlockN == 128u) ? 8u : ((kBlockN == 192u) ? 7u : 6u));
+
+  uint8_t slots[kSlotsBytes];
   union alignas(1024) {
-    alignas(1024) uint8_t act_buf[2][2][32][64];    // 8 KiB: [tbuf][wg][row][ch_sw64], 1024B-aligned TMA store
-    __nv_bfloat16 fc2_buf[2][16][128];              // 8 KiB: [wg][row][ch], XOR row-parity swizzle
+    alignas(1024) uint8_t act_buf[kEpiBufs][2][32][64];     // 4 KiB (compact STG.128) or 8 KiB (TMA double-buf)
+    __nv_bfloat16 fc2_buf[2][kEpiBufs][8][128];             // 4 KiB (compact) or 8 KiB (double-buf), 128B XOR swizzle
   };
-  alignas(128) uint8_t pull_buf[kNumDispWarps][kPullChunkBytes];  // 14 KiB: 1D TMA pull staging [dw][chunk]
-  alignas(16) __nv_bfloat162 amax_buf[2][4][16];    // 512 B: [wg][q][pair] warp-pair amax exchange
+  alignas(128) uint8_t pull_buf[kDispWarps][kPullChunkBytes];
+  alignas(16) __nv_bfloat162 amax_buf[2][4][16];            // 512 B: [wg][q][pair] warp-pair amax exchange
   union alignas(16) {
-    alignas(8) uint8_t s_sf[2][2][32];              // Per-32-row FC1 scale pack [wg][q/2][row]
+    alignas(8) uint8_t s_sf[2][2][32];                      // Per-32-row FC1 scale pack [wg][q/2][row]
     struct {
-      uint64_t s_peer_addr[240];                    // 1920 B: coalesced precomputed peer combine row base addr
-      float s_row_w[240];                           // 960 B:  coalesced preloaded row_weight for full v-block
-      uint8_t s_is_rem[240];                        // 240 B:  coalesced precomputed remote rank flag
+      uint64_t s_peer_addr[kMaxPeerRows];                   // Coalesced precomputed peer combine row base addr
+      float s_row_w[kMaxPeerRows];                          // Coalesced preloaded row_weight for full v-block
+      uint8_t s_is_rem[kMaxPeerRows];                       // Coalesced precomputed remote rank flag
     };
   };
   alignas(16) Info2Sm info[kInfoDepth2Sm];
-  uint64_t full[kMaxStages2Sm];
-  uint64_t empty[kMaxStages2Sm];
+  uint64_t full[kMaxStages];
+  uint64_t empty[kMaxStages];
   uint64_t tmem_full[kMaxAccStages2Sm];
   uint64_t tmem_empty[kMaxAccStages2Sm];
   uint64_t info_full[kInfoDepth2Sm];
   uint64_t info_empty[kInfoDepth2Sm];
-  uint64_t pull_mbar[kNumDispWarps];
-  uint64_t phase_a_done;
+  uint64_t pull_mbar[kDispWarps];
   uint64_t plan_ready;
   uint32_t tmem_base;
   uint32_t use_wide;
 };
-static_assert(sizeof(Smem2SmUnified) + 1024u <= kSmemBudget, "Unified 2-SM SMEM exceeds Blackwell 227 KiB budget");
 
-template <uint32_t kBlockN>
+template <uint32_t kBlockN, typename SmemT>
 struct Smem2SmCfg {
   static_assert(kBlockN % 16u == 0u && kBlockN >= 64u && kBlockN <= 240u, "2-SM requires kBlockN in {64..240} % 16");
   static constexpr uint32_t kABoxBytes = 128u * 128u;
@@ -324,8 +360,8 @@ struct Smem2SmCfg {
   static constexpr uint32_t kSfSlotBytes = (kBlockN <= 128u) ? (2u * kAtomBytes) : (4u * kAtomBytes);
   static constexpr uint32_t kSlotBytes = kABoxBytes + kHalfBBoxBytes + kSfSlotBytes;
   static_assert(kSlotBytes % 1024u == 0u, "kSlotBytes must preserve 1024B SWIZZLE_128B alignment");
-  static constexpr uint32_t kStages = kMaxSlotsBytes2Sm / kSlotBytes;
-  static_assert(kStages >= 2u && kStages <= kMaxStages2Sm, "2-SM stage count out of bounds");
+  static constexpr uint32_t kStages = SmemT::kSlotsBytes / kSlotBytes;
+  static_assert(kStages >= 2u && kStages <= SmemT::kMaxStages, "2-SM stage count out of bounds");
   static constexpr uint32_t kAccStages = (kBlockN == 64u) ? 4u : ((kBlockN == 128u) ? 3u : 2u);
   static constexpr uint32_t kSfTmemSlots = (kAccStages * kBlockN + 16u * kStages <= 512u) ? kStages : 2u;
   static constexpr uint32_t kSfbAtoms = (kBlockN > 128u) ? 2u : 1u;
@@ -333,25 +369,25 @@ struct Smem2SmCfg {
   static constexpr uint32_t kTmemNeed = kSfCol + 16u * kSfTmemSlots;
   static_assert(kTmemNeed <= 512u, "2-SM TMEM exceeds 512 columns");
 
-  __device__ __forceinline__ static uint8_t* a(Smem2SmUnified& smem, uint32_t s) {
+  __device__ __forceinline__ static uint8_t* a(SmemT& smem, uint32_t s) {
     return smem.slots + s * kSlotBytes;
   }
-  __device__ __forceinline__ static uint8_t* b(Smem2SmUnified& smem, uint32_t s) {
+  __device__ __forceinline__ static uint8_t* b(SmemT& smem, uint32_t s) {
     return a(smem, s) + kABoxBytes;
   }
-  __device__ __forceinline__ static uint8_t* sfa(Smem2SmUnified& smem, uint32_t s) {
+  __device__ __forceinline__ static uint8_t* sfa(SmemT& smem, uint32_t s) {
     return b(smem, s) + kHalfBBoxBytes;
   }
-  __device__ __forceinline__ static uint8_t* sfb(Smem2SmUnified& smem, uint32_t s) {
+  __device__ __forceinline__ static uint8_t* sfb(SmemT& smem, uint32_t s) {
     return sfa(smem, s) + kAtomBytes;
   }
 };
 
 #if LAOYAO_SM100_SPECIFIC_ARCH
 
-template <uint32_t kBlockN>
-__device__ __forceinline__ void init_smem_mbarriers_2sm(Smem2SmUnified& smem) {
-  using Cfg = Smem2SmCfg<kBlockN>;
+template <uint32_t kBlockN, typename SmemT>
+__device__ __forceinline__ void init_smem_mbarriers_2sm(SmemT& smem) {
+  using Cfg = Smem2SmCfg<kBlockN, SmemT>;
 #pragma unroll
   for (uint32_t s = 0u; s < Cfg::kStages; ++s) {
     mbar_init(&smem.full[s], 4u);  // CTA0 TMA_W + CTA0 TMA_X + CTA1 2CTA-TMA_W + CTA1 2CTA-TMA_X -> CTA 0 full[s]
@@ -368,17 +404,17 @@ __device__ __forceinline__ void init_smem_mbarriers_2sm(Smem2SmUnified& smem) {
     mbar_init(&smem.info_empty[i], 3u);  // CTA0 MMA + CTA0 EPI + CTA1 EPI
   }
 #pragma unroll
-  for (uint32_t i = 0u; i < kNumDispWarps; ++i) {
+  for (uint32_t i = 0u; i < SmemT::kDispWarps; ++i) {
     mbar_init(&smem.pull_mbar[i], 1u);
   }
 }
 
-__device__ __forceinline__ uint32_t select_reg4(const uint32_t (&r)[4], uint32_t idx) {
+__device__ __forceinline__ uint32_t select_reg4(uint4 r, uint32_t idx) {
   switch (idx) {
-    case 0u: return r[0];
-    case 1u: return r[1];
-    case 2u: return r[2];
-    default: return r[3];
+    case 0u: return r.x;
+    case 1u: return r.y;
+    case 2u: return r.z;
+    default: return r.w;
   }
 }
 
@@ -395,78 +431,109 @@ __device__ __forceinline__ uint32_t wait_recv_cnt_sum_2sm(const uint64_t* __rest
   return static_cast<uint32_t>(v64);
 }
 
-__device__ __forceinline__ void load_and_sort_recv_cnts_2sm(
+__device__ __forceinline__ uint4 load_and_sort_recv_cnts_2sm(
     const uint64_t* __restrict__ my_recv_cnt_sum,
     uint32_t E_local,
     uint32_t ep,
     uint32_t lane_id,
-    bool use_lpt,
-    uint32_t (&reg_cnt)[4]) {
+    bool use_lpt) {
+  uint4 reg_cnt{};
   if (use_lpt) {
-#pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
+    auto load_one = [&](uint32_t i) -> uint32_t {
       const uint32_t le = 4u * lane_id + i;
-      reg_cnt[i] = (le < E_local) ? ((wait_recv_cnt_sum_2sm(my_recv_cnt_sum + le, ep) << 7) | (127u - le)) : 0u;
-    }
+      return (le < E_local) ? ((wait_recv_cnt_sum_2sm(my_recv_cnt_sum + le, ep) << 7) | (127u - le)) : 0u;
+    };
+    reg_cnt.x = load_one(0u);
+    reg_cnt.y = load_one(1u);
+    reg_cnt.z = load_one(2u);
+    reg_cnt.w = load_one(3u);
     warp_bitonic_sort_128_desc(reg_cnt, lane_id);
   } else {
-#pragma unroll
-    for (uint32_t g = 0u; g < 4u; ++g) {
+    auto load_grp = [&](uint32_t g) -> uint32_t {
       const uint32_t le = g * 32u + lane_id;
-      reg_cnt[g] = (le < E_local) ? wait_recv_cnt_sum_2sm(my_recv_cnt_sum + le, ep) : 0u;
-    }
+      return (le < E_local) ? wait_recv_cnt_sum_2sm(my_recv_cnt_sum + le, ep) : 0u;
+    };
+    reg_cnt.x = load_grp(0u);
+    reg_cnt.y = load_grp(1u);
+    reg_cnt.z = load_grp(2u);
+    reg_cnt.w = load_grp(3u);
     for (uint32_t le = 128u + lane_id; le < E_local; le += 32u) {
       (void)wait_recv_cnt_sum_2sm(my_recv_cnt_sum + le, ep);
     }
   }
+  return reg_cnt;
 }
 
-__device__ __forceinline__ void exec_2sm_phase_a(
-    Smem2SmUnified& smem,
+__device__ __forceinline__ bool read_valid_ge_2sm(
+    const MegaMoeParams& p,
+    uint32_t s,
+    int32_t base_off,
+    uint32_t E_glob,
+    bool ids_i64,
+    bool has_pad,
+    bool pad_i32,
+    uint32_t& ge_out) {
+  if (has_pad) {
+    const uint32_t t = s / p.K;
+    const bool pad = pad_i32 ? (reinterpret_cast<const int32_t*>(p.is_padding)[t] != 0)
+                             : (reinterpret_cast<const uint8_t*>(p.is_padding)[t] != 0u);
+    if (pad) return false;
+  }
+  const int32_t raw_id = ids_i64 ? static_cast<int32_t>(reinterpret_cast<const int64_t*>(p.topk_ids)[s])
+                                 : reinterpret_cast<const int32_t*>(p.topk_ids)[s];
+  if (raw_id < base_off) return false;
+  const uint32_t ge = static_cast<uint32_t>(raw_id - base_off);
+  if (ge >= E_glob) return false;
+  ge_out = ge;
+  return true;
+}
+
+// Phase A1+A2 (runs BEFORE Phase 0): histogram p.topk_ids and push peer recv_cnt / recv_cnt_sum
+// early so cross-rank NVLink RTT overlaps completely with Phase 0 quant + local_grid_barrier.
+// Leaves this SM's base scatter offsets in smem.slots[0..E_glob*4) for exec_2sm_phase_a3.
+template <typename SmemT>
+__device__ __forceinline__ void exec_2sm_phase_a12(
+    SmemT& smem,
     const MegaMoeParams& p,
     uint32_t slot,
-    uint32_t dw,
-    uint32_t lane_id) {
+    uint32_t tid) {
   const uint32_t ep = p.ep_size;
   const uint32_t rank = p.ep_rank;
   const uint32_t E_local = p.E_local;
   const uint32_t E_glob = ep * E_local;
-  const uint32_t dtid = dw * 32u + lane_id;
-  const uint32_t gtid_d = blockIdx.x * (kNumDispWarps * 32u) + dtid;
-  const uint32_t total_dthreads = gridDim.x * (kNumDispWarps * 32u);
+  const uint32_t gtid = blockIdx.x * kNumThreads2Sm + tid;
+  const uint32_t total_threads = gridDim.x * kNumThreads2Sm;
   const uint32_t total_local_slots = p.T_local * p.K;
+  const uint32_t need_blks = (total_local_slots == 0u) ? 1u : div_ceil_u32(total_local_slots, kNumThreads2Sm);
+  const uint32_t active_blks = (need_blks < gridDim.x) ? need_blks : gridDim.x;
+  if (blockIdx.x >= active_blks) return;
   const int32_t base_off = (ep == 1u) ? static_cast<int32_t>(p.expert_offset) : 0;
+  const bool ids_i64 = (p.flags & 1u) != 0u;
+  const bool has_pad = (p.flags & 4u) != 0u;
+  const bool pad_i32 = (p.flags & 8u) != 0u;
   const uint64_t my_symm_base = p.peer_bases[rank];
   uint64_t* const my_send_cnt =
       reinterpret_cast<uint64_t*>(my_symm_base + p.pull_send_cnt_off) + size_t(slot) * size_t(E_glob);
-  const int32_t* const my_disp_ids =
-      reinterpret_cast<const int32_t*>(my_symm_base + p.dispatch_ids_off) +
-      size_t(slot * p.slot_tokens + rank * p.T_local) * size_t(p.K);
   uint32_t* const smem_ecnt = reinterpret_cast<uint32_t*>(smem.slots);
 
-  // Phase A1: SM-local histogram
-  for (uint32_t ge = dtid; ge < E_glob; ge += kNumDispWarps * 32u) {
+  for (uint32_t ge = tid; ge < E_glob; ge += kNumThreads2Sm) {
     smem_ecnt[ge] = 0u;
   }
-  bar_sync(kBarDisp, kNumDispWarps * 32u);
-  for (uint32_t s = gtid_d; s < total_local_slots; s += total_dthreads) {
-    const int32_t raw_id = my_disp_ids[s];
-    if (raw_id >= base_off) {
-      const uint32_t ge = static_cast<uint32_t>(raw_id - base_off);
-      if (ge < E_glob) {
-        atomicAdd_block(&smem_ecnt[ge], 1u);
-      }
+  __syncthreads();
+  for (uint32_t s = gtid; s < total_local_slots; s += total_threads) {
+    uint32_t ge;
+    if (read_valid_ge_2sm(p, s, base_off, E_glob, ids_i64, has_pad, pad_i32, ge)) {
+      atomicAdd_block(&smem_ecnt[ge], 1u);
     }
   }
-  bar_sync(kBarDisp, kNumDispWarps * 32u);
+  __syncthreads();
 
-  // Phase A2: cross-SM reduction; last SM pushes rank count to owner rank's recv_cnt & recv_cnt_sum
-  for (uint32_t ge = dtid; ge < E_glob; ge += kNumDispWarps * 32u) {
+  for (uint32_t ge = tid; ge < E_glob; ge += kNumThreads2Sm) {
     const uint32_t cnt = smem_ecnt[ge];
     const uint64_t send_v = (1ull << 32) | uint64_t(cnt);
     const uint64_t old = atomic_add_relaxed_gpu_u64(my_send_cnt + ge, send_v);
     smem_ecnt[ge] = static_cast<uint32_t>(old);
-    if (static_cast<uint32_t>(old >> 32) == gridDim.x - 1u) {
+    if (static_cast<uint32_t>(old >> 32) == active_blks - 1u) {
       const uint32_t total_c = static_cast<uint32_t>(old) + cnt;
       const uint32_t dst_r = (ep == 1u) ? 0u : (ge / E_local);
       const uint32_t dst_le = ge - dst_r * E_local;
@@ -481,44 +548,57 @@ __device__ __forceinline__ void exec_2sm_phase_a(
       red_add_relaxed_sys_u64(peer_rcs, status);
     }
   }
-  bar_sync(kBarDisp, kNumDispWarps * 32u);
-  // Ensure local dispatch_x/sf/w written by Phase 0 are sys-visible before publishing pull_src_idx
-  fence_acq_rel_sys();
-
-  // Phase A3: scatter (token*K + k + 1) directly to owner ranks' pull_src_idx slots
-  const size_t src_slot_base_elems = size_t(slot) * size_t(E_glob) * size_t(p.pull_src_stride);
-  for (uint32_t s = gtid_d; s < total_local_slots; s += total_dthreads) {
-    const int32_t raw_id = my_disp_ids[s];
-    if (raw_id >= base_off) {
-      const uint32_t ge = static_cast<uint32_t>(raw_id - base_off);
-      if (ge < E_glob) {
-        const uint32_t dst_slot = atomicAdd_block(&smem_ecnt[ge], 1u);
-        const uint32_t dst_r = (ep == 1u) ? 0u : (ge / E_local);
-        const uint32_t dst_le = ge - dst_r * E_local;
-        uint32_t* const dst_ptr =
-            reinterpret_cast<uint32_t*>(p.peer_bases[dst_r] + p.pull_src_idx_off) +
-            src_slot_base_elems + (size_t(dst_le) * size_t(ep) + rank) * size_t(p.pull_src_stride) + dst_slot;
-        st_relaxed_sys_u32(dst_ptr, s + 1u);
-      }
-    }
-  }
-  // All 128 dispatch threads finished reading smem.slots -> release it to WARP_TMA!
-  mbar_arrive(&smem.phase_a_done);
 }
 
-template <uint32_t kBlockN>
+// Phase A3 (runs AFTER Phase 0 + fence_acq_rel_sys + local_grid_barrier):
+// scatter (token*K + k + 1) to owner ranks' pull_src_idx using smem_ecnt preserved from Phase A1+A2.
+template <typename SmemT>
+__device__ __forceinline__ void exec_2sm_phase_a3(
+    SmemT& smem,
+    const MegaMoeParams& p,
+    uint32_t slot,
+    uint32_t tid) {
+  const uint32_t ep = p.ep_size;
+  const uint32_t rank = p.ep_rank;
+  const uint32_t E_local = p.E_local;
+  const uint32_t E_glob = ep * E_local;
+  const uint32_t gtid = blockIdx.x * kNumThreads2Sm + tid;
+  const uint32_t total_threads = gridDim.x * kNumThreads2Sm;
+  const uint32_t total_local_slots = p.T_local * p.K;
+  const uint32_t need_blks = (total_local_slots == 0u) ? 1u : div_ceil_u32(total_local_slots, kNumThreads2Sm);
+  const uint32_t active_blks = (need_blks < gridDim.x) ? need_blks : gridDim.x;
+  if (blockIdx.x >= active_blks) return;
+  const int32_t base_off = (ep == 1u) ? static_cast<int32_t>(p.expert_offset) : 0;
+  const bool ids_i64 = (p.flags & 1u) != 0u;
+  const bool has_pad = (p.flags & 4u) != 0u;
+  const bool pad_i32 = (p.flags & 8u) != 0u;
+  uint32_t* const smem_ecnt = reinterpret_cast<uint32_t*>(smem.slots);
+  const size_t src_slot_base_elems = size_t(slot) * size_t(E_glob) * size_t(p.pull_src_stride);
+
+  for (uint32_t s = gtid; s < total_local_slots; s += total_threads) {
+    uint32_t ge;
+    if (read_valid_ge_2sm(p, s, base_off, E_glob, ids_i64, has_pad, pad_i32, ge)) {
+      const uint32_t dst_slot = atomicAdd_block(&smem_ecnt[ge], 1u);
+      const uint32_t dst_r = (ep == 1u) ? 0u : (ge / E_local);
+      const uint32_t dst_le = ge - dst_r * E_local;
+      uint32_t* const dst_ptr =
+          reinterpret_cast<uint32_t*>(p.peer_bases[dst_r] + p.pull_src_idx_off) +
+          src_slot_base_elems + (size_t(dst_le) * size_t(ep) + rank) * size_t(p.pull_src_stride) + dst_slot;
+      st_relaxed_sys_u32(dst_ptr, s + 1u);
+    }
+  }
+  __syncthreads();
+}
+
+template <uint32_t kBlockN, typename SmemT>
 __device__ __forceinline__ void exec_2sm_warp_tma(
-    Smem2SmUnified& smem,
+    SmemT& smem,
     const CUtensorMap& tmap_w13,
     const CUtensorMap& tmap_w2,
     const SfTmaMaps& sf_maps,
     const MegaMoeParams& p,
-    uint32_t cta_rank,
-    bool check_phase_a) {
-  using Cfg = Smem2SmCfg<kBlockN>;
-  if (check_phase_a) {
-    mbar_wait_parity_cta(&smem.phase_a_done, 0u);
-  }
+    uint32_t cta_rank) {
+  using Cfg = Smem2SmCfg<kBlockN, SmemT>;
   const uint32_t H = p.H;
   const uint32_t I_local = p.I_local;
   const uint32_t num_fc1_k128 = H >> 7;
@@ -573,11 +653,11 @@ __device__ __forceinline__ void exec_2sm_warp_tma(
   }
 }
 
-template <uint32_t kBlockN>
+template <uint32_t kBlockN, typename SmemT>
 __device__ __forceinline__ void exec_2sm_warp_sched(
-    Smem2SmUnified& smem,
+    SmemT& smem,
     const MegaMoeParams& p,
-    const uint32_t (&reg_cnt)[4],
+    uint4 reg_cnt,
     const uint64_t* __restrict__ my_recv_cnt_sum,
     bool use_lpt,
     uint32_t num_clusters,
@@ -593,17 +673,20 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
   uint32_t* const claim1_ptr = p.counters + 7u * p.act_ring_blocks;
   uint32_t* const claim2_ptr = claim1_ptr + 2u;
 
-  uint32_t lpt_nv[4] = {0u, 0u, 0u, 0u};
+  uint32_t lpt_nv0 = 0u, lpt_nv1 = 0u, lpt_nv2 = 0u, lpt_nv3 = 0u;
   uint32_t lane_nv_sum = 0u;
   uint32_t lpt_lane_v0 = 0u;
   uint32_t num_v = 0u;
   if (use_lpt) {
-#pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
-      const uint32_t c = reg_cnt[i] >> 7;
-      lpt_nv[i] = (c > 0u) ? div_ceil_u32(c, kBlockN) : 0u;
-      lane_nv_sum += lpt_nv[i];
-    }
+    auto nv_of = [](uint32_t key) -> uint32_t {
+      const uint32_t c = key >> 7;
+      return (c > 0u) ? div_ceil_u32(c, kBlockN) : 0u;
+    };
+    lpt_nv0 = nv_of(reg_cnt.x);
+    lpt_nv1 = nv_of(reg_cnt.y);
+    lpt_nv2 = nv_of(reg_cnt.z);
+    lpt_nv3 = nv_of(reg_cnt.w);
+    lane_nv_sum = lpt_nv0 + lpt_nv1 + lpt_nv2 + lpt_nv3;
     uint32_t inc_nv = lane_nv_sum;
 #pragma unroll
     for (uint32_t off = 1u; off < 32u; off <<= 1) {
@@ -613,12 +696,15 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
     lpt_lane_v0 = inc_nv - lane_nv_sum;
     num_v = __shfl_sync(0xFFFFFFFFu, inc_nv, 31);
   } else {
-#pragma unroll
-    for (uint32_t g = 0u; g < 4u; ++g) {
+    auto add_grp = [&](uint32_t g, uint32_t val) {
       const uint32_t le = g * 32u + lane_id;
-      const uint32_t c = (le < E_local) ? reg_cnt[g] : 0u;
+      const uint32_t c = (le < E_local) ? val : 0u;
       if (c > 0u) lane_nv_sum += div_ceil_u32(c, kBlockN);
-    }
+    };
+    add_grp(0u, reg_cnt.x);
+    add_grp(1u, reg_cnt.y);
+    add_grp(2u, reg_cnt.z);
+    add_grp(3u, reg_cnt.w);
     for (uint32_t le = 128u + lane_id; le < E_local; le += 32u) {
       const uint32_t c = static_cast<uint32_t>(my_recv_cnt_sum[le]);
       if (c > 0u) lane_nv_sum += div_ceil_u32(c, kBlockN);
@@ -627,18 +713,13 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
   }
 
   Ring<kInfoDepth2Sm> iring;
-  const bool use_2dom = ((num_m128 & 1u) == 0u) && ((num_fc2_items & 1u) == 0u) && (num_clusters >= 4u);
-  const uint32_t dom = use_2dom ? ((get_sm_id() >> 1) & 1u) : 0u;
-  const uint32_t other_dom = dom ^ 1u;
-  const uint32_t b1_dom = use_2dom ? (num_m128 >> 1) : num_m128;
-  const uint32_t b2_dom = use_2dom ? (num_fc2_items >> 1) : num_fc2_items;
-  const uint32_t tot_fc1_dom = num_v * b1_dom;
-  const uint32_t tot_fc2_dom = num_v * b2_dom;
+  const uint32_t tot_fc1 = num_v * num_m128;
+  const uint32_t tot_fc2 = num_v * num_fc2_items;
   const uint32_t lead_v = div_ceil_u32(num_clusters, num_fc2_items) + 1u;
   const uint32_t warmup_fc1 = div_ceil_u32(lead_v * num_m128, num_clusters) + 1u;
-  int32_t bres = -static_cast<int32_t>(warmup_fc1 * b2_dom);
-  bool fc1_done = (tot_fc1_dom == 0u);
-  bool fc2_done = (tot_fc2_dom == 0u);
+  int32_t bres = -static_cast<int32_t>(warmup_fc1 * num_fc2_items);
+  bool fc1_done = (tot_fc1 == 0u);
+  bool fc2_done = (tot_fc2 == 0u);
 
   auto publish_info_ready = [&](const Info2Sm& val) {
     smem.info[iring.stage] = val;
@@ -648,28 +729,12 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
     mbar_arrive_expect_tx_cluster_relaxed(&smem.info_full[iring.stage], 1u, sizeof(Info2Sm));
     st_async_cluster_u4(dst4, 1u, val4, &smem.info_full[iring.stage]);
   };
-  auto claim_domain = [&](uint32_t* ptr, uint32_t tot_dom, uint32_t b_dom, uint32_t& out_v, uint32_t& out_tile) {
-    uint32_t d_pick = dom;
-    if (use_2dom) {
-      // Preserve dual-die L2 locality while capping cross-domain drift so l2_empty never stalls.
-      const uint32_t my_c = load_relaxed_u32(ptr + dom);
-      const uint32_t ot_c = load_relaxed_u32(ptr + other_dom);
-      if (my_c >= ot_c + kMaxDomDriftBlocks * b_dom) d_pick = other_dom;
-    }
-    uint32_t c = atomic_add_relaxed_gpu(ptr + d_pick, 1u);
-    if (c < tot_dom) {
-      out_v = c / b_dom;
-      out_tile = d_pick * b_dom + (c - out_v * b_dom);
+  auto claim_item = [](uint32_t* ptr, uint32_t tot, uint32_t stride, uint32_t& out_v, uint32_t& out_tile) {
+    const uint32_t c = atomic_add_relaxed_gpu(ptr, 1u);
+    if (c < tot) {
+      out_v = c / stride;
+      out_tile = c - out_v * stride;
       return true;
-    }
-    if (use_2dom) {
-      const uint32_t d_alt = d_pick ^ 1u;
-      c = atomic_add_relaxed_gpu(ptr + d_alt, 1u);
-      if (c < tot_dom) {
-        out_v = c / b_dom;
-        out_tile = d_alt * b_dom + (c - out_v * b_dom);
-        return true;
-      }
     }
     return false;
   };
@@ -686,14 +751,9 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
           if (bres < 0) {
             want_fc1 = true;
           } else {
-            const uint32_t c1_d0 = load_relaxed_u32(claim1_ptr + 0u);
-            const uint32_t c1_d1 = use_2dom ? load_relaxed_u32(claim1_ptr + 1u) : tot_fc1_dom;
-            const uint32_t c1_min = (c1_d0 < c1_d1) ? c1_d0 : c1_d1;
-            const uint32_t c2_d0 = load_relaxed_u32(claim2_ptr + 0u);
-            const uint32_t c2_d1 = use_2dom ? load_relaxed_u32(claim2_ptr + 1u) : 0u;
-            const uint32_t c2_max = (c2_d0 > c2_d1) ? c2_d0 : c2_d1;
-            const bool has_lead =
-                (c1_min >= tot_fc1_dom) || ((c1_min / b1_dom) >= (c2_max / b2_dom) + lead_v);
+            const uint32_t c1 = load_relaxed_u32(claim1_ptr);
+            const uint32_t c2 = load_relaxed_u32(claim2_ptr);
+            const bool has_lead = (c1 >= tot_fc1) || ((c1 / num_m128) >= (c2 / num_fc2_items) + lead_v);
             want_fc1 = !has_lead;
           }
         } else if (!fc1_done) {
@@ -706,30 +766,25 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
         }
 
         if (want_fc1) {
-          if (claim_domain(claim1_ptr, tot_fc1_dom, b1_dom, v, tile)) {
+          if (claim_item(claim1_ptr, tot_fc1, num_m128, v, tile)) {
             mode = 1u;
-            bres += static_cast<int32_t>(b2_dom);
+            bres += static_cast<int32_t>(num_fc2_items);
             break;
           }
           fc1_done = true;
         } else {
-          if (claim_domain(claim2_ptr, tot_fc2_dom, b2_dom, v, tile)) {
+          if (claim_item(claim2_ptr, tot_fc2, num_fc2_items, v, tile)) {
             mode = 0u;
-            bres -= static_cast<int32_t>(b1_dom);
+            bres -= static_cast<int32_t>(num_m128);
             break;
           }
           fc2_done = true;
         }
       }
       if (mode == 0u) {
-        const uint32_t req_c1 = (v + 1u) * b1_dom;
-        while (load_relaxed_u32(claim1_ptr + 0u) < req_c1) {
+        const uint32_t req_c1 = (v + 1u) * num_m128;
+        while (load_relaxed_u32(claim1_ptr) < req_c1) {
           nanosleep_ns(64u);
-        }
-        if (use_2dom) {
-          while (load_relaxed_u32(claim1_ptr + 1u) < req_c1) {
-            nanosleep_ns(64u);
-          }
         }
       }
     }
@@ -758,21 +813,28 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
       uint32_t own_reused = 0u;
       if (is_owner) {
         uint32_t rel = v - lpt_lane_v0;
-#pragma unroll
-        for (uint32_t i = 0u; i < 4u; ++i) {
-          const uint32_t nv = lpt_nv[i];
-          if (rel < nv) {
-            const uint32_t key = reg_cnt[i];
-            const uint32_t c = key >> 7;
-            const uint32_t blk_stride = balanced_blk_stride(c, nv, kBlockN);
-            const uint32_t rem = (c > rel * blk_stride) ? (c - rel * blk_stride) : 0u;
-            own_e = 127u - (key & 127u);
-            own_valid_n = (rem < blk_stride) ? rem : blk_stride;
-            own_reused = (nv > 1u) ? 1u : 0u;
-            break;
-          }
-          rel -= nv;
+        uint32_t key = reg_cnt.w;
+        uint32_t nv = lpt_nv3;
+        if (rel < lpt_nv0) {
+          key = reg_cnt.x;
+          nv = lpt_nv0;
+        } else if (rel < lpt_nv0 + lpt_nv1) {
+          rel -= lpt_nv0;
+          key = reg_cnt.y;
+          nv = lpt_nv1;
+        } else if (rel < lpt_nv0 + lpt_nv1 + lpt_nv2) {
+          rel -= (lpt_nv0 + lpt_nv1);
+          key = reg_cnt.z;
+          nv = lpt_nv2;
+        } else {
+          rel -= (lpt_nv0 + lpt_nv1 + lpt_nv2);
         }
+        const uint32_t c = key >> 7;
+        const uint32_t blk_stride = balanced_blk_stride(c, nv, kBlockN);
+        const uint32_t rem = (c > rel * blk_stride) ? (c - rel * blk_stride) : 0u;
+        own_e = 127u - (key & 127u);
+        own_valid_n = (rem < blk_stride) ? rem : blk_stride;
+        own_reused = (nv > 1u) ? 1u : 0u;
       }
       res_e = __shfl_sync(0xFFFFFFFFu, own_e, olane);
       res_n_tok = __shfl_sync(0xFFFFFFFFu, own_valid_n, olane);
@@ -823,20 +885,20 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
   }
 }
 
-template <uint32_t kBlockN, uint32_t kMapBlockN>
+template <uint32_t kBlockN, uint32_t kMapBlockN, typename SmemT>
 __device__ __forceinline__ void exec_2sm_warp_sf(
-    Smem2SmUnified& smem,
+    SmemT& smem,
     const CUtensorMap& tmap_x,
     const CUtensorMap& tmap_act,
     const PartialTmaMaps<kMapBlockN>& partial_maps,
     const SfTmaMaps& sf_maps,
     const MegaMoeParams& p,
     uint32_t cta_rank) {
-  using Cfg = Smem2SmCfg<kBlockN>;
+  using Cfg = Smem2SmCfg<kBlockN, SmemT>;
   const uint32_t ring_blocks = p.act_ring_blocks;
   const uint32_t num_fc1_k128 = p.H >> 7;
   const uint32_t num_fc2_stages = p.I_local >> 7;
-  uint64_t* const l2_full_mask = reinterpret_cast<uint64_t*>(p.counters);
+  uint32_t* const l2_full_mask = p.counters;
   uint32_t* const l1_full = p.counters + 5u * ring_blocks;
   Ring<Cfg::kStages> ring;
   Ring<kInfoDepth2Sm> iring;
@@ -855,8 +917,7 @@ __device__ __forceinline__ void exec_2sm_warp_sf(
     const uint32_t half_n = eff_n >> 1;
     const uint32_t b_row_off = (cta_rank == 0u) ? 0u : half_n;
     const uint32_t b_tx_bytes = half_n * 128u;
-    const bool load_sfb1 = (Cfg::kSfbAtoms == 2u && n_tok > 128u);
-    const uint32_t sfb_tx = load_sfb1 ? (2u * kAtomBytes) : kAtomBytes;
+    constexpr uint32_t sfb_tx = Cfg::kSfbAtoms * kAtomBytes;
     const uint32_t act_pair_tx = b_tx_bytes + sfb_tx;
     const uint32_t ring_v = v % ring_blocks;
     const uint32_t gen_v = v / ring_blocks;
@@ -871,21 +932,11 @@ __device__ __forceinline__ void exec_2sm_warp_sf(
         mbar_arrive_expect_tx(bar, act_pair_tx);
         tma_load_2d(to_shared(Cfg::b(smem, ring.stage)), tmap_b, x_coord, b_row, bar);
         tma_load_2d(to_shared(Cfg::sfb(smem, ring.stage)), tmap_sfb, 0, sf_y, bar);
-        if constexpr (Cfg::kSfbAtoms == 2u) {
-          if (load_sfb1) {
-            tma_load_2d(to_shared(Cfg::sfb(smem, ring.stage) + kAtomBytes), tmap_sfb, 128, sf_y, bar);
-          }
-        }
       } else {
         const uint32_t bar0 = mapa_shared_cluster(to_shared(bar), 0u);
         mbar_arrive_expect_tx_cluster_relaxed(bar, 0u, act_pair_tx);
         tma_load_2d_2cta(to_shared(Cfg::b(smem, ring.stage)), tmap_b, x_coord, b_row, bar0);
         tma_load_2d_2cta(to_shared(Cfg::sfb(smem, ring.stage)), tmap_sfb, 0, sf_y, bar0);
-        if constexpr (Cfg::kSfbAtoms == 2u) {
-          if (load_sfb1) {
-            tma_load_2d_2cta(to_shared(Cfg::sfb(smem, ring.stage) + kAtomBytes), tmap_sfb, 128, sf_y, bar0);
-          }
-        }
       }
       ring.advance();
     };
@@ -907,21 +958,21 @@ __device__ __forceinline__ void exec_2sm_warp_sf(
       const CUtensorMap* const tmap_b =
           (half_n == kMapBlockN / 2u) ? &tmap_act : &partial_maps.act[(half_n >> 3) - 1u];
       const int32_t sf_y_base = static_cast<int32_t>(ring_v * num_fc2_stages);
-      const uint64_t expected_mask = (gen_v & 1u) ? 0ull : ~0ull;
-      uint64_t pend0 = ~0ull;
-      uint64_t pend1 = ~0ull;
+      const uint32_t expected_mask = (gen_v & 1u) ? 0u : ~0u;
+      uint32_t cur_w = 0xFFFFFFFFu;
+      uint32_t pend = ~0u;
 
       for (uint32_t st = 0u; st < k_end; ++st) {
-        const uint32_t w_idx = st >> 5;
-        const uint64_t bit_mask = 3ull << ((st & 31u) << 1);
-        uint64_t& pend = (w_idx == 0u) ? pend0 : pend1;
-        if (pend & bit_mask) {
-          const uint64_t* const mptr = l2_full_mask + size_t(ring_v) * 2u + w_idx;
-          pend = load_acquire_u64(mptr) ^ expected_mask;
+        const uint32_t w_idx = st >> 4;
+        const uint32_t bit_mask = 3u << ((st & 15u) << 1);
+        if (w_idx != cur_w || (pend & bit_mask)) {
+          const uint32_t* const mptr = l2_full_mask + size_t(ring_v) * 4u + w_idx;
+          pend = load_acquire_u32(mptr) ^ expected_mask;
           while (pend & bit_mask) {
             nanosleep_ns(64u);
-            pend = load_acquire_u64(mptr) ^ expected_mask;
+            pend = load_acquire_u32(mptr) ^ expected_mask;
           }
+          cur_w = w_idx;
           fence_proxy_async_global();
         }
         issue_act_stage(st, tmap_b, &sf_maps.act, sf_y_base + static_cast<int32_t>(st));
@@ -930,9 +981,9 @@ __device__ __forceinline__ void exec_2sm_warp_sf(
   }
 }
 
-template <uint32_t kBlockN>
-__device__ __forceinline__ void exec_2sm_warp_mma(Smem2SmUnified& smem, uint32_t tmem_base) {
-  using Cfg = Smem2SmCfg<kBlockN>;
+template <uint32_t kBlockN, typename SmemT>
+__device__ __forceinline__ void exec_2sm_warp_mma(SmemT& smem, uint32_t tmem_base) {
+  using Cfg = Smem2SmCfg<kBlockN, SmemT>;
   Ring<Cfg::kStages> ring;
   Ring<kInfoDepth2Sm> iring;
   Ring<Cfg::kAccStages> acc;
@@ -998,112 +1049,11 @@ __device__ __forceinline__ void exec_2sm_warp_mma(Smem2SmUnified& smem, uint32_t
   }
 }
 
-template <bool kActSitu, uint32_t kPairs>
-__device__ __forceinline__ void fc1_act_reduce_half(
-    const float* d_half,
-    uint32_t valid_in_half,
-    bool is_up_lane,
-    float act_scale,
-    const MegaMoeParams& p,
-    bool has_lb,
-    float* y_out,
-    __nv_bfloat162* amax_out) {
-  constexpr uint32_t kHalfCols = 2u * kPairs;
-#pragma unroll
-  for (uint32_t p2 = 0u; p2 < kPairs; ++p2) {
-    const uint32_t i0 = 2u * p2;
-    const uint32_t i1 = i0 + 1u;
-    const float send0 = is_up_lane ? d_half[i0] : d_half[kHalfCols + i0];
-    const float send1 = is_up_lane ? d_half[i1] : d_half[kHalfCols + i1];
-    const float peer0 = __shfl_xor_sync(0xFFFFFFFFu, send0, 8);
-    const float peer1 = __shfl_xor_sync(0xFFFFFFFFu, send1, 8);
-    const float g0 = is_up_lane ? peer0 : d_half[i0];
-    const float g1 = is_up_lane ? peer1 : d_half[i1];
-    const float u0 = is_up_lane ? d_half[kHalfCols + i0] : peer0;
-    const float u1 = is_up_lane ? d_half[kHalfCols + i1] : peer1;
-    float val0, val1;
-    if constexpr (kActSitu) {
-      const float2 v01 = eval_situ_pair_f16x2(g0, g1, u0, u1, act_scale, p.inv_beta, p.inv_linear_beta, has_lb);
-      val0 = (i0 < valid_in_half) ? v01.x : 0.0f;
-      val1 = (i1 < valid_in_half) ? v01.y : 0.0f;
-    } else {
-      val0 = (i0 < valid_in_half)
-                 ? eval_activation(g0, u0, p.half_beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, has_lb)
-                 : 0.0f;
-      val1 = (i1 < valid_in_half)
-                 ? eval_activation(g1, u1, p.half_beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, has_lb)
-                 : 0.0f;
-    }
-    y_out[i0] = val0;
-    y_out[i1] = val1;
-    amax_out[p2] = half16_reduce_max_abs_bf16x2(val0, val1);
-  }
-}
-
-template <uint32_t kPairs>
-__device__ __forceinline__ void fc1_quant_pairs(
-    const float* y,
-    const __nv_bfloat162* amax_bf,
-    const __nv_bfloat162* peer_bf,
-    uint16_t (&qp)[kPairs],
-    uint16_t (&sf_arr)[kPairs]) {
-  constexpr float kInv448 = 1.0f / 448.0f;
-#pragma unroll
-  for (uint32_t p2 = 0u; p2 < kPairs; ++p2) {
-    const uint32_t k0 = 2u * p2;
-    const float2 af = __bfloat1622float2(__hmax2(amax_bf[p2], peer_bf[p2]));
-    uint16_t sf01;
-    asm("cvt.rp.satfinite.ue8m0x2.f32 %0, %1, %2;" : "=h"(sf01) : "f"(af.y * kInv448), "f"(af.x * kInv448));
-    sf_arr[p2] = sf01;
-    const uint32_t sf0 = static_cast<uint32_t>(sf01 & 0xFFu);
-    const uint32_t sf1 = static_cast<uint32_t>(sf01 >> 8);
-    const float inv0 = __uint_as_float((sf0 == 254u) ? 0x00400000u : ((254u - sf0) << 23));
-    const float inv1 = __uint_as_float((sf1 == 254u) ? 0x00400000u : ((254u - sf1) << 23));
-    qp[p2] = cvt_f32x2_to_e4m3x2(y[k0] * inv0, y[k0 + 1u] * inv1);
-  }
-}
-
-template <uint32_t kPairs>
-__device__ __forceinline__ void fc2_pack_partial_to_smem(
-    __nv_bfloat16 (&fc2_wg)[16][128],
-    const float* d0,
-    const float* s_row_w,
-    uint32_t n_base,
-    uint32_t n_tok,
-    uint32_t is_odd,
-    uint32_t ch_pair_sw) {
-#pragma unroll
-  for (uint32_t p2 = 0u; p2 < kPairs; ++p2) {
-    const uint32_t r0 = 2u * p2;
-    if (n_base + r0 < n_tok) {
-      const float a0 = d0[r0] * s_row_w[n_base + r0];
-      const float a1 = (n_base + r0 + 1u < n_tok) ? (d0[r0 + 1u] * s_row_w[n_base + r0 + 1u]) : 0.0f;
-      const float send_v = is_odd ? a0 : a1;
-      const float recv_v = __shfl_xor_sync(0xFFFFFFFFu, send_v, 1);
-      const float v0 = is_odd ? recv_v : a0;
-      const float v1 = is_odd ? a1 : recv_v;
-      *reinterpret_cast<__nv_bfloat162*>(&fc2_wg[r0 + is_odd][ch_pair_sw]) =
-          __float22bfloat162_rn(make_float2(v0, v1));
-    }
-  }
-}
-
-__device__ __forceinline__ void fc2_reduce_row(
-    const Smem2SmUnified& smem,
-    uint32_t wg,
-    uint32_t smem_row,
-    uint32_t tok_row,
-    uint32_t col_v8,
-    uint32_t col_v8_sw) {
-  const uint4 v_bf = *reinterpret_cast<const uint4*>(&smem.fc2_buf[wg][smem_row][col_v8_sw * 8u]);
-  const uint64_t addr = smem.s_peer_addr[tok_row] + uint64_t(col_v8) * 16ull;
-  red_sys_v4_bf16x2(addr, v_bf.x, v_bf.y, v_bf.z, v_bf.w, smem.s_is_rem[tok_row] != 0u);
-}
-
-template <bool kActSitu, uint32_t kSfbRowAtoms>
+template <bool kActSitu, uint32_t kSfbRowAtoms, typename SmemT>
 __device__ __forceinline__ void exec_2sm_epilogue(
-    Smem2SmUnified& smem,
+    SmemT& smem,
     const CUtensorMap& tmap_act_store,
+    const CUtensorMap& tmap_act_store32,
     const MegaMoeParams& p,
     uint32_t tmem_base,
     uint32_t slot,
@@ -1113,12 +1063,14 @@ __device__ __forceinline__ void exec_2sm_epilogue(
     uint32_t block_n,
     uint32_t acc_stages) {
   const uint32_t H = p.H;
+  const uint32_t I_local = p.I_local;
   const uint32_t ring_blocks = p.act_ring_blocks;
   const uint32_t num_h_tiles = H >> 7;
   const uint32_t num_fc2_items = (num_h_tiles + 1u) >> 1;
-  const uint32_t num_fc2_stages = p.I_local >> 7;
-  uint64_t* const l2_full_mask = reinterpret_cast<uint64_t*>(p.counters);
+  const uint32_t num_fc2_stages = I_local >> 7;
+  uint32_t* const l2_full_mask = p.counters;
   uint32_t* const l2_empty = p.counters + 4u * ring_blocks;
+  uint32_t* const l1_full = p.counters + 5u * ring_blocks;
   uint32_t* const l1_empty = p.counters + 6u * ring_blocks;
 
   const uint32_t wg = epi_warp >> 2;
@@ -1131,36 +1083,34 @@ __device__ __forceinline__ void exec_2sm_epilogue(
     }
   };
   const bool has_lb = (p.flags & 32u) != 0u;
+  const bool is_beta4 = (p.inv_beta == 0.25f);
   uint32_t acc_stage = 0u;
   uint32_t acc_phase = 0u;
   Ring<kInfoDepth2Sm> iring;
 
-  // FC1 constants
-  const bool is_up_lane = (lane_id & 8u) != 0u;
-  const uint32_t c_in_warp = (lane_id & 7u) | ((lane_id >> 1) & 8u);
-  const uint32_t g4 = lane_id & 3u;
-  const uint32_t r_in_4 = ((g4 & 1u) << 1) | (g4 >> 1);
-  const uint32_t r_half = is_up_lane ? 8u : 0u;
-  const uint32_t col4_in_64 = q * 16u + (c_in_warp & ~3u);
-  const uint32_t row0_local = r_half + r_in_4;
-  const uint32_t row1_local = row0_local + 4u;
-  const uint32_t col4_sw0 = col4_in_64 ^ (((row0_local >> 1) & 3u) << 4);
-  const uint32_t col4_sw1 = col4_in_64 ^ (((row1_local >> 1) & 3u) << 4);
-  const uint32_t r_half_tail = is_up_lane ? 4u : 0u;
-  const uint32_t tail_row_local = wg * 8u + r_half_tail + r_in_4;
-  const uint32_t tail_col4_sw = col4_in_64 ^ (((tail_row_local >> 1) & 3u) << 4);
+  // Shared 16x256b + STSM lane constants
+  const uint32_t k_pair = lane_id & 3u;
+  const uint32_t stsm_row16 = lane_id & 15u;
+  const uint32_t stsm_row8 = lane_id & 7u;
+  const uint32_t stsm_col16_sw = (q ^ ((stsm_row16 >> 1) & 3u)) << 4;
 
-  // FC2 constants
-  const uint32_t is_odd = lane_id & 1u;
-  const uint32_t ch_pair_sw = (q * 32u + (lane_id & ~1u)) ^ (is_odd << 5);
+  // FC1 STG.128 (compact) & FC2 STSM + 128B-swizzled reduce constants
+  const uint32_t fc2_stsm_c8_sw = (q * 4u + (lane_id >> 3)) ^ stsm_row8;
   const uint32_t wg_tid = q * 32u + lane_id;
   const uint32_t epi_tid = epi_warp * 32u + lane_id;
+  const uint32_t act_r32 = wg_tid >> 2;
+  const uint32_t act_c16 = wg_tid & 3u;
+  const uint32_t act_c16_sw = (act_c16 ^ ((act_r32 >> 1) & 3u)) << 4;
   const uint32_t col_v8 = wg_tid & 15u;
   const uint32_t row_off = wg_tid >> 4;
-  const uint32_t col_v8_sw = col_v8 ^ ((row_off & 1u) << 2);
+  const uint32_t fc2_ld_c8_sw = col_v8 ^ row_off;
   const uint32_t my_rank = p.ep_rank;
   const uint64_t comb_slot_off =
       p.combine_buf_off + uint64_t(slot) * uint64_t(p.max_T_local) * uint64_t(H) * 4ull;
+  if constexpr (SmemT::kEpiBufs == 1u) {
+    (void)tmap_act_store;
+    (void)tmap_act_store32;
+  }
 
   auto release_tmem = [&]() {
     TCGen05::fence_before_thread_sync();
@@ -1184,18 +1134,18 @@ __device__ __forceinline__ void exec_2sm_epilogue(
     iring.advance();
 
     const uint32_t ring_v = v % ring_blocks;
+    const uint32_t gen_v = v / ring_blocks;
     if (n_fc1 > 0u) {
-      // ---- FC1 Epilogue: paired bf16x2 amax + balanced 8+8 odd-sub split + overlapped act_sf + TMA store ----
+      // ---- FC1 Epilogue: zero-bar_sync(256) balanced 32-row + optional 16-row tail ----
       const uint32_t n_tok = n_fc1;
-      const uint32_t gen_v = v / ring_blocks;
       mbar_wait_parity_cta(&smem.tmem_full[acc_stage], acc_phase);
       TCGen05::fence_after_thread_sync();
-      if (epi_warp == 0u && elect_one_lane()) {
-        red_async_release_add(l1_empty + ring_v, 1u);
+      if (cta_rank == 0u && epi_warp == 0u && elect_one_lane()) {
+        red_relaxed_gpu_add(l1_empty + ring_v, 1u);
       }
       if (gen_v > 0u) {
         if (epi_warp == 0u && elect_one_lane()) {
-          const uint32_t need_empty = gen_v * (2u * num_fc2_items);
+          const uint32_t need_empty = gen_v * num_fc2_items;
           while (load_acquire_u32(l2_empty + ring_v) < need_empty) {
             nanosleep_ns(64u);
           }
@@ -1212,201 +1162,247 @@ __device__ __forceinline__ void exec_2sm_epilogue(
       const uint32_t n_subs = div_ceil_u32(n_tok, 16u);
       const uint32_t even_32 = (n_subs >> 1) & ~1u;
       const uint32_t rem_subs = n_subs - (even_32 << 1);  // in {0, 1, 2, 3}
+      // Balance rem_subs==3 (e.g. bn=240: 15x16) as WG0=4x32, WG1=3x32 + 1x16 with ZERO bar_sync(256)!
+      const uint32_t my_n32_end = even_32 + ((rem_subs == 3u) ? 1u : 0u);
+      const bool my_has_16 = (rem_subs == 2u) || (rem_subs == 1u && wg == 0u) || (rem_subs == 3u && wg == 1u);
+      const uint32_t my_sub16 = (rem_subs == 2u) ? ((even_32 << 1) + wg) : (n_subs - 1u);
       uint32_t tbuf = 0u;
       uint32_t tma_issued = 0u;
 
-      auto quant_store_16 = [&](uint32_t h16, const float* y8, const __nv_bfloat162* amax4) {
-        const uint32_t row_off16 = h16 * 16u;
-        const uint4 peer_u4 =
-            *reinterpret_cast<const uint4*>(&smem.amax_buf[wg][q ^ 1u][h16 * 8u + (r_half >> 1)]);
-        uint16_t qp[4], sf_arr[4];
-        fc1_quant_pairs<4u>(y8, amax4, reinterpret_cast<const __nv_bfloat162*>(&peer_u4), qp, sf_arr);
-        if ((q & 1u) == 0u && (lane_id == 0u || lane_id == 8u)) {
-          *reinterpret_cast<uint64_t*>(&smem.s_sf[wg][q >> 1][row_off16 + r_half]) =
-              *reinterpret_cast<const uint64_t*>(sf_arr);
+      if (wg >= my_n32_end && !my_has_16) release_tmem();
+
+      auto eval_atom = [&](uint32_t nb,
+                           const float* rh,
+                           const float* rl,
+                           float2& yh,
+                           float2& yl,
+                           __nv_bfloat162& am_out) {
+        const uint32_t tok0 = nb + (k_pair << 1);
+        const bool v0 = (tok0 < n_tok);
+        const bool v1 = (tok0 + 1u < n_tok);
+        if constexpr (kActSitu) {
+          float2 ah = eval_situ_pair_fast(
+              rh[0], rh[1], rh[2], rh[3], act_scale, p.inv_beta, p.inv_linear_beta, has_lb, is_beta4);
+          float2 al = eval_situ_pair_fast(
+              rl[0], rl[1], rl[2], rl[3], act_scale, p.inv_beta, p.inv_linear_beta, has_lb, is_beta4);
+          yh = make_float2(v0 ? ah.x : 0.0f, v1 ? ah.y : 0.0f);
+          yl = make_float2(v0 ? al.x : 0.0f, v1 ? al.y : 0.0f);
+        } else {
+          yh = make_float2(
+              v0 ? eval_activation(rh[0], rh[2], p.half_beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, has_lb)
+                 : 0.0f,
+              v1 ? eval_activation(rh[1], rh[3], p.half_beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, has_lb)
+                 : 0.0f);
+          yl = make_float2(
+              v0 ? eval_activation(rl[0], rl[2], p.half_beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, has_lb)
+                 : 0.0f,
+              v1 ? eval_activation(rl[1], rl[3], p.half_beta, p.inv_beta, p.linear_beta, p.inv_linear_beta, has_lb)
+                 : 0.0f);
         }
-        const uint32_t w0 = uint32_t(qp[0]) | (uint32_t(qp[1]) << 16);
-        const uint32_t w1 = uint32_t(qp[2]) | (uint32_t(qp[3]) << 16);
-        *reinterpret_cast<uint32_t*>(&smem.act_buf[tbuf][wg][row_off16 + row0_local][col4_sw0]) =
-            transpose_4x4_bytes(w0, g4);
-        *reinterpret_cast<uint32_t*>(&smem.act_buf[tbuf][wg][row_off16 + row1_local][col4_sw1]) =
-            transpose_4x4_bytes(w1, g4);
+        const __nv_bfloat162 bh = __float22bfloat162_rn(yh);
+        const __nv_bfloat162 bl = __float22bfloat162_rn(yl);
+        const uint32_t uh = *reinterpret_cast<const uint32_t*>(&bh) & 0x7FFF7FFFu;
+        const uint32_t ul = *reinterpret_cast<const uint32_t*>(&bl) & 0x7FFF7FFFu;
+        __nv_bfloat162 a = __hmax2(
+            *reinterpret_cast<const __nv_bfloat162*>(&uh), *reinterpret_cast<const __nv_bfloat162*>(&ul));
+        a = __hmax2(a, __shfl_xor_sync(0xFFFFFFFFu, a, 4));
+        a = __hmax2(a, __shfl_xor_sync(0xFFFFFFFFu, a, 8));
+        a = __hmax2(a, __shfl_xor_sync(0xFFFFFFFFu, a, 16));
+        am_out = a;
       };
 
-      // Primary 32-row batched loop
+      auto quant_atom = [&](float2 yh,
+                            float2 yl,
+                            __nv_bfloat162 am,
+                            __nv_bfloat162 peer_am,
+                            uint16_t& sf01_out) -> uint32_t {
+        constexpr float kInv448 = 1.0f / 448.0f;
+        const float2 af = __bfloat1622float2(__hmax2(am, peer_am));
+        uint16_t sf01;
+        asm("cvt.rp.satfinite.ue8m0x2.f32 %0, %1, %2;" : "=h"(sf01) : "f"(af.y * kInv448), "f"(af.x * kInv448));
+        sf01_out = sf01;
+        const uint32_t sf0 = static_cast<uint32_t>(sf01 & 0xFFu);
+        const uint32_t sf1 = static_cast<uint32_t>(sf01 >> 8);
+        const float inv0 = __uint_as_float((sf0 == 254u) ? 0x00400000u : ((254u - sf0) << 23));
+        const float inv1 = __uint_as_float((sf1 == 254u) ? 0x00400000u : ((254u - sf1) << 23));
+        const uint16_t qh = cvt_f32x2_to_e4m3x2(yh.x * inv0, yh.y * inv1);
+        const uint16_t ql = cvt_f32x2_to_e4m3x2(yl.x * inv0, yl.y * inv1);
+        return uint32_t(qh) | (uint32_t(ql) << 16);
+      };
+
+      // Primary 32-row batched loop (4 x 8-row atoms -> 2 x STSM.x2 + 32-row TMA/STG.128 store)
 #pragma unroll 1
-      for (uint32_t sub32 = wg; sub32 < even_32; sub32 += 2u) {
+      for (uint32_t sub32 = wg; sub32 < my_n32_end; sub32 += 2u) {
         const uint32_t n_base = sub32 * 32u;
-        float d_tmp[32];
-        TCGen05::ld_32x32b<32u>(taddr + n_base, d_tmp);
-        TCGen05::wait_ld();
-        if (rem_subs == 0u && sub32 + 2u >= even_32) release_tmem();
-
-        float y[16];
-        __nv_bfloat162 amax_bf[8];
+        float2 yh[4], yl[4];
+        __nv_bfloat162 am[4];
+        {
+          float rh[8], rl[8];
+          tcgen05_ld_16x256b_x2(taddr + n_base, rh);
+          tcgen05_ld_16x256b_x2((taddr + n_base) | (16u << 16), rl);
+          TCGen05::wait_ld();
+          eval_atom(n_base + 0u, rh + 0, rl + 0, yh[0], yl[0], am[0]);
+          eval_atom(n_base + 8u, rh + 4, rl + 4, yh[1], yl[1], am[1]);
+        }
+        {
+          float rh[8], rl[8];
+          tcgen05_ld_16x256b_x2(taddr + n_base + 16u, rh);
+          tcgen05_ld_16x256b_x2((taddr + n_base + 16u) | (16u << 16), rl);
+          TCGen05::wait_ld();
+          if (!my_has_16 && sub32 + 2u >= my_n32_end) release_tmem();
+          eval_atom(n_base + 16u, rh + 0, rl + 0, yh[2], yl[2], am[2]);
+          eval_atom(n_base + 24u, rh + 4, rl + 4, yh[3], yl[3], am[3]);
+        }
+        if (lane_id < 4u) {
 #pragma unroll
-        for (uint32_t h16 = 0u; h16 < 2u; ++h16) {
-          const uint32_t nb = n_base + h16 * 16u;
-          const uint32_t valid_in_half = (n_tok > nb + r_half) ? (n_tok - (nb + r_half)) : 0u;
-          fc1_act_reduce_half<kActSitu, 4u>(
-              d_tmp + h16 * 16u, valid_in_half, is_up_lane, act_scale, p, has_lb, y + h16 * 8u, amax_bf + h16 * 4u);
+          for (uint32_t a = 0u; a < 4u; ++a) {
+            smem.amax_buf[wg][q][a * 4u + lane_id] = am[a];
+          }
         }
-        if (lane_id == 0u) {
-          *reinterpret_cast<uint4*>(&smem.amax_buf[wg][q][0]) = *reinterpret_cast<const uint4*>(&amax_bf[0]);
-          *reinterpret_cast<uint4*>(&smem.amax_buf[wg][q][8]) = *reinterpret_cast<const uint4*>(&amax_bf[4]);
-        } else if (lane_id == 8u) {
-          *reinterpret_cast<uint4*>(&smem.amax_buf[wg][q][4]) = *reinterpret_cast<const uint4*>(&amax_bf[0]);
-          *reinterpret_cast<uint4*>(&smem.amax_buf[wg][q][12]) = *reinterpret_cast<const uint4*>(&amax_bf[4]);
-        }
-        if (q == 0u && elect_one_lane() && tma_issued >= 2u) {
-          tma_store_wait_read<1>();
+        if constexpr (SmemT::kEpiBufs == 2u) {
+          if (q == 0u && elect_one_lane() && tma_issued >= 2u) {
+            tma_store_wait_read<1>();
+          }
         }
         bar_sync_wg();
 
+        uint32_t qv[4];
 #pragma unroll
-        for (uint32_t h16 = 0u; h16 < 2u; ++h16) {
-          quant_store_16(h16, y + h16 * 8u, amax_bf + h16 * 4u);
+        for (uint32_t a = 0u; a < 4u; ++a) {
+          uint16_t sf01;
+          qv[a] = quant_atom(yh[a], yl[a], am[a], smem.amax_buf[wg][q ^ 1u][a * 4u + k_pair], sf01);
+          if ((q & 1u) == 0u && lane_id < 4u) {
+            *reinterpret_cast<uint16_t*>(&smem.s_sf[wg][q >> 1][a * 8u + (lane_id << 1)]) = sf01;
+          }
         }
+        stsm_m16n8_x2_trans_b8(&smem.act_buf[tbuf][wg][stsm_row16][stsm_col16_sw], qv[0], qv[1]);
+        stsm_m16n8_x2_trans_b8(&smem.act_buf[tbuf][wg][16u + stsm_row16][stsm_col16_sw], qv[2], qv[3]);
         bar_sync_wg();
-        if (q == 0u && elect_one_lane()) {
-          fence_proxy_async_shared();
-          tma_store_2d(
-              &tmap_act_store,
-              to_shared(&smem.act_buf[tbuf][wg][0][0]),
-              static_cast<int32_t>(out_ch_base),
-              static_cast<int32_t>(ring_row_base + n_base));
-          tma_store_2d(
-              &tmap_act_store,
-              to_shared(&smem.act_buf[tbuf][wg][16][0]),
-              static_cast<int32_t>(out_ch_base),
-              static_cast<int32_t>(ring_row_base + n_base + 16u));
-          tma_store_commit_group();
-        } else if (q == 1u) {
-          const uint32_t sf_atom = sub32 >> 2;
-          const uint32_t sf_quad = sub32 & 3u;
-          const uint16_t sf_pair =
-              uint16_t(smem.s_sf[wg][0][lane_id]) | (uint16_t(smem.s_sf[wg][1][lane_id]) << 8);
-          *reinterpret_cast<uint16_t*>(
-              act_sf_k + size_t(sf_atom) * kAtomBytes + lane_id * 16u + sf_quad * 4u + cta_rank * 2u) = sf_pair;
+        if constexpr (SmemT::kEpiBufs == 2u) {
+          if (q == 0u && elect_one_lane()) {
+            fence_proxy_async_shared();
+            tma_store_2d(
+                &tmap_act_store32,
+                to_shared(&smem.act_buf[tbuf][wg][0][0]),
+                static_cast<int32_t>(out_ch_base),
+                static_cast<int32_t>(ring_row_base + n_base));
+            tma_store_commit_group();
+          } else if (q == 1u) {
+            const uint32_t sf_atom = sub32 >> 2;
+            const uint32_t sf_quad = sub32 & 3u;
+            const uint16_t sf_pair =
+                uint16_t(smem.s_sf[wg][0][lane_id]) | (uint16_t(smem.s_sf[wg][1][lane_id]) << 8);
+            *reinterpret_cast<uint16_t*>(
+                act_sf_k + size_t(sf_atom) * kAtomBytes + lane_id * 16u + sf_quad * 4u + cta_rank * 2u) = sf_pair;
+          }
+          tbuf ^= 1u;
+          ++tma_issued;
+        } else {
+          const uint4 v_act = *reinterpret_cast<const uint4*>(&smem.act_buf[0][wg][act_r32][act_c16_sw]);
+          *reinterpret_cast<uint4*>(
+              p.act + size_t(ring_row_base + n_base + act_r32) * size_t(I_local) + out_ch_base + (act_c16 << 4)) =
+              v_act;
+          if (q == 1u) {
+            const uint32_t sf_atom = sub32 >> 2;
+            const uint32_t sf_quad = sub32 & 3u;
+            const uint16_t sf_pair =
+                uint16_t(smem.s_sf[wg][0][lane_id]) | (uint16_t(smem.s_sf[wg][1][lane_id]) << 8);
+            *reinterpret_cast<uint16_t*>(
+                act_sf_k + size_t(sf_atom) * kAtomBytes + lane_id * 16u + sf_quad * 4u + cta_rank * 2u) = sf_pair;
+          }
         }
-        tbuf ^= 1u;
-        ++tma_issued;
       }
 
-      // Optional single 16-row pair step when rem_subs in {2, 3}
-      if (rem_subs >= 2u) {
-        const uint32_t sub = (even_32 << 1) + wg;
-        const uint32_t n_base = sub * 16u;
-        float d_tmp[16];
-        TCGen05::ld_32x32b<16u>(taddr + n_base, d_tmp);
-        TCGen05::wait_ld();
-        if (rem_subs == 2u) release_tmem();
-
-        float y[8];
-        __nv_bfloat162 amax_bf[4];
-        const uint32_t valid_in_half = (n_tok > n_base + r_half) ? (n_tok - (n_base + r_half)) : 0u;
-        fc1_act_reduce_half<kActSitu, 4u>(d_tmp, valid_in_half, is_up_lane, act_scale, p, has_lb, y, amax_bf);
-
-        if (lane_id == 0u) {
-          *reinterpret_cast<uint4*>(&smem.amax_buf[wg][q][0]) = *reinterpret_cast<const uint4*>(amax_bf);
-        } else if (lane_id == 8u) {
-          *reinterpret_cast<uint4*>(&smem.amax_buf[wg][q][4]) = *reinterpret_cast<const uint4*>(amax_bf);
-        }
-        if (q == 0u && elect_one_lane() && tma_issued >= 2u) {
-          tma_store_wait_read<1>();
-        }
-        bar_sync_wg();
-
-        quant_store_16(0u, y, amax_bf);
-        bar_sync_wg();
-        if (q == 0u && elect_one_lane()) {
-          fence_proxy_async_shared();
-          tma_store_2d(
-              &tmap_act_store,
-              to_shared(&smem.act_buf[tbuf][wg][0][0]),
-              static_cast<int32_t>(out_ch_base),
-              static_cast<int32_t>(ring_row_base + n_base));
-          tma_store_commit_group();
-        } else if (q == 1u && lane_id < 16u) {
-          const uint32_t sf_atom = sub >> 3;
-          const uint32_t sf_quad = (sub >> 1) & 3u;
-          const uint32_t half_row = wg << 4;
-          const uint16_t sf_pair =
-              uint16_t(smem.s_sf[wg][0][lane_id]) | (uint16_t(smem.s_sf[wg][1][lane_id]) << 8);
-          *reinterpret_cast<uint16_t*>(
-              act_sf_k + size_t(sf_atom) * kAtomBytes + (half_row + lane_id) * 16u + sf_quad * 4u + cta_rank * 2u) =
-              sf_pair;
-        }
-        tbuf ^= 1u;
-        ++tma_issued;
-      }
-
-      // Balanced 8+8 split for final odd 16-row sub-quad
-      if ((rem_subs & 1u) != 0u) {
-        const uint32_t sub = n_subs - 1u;  // guaranteed even
-        const uint32_t n_base = sub * 16u;
-        const uint32_t wg_row_off = wg * 8u;
-        float d_tmp[8];
-        TCGen05::ld_32x32b<8u>(taddr + n_base + wg_row_off, d_tmp);
+      // Optional single 16-row tail step (zero bar_sync(256)!)
+      if (my_has_16) {
+        const uint32_t n_base = my_sub16 * 16u;
+        float rh[8], rl[8];
+        tcgen05_ld_16x256b_x2(taddr + n_base, rh);
+        tcgen05_ld_16x256b_x2((taddr + n_base) | (16u << 16), rl);
         TCGen05::wait_ld();
         release_tmem();
 
-        float y[4];
-        __nv_bfloat162 amax_bf[2];
-        const uint32_t valid_in_half =
-            (n_tok > n_base + wg_row_off + r_half_tail) ? (n_tok - (n_base + wg_row_off + r_half_tail)) : 0u;
-        fc1_act_reduce_half<kActSitu, 2u>(d_tmp, valid_in_half, is_up_lane, act_scale, p, has_lb, y, amax_bf);
+        float2 yh[2], yl[2];
+        __nv_bfloat162 am[2];
+        eval_atom(n_base + 0u, rh + 0, rl + 0, yh[0], yl[0], am[0]);
+        eval_atom(n_base + 8u, rh + 4, rl + 4, yh[1], yl[1], am[1]);
+        if (lane_id < 4u) {
+          smem.amax_buf[wg][q][lane_id] = am[0];
+          smem.amax_buf[wg][q][4u + lane_id] = am[1];
+        }
+        if constexpr (SmemT::kEpiBufs == 2u) {
+          if (q == 0u && elect_one_lane() && tma_issued >= 2u) {
+            tma_store_wait_read<1>();
+          }
+        }
+        bar_sync_wg();
 
-        if (lane_id == 0u) {
-          *reinterpret_cast<uint2*>(&smem.amax_buf[wg][q][0]) = *reinterpret_cast<const uint2*>(amax_bf);
-        } else if (lane_id == 8u) {
-          *reinterpret_cast<uint2*>(&smem.amax_buf[wg][q][2]) = *reinterpret_cast<const uint2*>(amax_bf);
+        uint16_t sf0, sf1;
+        const uint32_t qv0 = quant_atom(yh[0], yl[0], am[0], smem.amax_buf[wg][q ^ 1u][k_pair], sf0);
+        const uint32_t qv1 = quant_atom(yh[1], yl[1], am[1], smem.amax_buf[wg][q ^ 1u][4u + k_pair], sf1);
+        if ((q & 1u) == 0u && lane_id < 4u) {
+          *reinterpret_cast<uint16_t*>(&smem.s_sf[wg][q >> 1][lane_id << 1]) = sf0;
+          *reinterpret_cast<uint16_t*>(&smem.s_sf[wg][q >> 1][8u + (lane_id << 1)]) = sf1;
         }
-        if (epi_warp == 0u && elect_one_lane() && tma_issued >= 2u) {
-          tma_store_wait_read<1>();
-        }
-        bar_sync(kBarEpiAll, 256u);
-
-        const uint2 peer_u2 = *reinterpret_cast<const uint2*>(&smem.amax_buf[wg][q ^ 1u][r_half_tail >> 1]);
-        uint16_t qp[2], sf_arr[2];
-        fc1_quant_pairs<2u>(y, amax_bf, reinterpret_cast<const __nv_bfloat162*>(&peer_u2), qp, sf_arr);
-        if ((q & 1u) == 0u && (lane_id == 0u || lane_id == 8u)) {
-          *reinterpret_cast<uint32_t*>(&smem.s_sf[0][q >> 1][wg_row_off + r_half_tail]) =
-              *reinterpret_cast<const uint32_t*>(sf_arr);
-        }
-        const uint32_t w0 = uint32_t(qp[0]) | (uint32_t(qp[1]) << 16);
-        *reinterpret_cast<uint32_t*>(&smem.act_buf[tbuf][0][tail_row_local][tail_col4_sw]) =
-            transpose_4x4_bytes(w0, g4);
-        bar_sync(kBarEpiAll, 256u);
-        if (epi_warp == 0u && elect_one_lane()) {
-          fence_proxy_async_shared();
-          tma_store_2d(
-              &tmap_act_store,
-              to_shared(&smem.act_buf[tbuf][0][0][0]),
-              static_cast<int32_t>(out_ch_base),
-              static_cast<int32_t>(ring_row_base + n_base));
-          tma_store_commit_group();
+        stsm_m16n8_x2_trans_b8(&smem.act_buf[tbuf][wg][stsm_row16][stsm_col16_sw], qv0, qv1);
+        bar_sync_wg();
+        if constexpr (SmemT::kEpiBufs == 2u) {
+          if (q == 0u && elect_one_lane()) {
+            fence_proxy_async_shared();
+            tma_store_2d(
+                &tmap_act_store,
+                to_shared(&smem.act_buf[tbuf][wg][0][0]),
+                static_cast<int32_t>(out_ch_base),
+                static_cast<int32_t>(ring_row_base + n_base));
+            tma_store_commit_group();
+          } else if (q == 1u && lane_id < 16u) {
+            const uint32_t sf_atom = my_sub16 >> 3;
+            const uint32_t sf_quad = (my_sub16 >> 1) & 3u;
+            const uint32_t half_row = (my_sub16 & 1u) << 4;
+            const uint16_t sf_pair =
+                uint16_t(smem.s_sf[wg][0][lane_id]) | (uint16_t(smem.s_sf[wg][1][lane_id]) << 8);
+            *reinterpret_cast<uint16_t*>(
+                act_sf_k + size_t(sf_atom) * kAtomBytes + (half_row + lane_id) * 16u + sf_quad * 4u + cta_rank * 2u) =
+                sf_pair;
+          }
+          tbuf ^= 1u;
           ++tma_issued;
-        } else if (epi_warp == 1u && lane_id < 16u) {
-          const uint32_t sf_atom = sub >> 3;
-          const uint32_t sf_quad = (sub >> 1) & 3u;
-          const uint16_t sf_pair =
-              uint16_t(smem.s_sf[0][0][lane_id]) | (uint16_t(smem.s_sf[0][1][lane_id]) << 8);
-          *reinterpret_cast<uint16_t*>(
-              act_sf_k + size_t(sf_atom) * kAtomBytes + lane_id * 16u + sf_quad * 4u + cta_rank * 2u) = sf_pair;
+        } else {
+          if (act_r32 < 16u) {
+            const uint4 v_act = *reinterpret_cast<const uint4*>(&smem.act_buf[0][wg][act_r32][act_c16_sw]);
+            *reinterpret_cast<uint4*>(
+                p.act + size_t(ring_row_base + n_base + act_r32) * size_t(I_local) + out_ch_base + (act_c16 << 4)) =
+                v_act;
+          } else if (q == 2u && lane_id < 16u) {
+            const uint32_t sf_atom = my_sub16 >> 3;
+            const uint32_t sf_quad = (my_sub16 >> 1) & 3u;
+            const uint32_t half_row = (my_sub16 & 1u) << 4;
+            const uint16_t sf_pair =
+                uint16_t(smem.s_sf[wg][0][lane_id]) | (uint16_t(smem.s_sf[wg][1][lane_id]) << 8);
+            *reinterpret_cast<uint16_t*>(
+                act_sf_k + size_t(sf_atom) * kAtomBytes + (half_row + lane_id) * 16u + sf_quad * 4u + cta_rank * 2u) =
+                sf_pair;
+          }
         }
       }
-      if (q == 0u && elect_one_lane() && tma_issued > 0u) {
-        tma_store_wait_all();
+      if constexpr (SmemT::kEpiBufs == 2u) {
+        if (q == 0u && elect_one_lane() && tma_issued > 0u) {
+          tma_store_wait_all();
+        }
+      } else {
+        (void)tbuf;
+        (void)tma_issued;
       }
 
       bar_sync(kBarEpiAll, 256u);
       if (epi_warp == 0u && elect_one_lane()) {
         const uint32_t bit_idx = 2u * tile + cta_rank;
-        red_release_gpu_xor_u64(l2_full_mask + size_t(ring_v) * 2u + (bit_idx >> 6), 1ull << (bit_idx & 63u));
+        const uint32_t bit_val = 1u << (bit_idx & 31u);
+        const uint32_t delta = ((gen_v & 1u) != 0u) ? (0u - bit_val) : bit_val;
+        red_async_release_add(l2_full_mask + size_t(ring_v) * 4u + (bit_idx >> 5), delta);
       }
     } else {
-      // ---- FC2 Epilogue: coalesced precomputed peer_addr + balanced 8+8 odd-sub split + red.v4.bf16x2 ----
+      // ---- FC2 Epilogue: preloaded peer_addr + 16x256b + STSM.b16.trans + 8-row red.v4.bf16x2 ----
       const uint32_t n_tok = n_fc2;
       const uint32_t mt0 = 2u * tile;
       const uint32_t my_mt = mt0 + cta_rank;
@@ -1414,92 +1410,72 @@ __device__ __forceinline__ void exec_2sm_epilogue(
       const uint64_t my_mt_byte_off = uint64_t(my_mt) * 128ull * 2ull;
       const uint32_t pool_row_base = v * block_n;
 
+      if (valid_mt) {
+        if (epi_warp * 32u < n_tok) {
+          if (elect_one_lane()) {
+            const uint32_t need_l1 = (gen_v + 1u) * block_n;
+            while (load_acquire_u32(l1_full + ring_v) < need_l1) {
+              nanosleep_ns(64u);
+            }
+          }
+          __syncwarp();
+          if (epi_tid < n_tok) {
+            const uint32_t dst = p.row_dst[pool_row_base + epi_tid];
+            const uint32_t r_d = dst >> 24;
+            smem.s_peer_addr[epi_tid] = p.peer_bases[r_d] + comb_slot_off +
+                                        uint64_t(dst & 0x00FFFFFFu) * uint64_t(H) * 2ull + my_mt_byte_off;
+            smem.s_row_w[epi_tid] = p.row_weight[pool_row_base + epi_tid];
+            smem.s_is_rem[epi_tid] = static_cast<uint8_t>(r_d != my_rank);
+          }
+        }
+        bar_sync(kBarEpiAll, 256u);
+      }
       mbar_wait_parity_cta(&smem.tmem_full[acc_stage], acc_phase);
       TCGen05::fence_after_thread_sync();
-      if (epi_warp == 0u && elect_one_lane()) {
-        red_async_release_add(l2_empty + ring_v, 1u);
+      if (cta_rank == 0u && epi_warp == 0u && elect_one_lane()) {
+        red_relaxed_gpu_add(l2_empty + ring_v, 1u);
       }
-      if (valid_mt && epi_tid < n_tok) {
-        const uint32_t dst = p.row_dst[pool_row_base + epi_tid];
-        const uint32_t r_d = dst >> 24;
-        smem.s_peer_addr[epi_tid] = p.peer_bases[r_d] + comb_slot_off +
-                                    uint64_t(dst & 0x00FFFFFFu) * uint64_t(H) * 2ull + my_mt_byte_off;
-        smem.s_row_w[epi_tid] = p.row_weight[pool_row_base + epi_tid];
-        smem.s_is_rem[epi_tid] = static_cast<uint8_t>(r_d != my_rank);
-      }
-      bar_sync(kBarEpiAll, 256u);
       const uint32_t taddr = tmem_base + acc_stage * block_n + ((q * 32u) << 16);
 
-      const uint32_t n_subs = div_ceil_u32(n_tok, 16u);
-      const uint32_t even_subs = n_subs & ~1u;
-      const bool has_odd_tail = (n_subs & 1u) != 0u;
+      const uint32_t n_atoms8 = div_ceil_u32(n_tok, 8u);
+      if (wg >= n_atoms8) release_tmem();
+      uint32_t fbuf = 0u;
 #pragma unroll 1
-      for (uint32_t sub = wg; sub < even_subs; sub += 2u) {
-        const uint32_t n_base = sub * 16u;
-        float d0[16];
+      for (uint32_t a = wg; a < n_atoms8; a += 2u) {
+        const uint32_t n_base = a * 8u;
+        float d_hi[4], d_lo[4];
         if (valid_mt) {
-          TCGen05::ld_32x32b<16u>(taddr + n_base, d0);
+          tcgen05_ld_16x256b_x1(taddr + n_base, d_hi);
+          tcgen05_ld_16x256b_x1((taddr + n_base) | (16u << 16), d_lo);
           TCGen05::wait_ld();
         }
-        if (!has_odd_tail && sub + 2u >= even_subs) release_tmem();
+        if (a + 2u >= n_atoms8) release_tmem();
         if (valid_mt) {
-          if (sub >= 2u) bar_sync_wg();
-          if (n_base + 16u <= n_tok) {
-            float a[16];
-#pragma unroll
-            for (uint32_t r = 0u; r < 16u; ++r) {
-              a[r] = d0[r] * smem.s_row_w[n_base + r];
-            }
-#pragma unroll
-            for (uint32_t g4_i = 0u; g4_i < 2u; ++g4_i) {
-              float recv[4];
-#pragma unroll
-              for (uint32_t k = 0u; k < 4u; ++k) {
-                const uint32_t r0 = (g4_i * 4u + k) * 2u;
-                const float send_v = is_odd ? a[r0] : a[r0 + 1u];
-                recv[k] = __shfl_xor_sync(0xFFFFFFFFu, send_v, 1);
-              }
-#pragma unroll
-              for (uint32_t k = 0u; k < 4u; ++k) {
-                const uint32_t r0 = (g4_i * 4u + k) * 2u;
-                const float v0 = is_odd ? recv[k] : a[r0];
-                const float v1 = is_odd ? a[r0 + 1u] : recv[k];
-                *reinterpret_cast<__nv_bfloat162*>(&smem.fc2_buf[wg][r0 + is_odd][ch_pair_sw]) =
-                    __float22bfloat162_rn(make_float2(v0, v1));
-              }
-            }
-          } else {
-            fc2_pack_partial_to_smem<8u>(smem.fc2_buf[wg], d0, smem.s_row_w, n_base, n_tok, is_odd, ch_pair_sw);
+          const uint32_t tok0 = n_base + (k_pair << 1);
+          const uint32_t tok1 = tok0 + 1u;
+          const float w0 = (tok0 < n_tok) ? smem.s_row_w[tok0] : 0.0f;
+          const float w1 = (tok1 < n_tok) ? smem.s_row_w[tok1] : 0.0f;
+          auto pack_bf = [&](float a0, float a1) -> uint32_t {
+            const __nv_bfloat162 b = __float22bfloat162_rn(make_float2(a0 * w0, a1 * w1));
+            return *reinterpret_cast<const uint32_t*>(&b);
+          };
+          const uint32_t p0 = pack_bf(d_hi[0], d_hi[1]);
+          const uint32_t p1 = pack_bf(d_hi[2], d_hi[3]);
+          const uint32_t p2 = pack_bf(d_lo[0], d_lo[1]);
+          const uint32_t p3 = pack_bf(d_lo[2], d_lo[3]);
+          if constexpr (SmemT::kEpiBufs == 1u) {
+            if (a >= 2u) bar_sync_wg();
           }
-          bar_sync_wg();
-          if (n_base + 16u <= n_tok) {
-            fc2_reduce_row(smem, wg, row_off, n_base + row_off, col_v8, col_v8_sw);
-            fc2_reduce_row(smem, wg, 8u + row_off, n_base + 8u + row_off, col_v8, col_v8_sw);
-          } else {
-#pragma unroll
-            for (uint32_t r = 0u; r < 2u; ++r) {
-              const uint32_t row = r * 8u + row_off;
-              if (n_base + row < n_tok) {
-                fc2_reduce_row(smem, wg, row, n_base + row, col_v8, col_v8_sw);
-              }
-            }
-          }
-        }
-      }
-      if (has_odd_tail) {
-        const uint32_t n_base = (n_subs - 1u) * 16u + wg * 8u;
-        float d0[8];
-        if (valid_mt && n_base < n_tok) {
-          TCGen05::ld_32x32b<8u>(taddr + n_base, d0);
-          TCGen05::wait_ld();
-        }
-        release_tmem();
-        if (valid_mt && n_base < n_tok) {
-          if (even_subs > 0u) bar_sync_wg();
-          fc2_pack_partial_to_smem<4u>(smem.fc2_buf[wg], d0, smem.s_row_w, n_base, n_tok, is_odd, ch_pair_sw);
+          stsm_m8n8_x4_trans_b16(&smem.fc2_buf[wg][fbuf][stsm_row8][fc2_stsm_c8_sw * 8u], p0, p1, p2, p3);
           bar_sync_wg();
           if (n_base + row_off < n_tok) {
-            fc2_reduce_row(smem, wg, row_off, n_base + row_off, col_v8, col_v8_sw);
+            const uint4 v_bf = *reinterpret_cast<const uint4*>(
+                &smem.fc2_buf[wg][fbuf][row_off][fc2_ld_c8_sw * 8u]);
+            const uint64_t addr = smem.s_peer_addr[n_base + row_off] + uint64_t(col_v8) * 16ull;
+            red_sys_v4_bf16x2(addr, v_bf.x, v_bf.y, v_bf.z, v_bf.w, smem.s_is_rem[n_base + row_off] != 0u);
+          }
+          if constexpr (SmemT::kEpiBufs == 2u) {
+            fbuf ^= 1u;
           }
         }
       }
@@ -1511,11 +1487,11 @@ __device__ __forceinline__ void exec_2sm_epilogue(
   }
 }
 
-template <uint32_t kSfbRowAtoms>
+template <uint32_t kSfbRowAtoms, typename SmemT>
 __device__ __forceinline__ void exec_2sm_pull_dispatch(
-    Smem2SmUnified& smem,
+    SmemT& smem,
     const MegaMoeParams& p,
-    const uint32_t (&reg_cnt)[4],
+    uint4 reg_cnt,
     const uint64_t* __restrict__ my_recv_cnt_sum,
     bool use_lpt,
     uint32_t slot,
@@ -1531,8 +1507,8 @@ __device__ __forceinline__ void exec_2sm_pull_dispatch(
   const uint32_t ring_blocks = p.act_ring_blocks;
   const uint32_t num_m128 = p.I_local >> 7;
   const uint32_t num_fc1_k128 = H >> 7;
-  const uint32_t gwarp_d = blockIdx.x * kNumDispWarps + dw;
-  const uint32_t total_dwarps = gridDim.x * kNumDispWarps;
+  const uint32_t gwarp_d = blockIdx.x * SmemT::kDispWarps + dw;
+  const uint32_t total_dwarps = gridDim.x * SmemT::kDispWarps;
   const uint64_t my_symm_base = p.peer_bases[rank];
   const uint64_t* const my_recv_cnt =
       reinterpret_cast<const uint64_t*>(my_symm_base + p.pull_recv_cnt_off) + size_t(slot) * size_t(E_glob);
@@ -1661,7 +1637,7 @@ __device__ __forceinline__ void exec_2sm_pull_dispatch(
 
     if (gen_v > 0u) {
       if (elect_one_lane()) {
-        const uint32_t need_l1_e = gen_v * (2u * num_m128);
+        const uint32_t need_l1_e = gen_v * num_m128;
         while (load_acquire_u32(l1_empty + ring_v) < need_l1_e) {
           nanosleep_ns(64u);
         }
@@ -1685,19 +1661,23 @@ __device__ __forceinline__ void exec_2sm_pull_dispatch(
 
     const uint32_t* const src_sf_u32 =
         reinterpret_cast<const uint32_t*>(src_base + p.dispatch_sf_off + src_row_flat * size_t(H >> 5));
+    const float* const src_w_ptr =
+        reinterpret_cast<const float*>(src_base + p.dispatch_w_off) + src_row_flat * size_t(K) + src_k;
     const uint32_t atom = loc_in_v >> 7;
     const uint32_t quad_in_4 = (loc_in_v >> 5) & 3u;
     const uint32_t row_in_32 = loc_in_v & 31u;
     uint8_t* const dst_sf_base = p.x_sf_perm + size_t(ring_v) * size_t(num_fc1_k128) * kSfbRowBytes +
                                  size_t(atom) * kAtomBytes + row_in_32 * 16u + quad_in_4 * 4u;
+    float rw = 0.0f;
+    if (lane_id == 31u) rw = *src_w_ptr;
     for (uint32_t st = lane_id; st < num_fc1_k128; st += 32u) {
       *reinterpret_cast<uint32_t*>(dst_sf_base + size_t(st) * kSfbRowBytes) = src_sf_u32[st];
     }
-    if (elect_one_lane()) {
+    if (lane_id == 31u) {
       p.row_dst[pool_row] = (src_rank << 24) | src_tok;
-      const float* const src_w_ptr =
-          reinterpret_cast<const float*>(src_base + p.dispatch_w_off) + src_row_flat * size_t(K) + src_k;
-      p.row_weight[pool_row] = *src_w_ptr;
+      p.row_weight[pool_row] = rw;
+    }
+    if (elect_one_lane()) {
       mbar_wait_parity_cta(&smem.pull_mbar[dw], pull_phase);
       pull_phase ^= 1u;
       tma_store_1d_hint(dst_x_ptr, smem.pull_buf[dw], chunk0, pol_evict_normal);
@@ -1839,14 +1819,15 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
 #if LAOYAO_SM100_SPECIFIC_ARCH
   constexpr bool kAdapt = (kBlockN == 64u);
   constexpr uint32_t kWideBn = kAdapt ? 128u : kBlockN;
-  using BaseCfg = Smem2SmCfg<kBlockN>;
-  using WideCfg = Smem2SmCfg<kWideBn>;
+  using SmemT = Smem2Sm<kBlockN>;
+  using BaseCfg = Smem2SmCfg<kBlockN, SmemT>;
+  using WideCfg = Smem2SmCfg<kWideBn, SmemT>;
   constexpr uint32_t kWideCostPct = 106u;
   constexpr uint32_t kTmemCols = 512u;
 
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   const uint32_t smem_off = (1024u - (to_shared(smem_raw) & 1023u)) & 1023u;
-  Smem2SmUnified& smem = *reinterpret_cast<Smem2SmUnified*>(smem_raw + smem_off);
+  SmemT& smem = *reinterpret_cast<SmemT*>(smem_raw + smem_off);
 
   const uint32_t tid = threadIdx.x;
   const uint32_t warp_id = __shfl_sync(0xFFFFFFFFu, tid >> 5, 0);
@@ -1860,7 +1841,6 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
     TCGen05::fence_before_thread_sync();
   } else if (warp_id == WARP_MMA && lane_id == 0u) {
     init_smem_mbarriers_2sm<kBlockN>(smem);
-    mbar_init(&smem.phase_a_done, kNumDispWarps * 32u);
     if constexpr (kAdapt) {
       mbar_init(&smem.plan_ready, 1u);
     }
@@ -1870,7 +1850,6 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
     prefetch_tensormap(&tmap_w2);
     prefetch_tensormap(&tmap_x);
     prefetch_tensormap(&tmap_act);
-    prefetch_tensormap(&tmap_act_store);
     if constexpr (kAdapt) {
       prefetch_tensormap(&partial_maps.x[3]);
       prefetch_tensormap(&partial_maps.act[3]);
@@ -1879,12 +1858,18 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
     prefetch_tensormap(&sf_maps.w2);
     prefetch_tensormap(&sf_maps.x);
     prefetch_tensormap(&sf_maps.act);
+    if constexpr (SmemT::kEpiBufs == 2u) {
+      prefetch_tensormap(&tmap_act_store);
+      prefetch_tensormap(&sf_maps.act_store32);
+    }
   }
 
   pdl_wait_primary();
   const uint32_t gen = p.local_state[2] + 1u;
   uint32_t bar_seq = p.local_state[1];
   const uint32_t slot = gen & 1u;
+  // Run Phase A1+A2 BEFORE Phase 0 so peer recv_cnt / recv_cnt_sum NVLink RTT overlaps Phase 0 quant + barrier!
+  exec_2sm_phase_a12(smem, p, slot, tid);
   {
     const uint32_t gwarp = blockIdx.x * (kNumThreads2Sm >> 5) + warp_id;
     const uint32_t total_warps = gridDim.x * (kNumThreads2Sm >> 5);
@@ -1892,8 +1877,10 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
     const uint32_t gstride = gridDim.x * kNumThreads2Sm;
     exec_phase0_dispatch<true>(p, slot, gwarp, total_warps, gtid, gstride, lane_id);
   }
+  fence_acq_rel_sys();
   ++bar_seq;
   local_grid_barrier(p.local_state + 0, p.local_state + 1, bar_seq);
+  exec_2sm_phase_a3(smem, p, slot, tid);
   cluster_sync();
   TCGen05::fence_after_thread_sync();
 
@@ -1902,7 +1889,7 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
   const uint32_t E_local = p.E_local;
   const bool use_lpt = (E_local <= 128u);
 
-  // Adaptive <64,128> Phase A + cost decision BEFORE setmaxnreg so warpgroup branches stay strictly disjoint.
+  // Adaptive <64,128> cost decision BEFORE setmaxnreg (WideCfg mbarriers are an exact prefix of BaseCfg -> 0 re-init!).
   uint32_t use_wide = 0u;
   if constexpr (kAdapt) {
     if (warp_id == WARP_SCHED) {
@@ -1927,22 +1914,11 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
         mbar_arrive(&smem.plan_ready);
       }
     } else {
-      if (warp_id >= WARP_DISP_START) {
-        exec_2sm_phase_a(smem, p, slot, warp_id - WARP_DISP_START, lane_id);
-      }
       if (lane_id == 0u) {
         mbar_wait_parity_cta(&smem.plan_ready, 0u);
       }
       __syncwarp();
       use_wide = smem.use_wide;
-    }
-    if (use_wide != 0u) {
-      __syncthreads();
-      if (warp_id == WARP_MMA && lane_id == 0u) {
-        init_smem_mbarriers_2sm<kWideBn>(smem);
-        fence_barrier_init();
-      }
-      cluster_sync();
     }
   }
 
@@ -1953,9 +1929,9 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
       // Keep pure `if (elect_one_lane())` without compound predicates so ptxas emits 0 ELECT peel loops.
       if (elect_one_lane()) {
         if (kAdapt && use_wide != 0u) {
-          exec_2sm_warp_tma<kWideBn>(smem, tmap_w13, tmap_w2, sf_maps, p, cta_r, false);
+          exec_2sm_warp_tma<kWideBn>(smem, tmap_w13, tmap_w2, sf_maps, p, cta_r);
         } else {
-          exec_2sm_warp_tma<kBlockN>(smem, tmap_w13, tmap_w2, sf_maps, p, cta_r, true);
+          exec_2sm_warp_tma<kBlockN>(smem, tmap_w13, tmap_w2, sf_maps, p, cta_r);
         }
       }
     } else if (warp_id == WARP_SCHED) {
@@ -1963,8 +1939,7 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
         const uint64_t* const my_recv_cnt_sum =
             reinterpret_cast<const uint64_t*>(p.peer_bases[p.ep_rank] + p.pull_recv_cnt_sum_off) +
             size_t(slot) * size_t(E_local);
-        uint32_t reg_cnt[4];
-        load_and_sort_recv_cnts_2sm(my_recv_cnt_sum, E_local, ep, lane_id, use_lpt, reg_cnt);
+        const uint4 reg_cnt = load_and_sort_recv_cnts_2sm(my_recv_cnt_sum, E_local, ep, lane_id, use_lpt);
         if (kAdapt && use_wide != 0u) {
           exec_2sm_warp_sched<kWideBn>(smem, p, reg_cnt, my_recv_cnt_sum, use_lpt, num_clusters, lane_id);
         } else {
@@ -1995,6 +1970,7 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
     exec_2sm_epilogue<kActSitu, BaseCfg::kSfbAtoms>(
         smem,
         tmap_act_store,
+        sf_maps.act_store32,
         p,
         tmem_base,
         slot,
@@ -2006,17 +1982,15 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
   } else {
     setmaxnreg_dec<88u>();
     const uint32_t dw = warp_id - WARP_DISP_START;
-    if constexpr (!kAdapt) {
-      exec_2sm_phase_a(smem, p, slot, dw, lane_id);
+    if (dw < SmemT::kDispWarps) {
+      const uint64_t* const my_recv_cnt_sum =
+          reinterpret_cast<const uint64_t*>(p.peer_bases[p.ep_rank] + p.pull_recv_cnt_sum_off) +
+          size_t(slot) * size_t(E_local);
+      const uint4 reg_cnt = load_and_sort_recv_cnts_2sm(my_recv_cnt_sum, E_local, ep, lane_id, use_lpt);
+      __syncwarp();
+      exec_2sm_pull_dispatch<BaseCfg::kSfbAtoms>(
+          smem, p, reg_cnt, my_recv_cnt_sum, use_lpt, slot, dw, lane_id, (kAdapt && use_wide != 0u) ? kWideBn : kBlockN);
     }
-    const uint64_t* const my_recv_cnt_sum =
-        reinterpret_cast<const uint64_t*>(p.peer_bases[p.ep_rank] + p.pull_recv_cnt_sum_off) +
-        size_t(slot) * size_t(E_local);
-    uint32_t reg_cnt[4];
-    load_and_sort_recv_cnts_2sm(my_recv_cnt_sum, E_local, ep, lane_id, use_lpt, reg_cnt);
-    __syncwarp();
-    exec_2sm_pull_dispatch<BaseCfg::kSfbAtoms>(
-        smem, p, reg_cnt, my_recv_cnt_sum, use_lpt, slot, dw, lane_id, (kAdapt && use_wide != 0u) ? kWideBn : kBlockN);
   }
 
   __syncthreads();

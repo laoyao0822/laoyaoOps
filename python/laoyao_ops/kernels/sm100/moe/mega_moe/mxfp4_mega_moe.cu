@@ -58,7 +58,7 @@ constexpr uint32_t kMaxEpSize = 8;
 constexpr uint32_t kAtomBytes = 512;
 [[maybe_unused]] constexpr uint32_t kWeightBoxTx = 128 * 128 / 2;
 constexpr uint32_t kInfoDepth = 6;
-constexpr uint32_t kInfoDepth2Sm = 2;
+constexpr uint32_t kInfoDepth2Sm = 4;
 constexpr uint32_t kNumThreads = 256;
 constexpr uint32_t kRouteFastMaxE = 1024;
 constexpr uint32_t kRoutePartCtas = 16;
@@ -181,9 +181,10 @@ struct WorkspaceLayout {
 };
 
 inline uint32_t compute_act_ring_blocks(uint32_t H, uint32_t I_local, uint32_t block_n) {
+  (void)block_n;
   const uint32_t b1 = I_local >> 7;
   const uint32_t b2 = ((H >> 7) + 1u) >> 1;
-  const uint32_t target = (block_n == 240u) ? 32u : 48u;
+  const uint32_t target = 48u;
   const uint32_t warmup_fc1 = div_ceil_u32(b1, b2) + 1u;
   const uint32_t min_safe =
       div_ceil_u32(96u * (warmup_fc1 + 1u), b1) + div_ceil_u32(kInfoDepth2Sm * 96u, b1 + b2) + 8u;
@@ -437,8 +438,8 @@ __device__ __forceinline__ void red_async_release_add(uint32_t* addr, uint32_t v
   asm volatile("red.async.release.gpu.global.add.u32 [%0], %1;" ::"l"(addr), "r"(value) : "memory");
 }
 
-__device__ __forceinline__ void red_release_gpu_xor_u64(uint64_t* addr, uint64_t value) {
-  asm volatile("red.release.gpu.global.xor.b64 [%0], %1;" ::"l"(addr), "l"(value) : "memory");
+__device__ __forceinline__ void red_relaxed_gpu_add(uint32_t* addr, uint32_t value) {
+  asm volatile("red.relaxed.gpu.global.add.u32 [%0], %1;" ::"l"(addr), "r"(value) : "memory");
 }
 
 __device__ __forceinline__ uint32_t load_acquire_u32(const uint32_t* addr) {
@@ -504,12 +505,6 @@ __device__ __forceinline__ void tma_store_1d_hint(
       "cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [%0], [%1], %2, %3;"
       ::"l"(gmem_dst), "r"(to_shared(smem_src)), "r"(bytes), "l"(policy)
       : "memory");
-}
-
-__device__ __forceinline__ uint64_t load_acquire_u64(const uint64_t* addr) {
-  uint64_t res;
-  asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(res) : "l"(addr) : "memory");
-  return res;
 }
 
 __device__ __forceinline__ void fence_acq_rel_gpu() {
@@ -1429,7 +1424,6 @@ __device__ __forceinline__ void exec_phase0_dispatch(
     }
   }
 
-  const bool ids_i64 = (p.flags & 1u) != 0u;
   const bool w_bf16 = (p.flags & 2u) != 0u;
   const bool has_pad = (p.flags & 4u) != 0u;
   const bool pad_i32 = (p.flags & 8u) != 0u;
@@ -1440,9 +1434,13 @@ __device__ __forceinline__ void exec_phase0_dispatch(
                    : (reinterpret_cast<const uint8_t*>(p.is_padding)[t] != 0u);
   };
   auto read_id = [&](uint32_t s) -> int32_t {
+    const bool ids_i64 = (p.flags & 1u) != 0u;
     return ids_i64 ? static_cast<int32_t>(reinterpret_cast<const int64_t*>(p.topk_ids)[s])
                    : reinterpret_cast<const int32_t*>(p.topk_ids)[s];
   };
+  if constexpr (kLocalOnly) {
+    (void)read_id;
+  }
   auto read_w = [&](uint32_t s) -> float {
     const float wr = w_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(p.topk_weights)[s])
                             : reinterpret_cast<const float*>(p.topk_weights)[s];
@@ -1453,29 +1451,36 @@ __device__ __forceinline__ void exec_phase0_dispatch(
     const uint32_t total_tk4 = total_tk >> 2;
     for (uint32_t q4 = gtid; q4 < total_tk4; q4 += gstride) {
       const uint32_t s0 = q4 << 2;
-      uint4 iv = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+      const bool pad = read_is_pad(s0 / K);
       uint4 wv = make_uint4(0u, 0u, 0u, 0u);
-      if (!read_is_pad(s0 / K)) {
-        iv = make_uint4(
-            static_cast<uint32_t>(read_id(s0 + 0u)), static_cast<uint32_t>(read_id(s0 + 1u)),
-            static_cast<uint32_t>(read_id(s0 + 2u)), static_cast<uint32_t>(read_id(s0 + 3u)));
+      if (!pad) {
         wv = make_uint4(
             __float_as_uint(read_w(s0 + 0u)), __float_as_uint(read_w(s0 + 1u)),
             __float_as_uint(read_w(s0 + 2u)), __float_as_uint(read_w(s0 + 3u)));
       }
-      const uint64_t idx_off = p.dispatch_ids_off + (uint64_t(my_disp_row_base) * uint64_t(K) + uint64_t(s0)) * 4ull;
+      if constexpr (!kLocalOnly) {
+        uint4 iv = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        if (!pad) {
+          iv = make_uint4(
+              static_cast<uint32_t>(read_id(s0 + 0u)), static_cast<uint32_t>(read_id(s0 + 1u)),
+              static_cast<uint32_t>(read_id(s0 + 2u)), static_cast<uint32_t>(read_id(s0 + 3u)));
+        }
+        const uint64_t idx_off = p.dispatch_ids_off + (uint64_t(my_disp_row_base) * uint64_t(K) + uint64_t(s0)) * 4ull;
+        write_v4(idx_off, iv);
+      }
       const uint64_t w_off = p.dispatch_w_off + (uint64_t(my_disp_row_base) * uint64_t(K) + uint64_t(s0)) * 4ull;
-      write_v4(idx_off, iv);
       write_v4(w_off, wv);
     }
   } else {
     for (uint32_t s = gtid; s < total_tk; s += gstride) {
       const bool pad = read_is_pad(s / K);
-      const int32_t id_val = pad ? -1 : read_id(s);
       const float w_val = pad ? 0.0f : read_w(s);
-      const uint64_t idx_off = p.dispatch_ids_off + (uint64_t(my_disp_row_base) * uint64_t(K) + uint64_t(s)) * 4ull;
       const uint64_t w_off = p.dispatch_w_off + (uint64_t(my_disp_row_base) * uint64_t(K) + uint64_t(s)) * 4ull;
-      write_u32(idx_off, static_cast<uint32_t>(id_val));
+      if constexpr (!kLocalOnly) {
+        const int32_t id_val = pad ? -1 : read_id(s);
+        const uint64_t idx_off = p.dispatch_ids_off + (uint64_t(my_disp_row_base) * uint64_t(K) + uint64_t(s)) * 4ull;
+        write_u32(idx_off, static_cast<uint32_t>(id_val));
+      }
       write_u32(w_off, __float_as_uint(w_val));
     }
   }
@@ -3098,6 +3103,7 @@ struct Ws2SmTmaMaps {
   CUtensorMap tmap_x;
   CUtensorMap tmap_act;
   CUtensorMap tmap_act_store;
+  CUtensorMap tmap_act_store32;
   PartialTmaMaps<kMapBlockN> partial_maps;
   CUtensorMap sf_x;
   CUtensorMap sf_act;
@@ -3139,6 +3145,15 @@ inline const Ws2SmTmaMaps<kMapBlockN>& get_ws_2sm_tma_cached(
         64u,
         16u,
         CU_TENSOR_MAP_SWIZZLE_64B);
+    dst.tmap_act_store32 = make_tma_2d(
+        act,
+        CU_TENSOR_MAP_DATA_TYPE_UINT8,
+        uint64_t(I_local),
+        ring_rows,
+        uint64_t(I_local),
+        64u,
+        32u,
+        CU_TENSOR_MAP_SWIZZLE_64B);
     for (uint32_t i = 0u; i < PartialTmaMaps<kMapBlockN>::kNumPartial; ++i) {
       const uint32_t box_h = (i + 1u) * 8u;
       dst.partial_maps.x[i] = make_tma_2d(
@@ -3153,7 +3168,7 @@ inline const Ws2SmTmaMaps<kMapBlockN>& get_ws_2sm_tma_cached(
         uint64_t(kSfbAtoms * 128u),
         uint64_t(sf_ring_blocks) * uint64_t(H >> 7),
         uint64_t(kSfbAtoms * 128u) * 4ull,
-        128u,
+        kSfbAtoms * 128u,
         1u,
         CU_TENSOR_MAP_SWIZZLE_NONE);
     dst.sf_act = make_tma_2d(
@@ -3162,7 +3177,7 @@ inline const Ws2SmTmaMaps<kMapBlockN>& get_ws_2sm_tma_cached(
         uint64_t(kSfbAtoms * 128u),
         uint64_t(sf_ring_blocks) * uint64_t(I_local >> 7),
         uint64_t(kSfbAtoms * 128u) * 4ull,
-        128u,
+        kSfbAtoms * 128u,
         1u,
         CU_TENSOR_MAP_SWIZZLE_NONE);
   });
@@ -3295,7 +3310,7 @@ inline void launch_mega_moe_2sm_impl(
       << "2-SM MegaMoE EP>1 requires expert_offset == ep_rank * E_local";
 
   constexpr uint32_t kWideBn = (kBlockN == 64u) ? 128u : kBlockN;
-  constexpr uint32_t kSmemBytes = sizeof(Smem2SmUnified) + 1024u;
+  constexpr uint32_t kSmemBytes = sizeof(Smem2Sm<kBlockN>) + 1024u;
   static_assert(kSmemBytes <= kSmemBudget, "2-SM dynamic SMEM exceeds Blackwell 227 KiB budget");
   ensure_mega_2sm_smem_configured<kBlockN>(dev_id, kSmemBytes);
 
@@ -3304,7 +3319,7 @@ inline void launch_mega_moe_2sm_impl(
       get_weight_tma_cached(dev_id, w13_q_ptr, w2_q_ptr, mp.w13_sf, mp.w2_sf, mp.E_local, mp.H, mp.I_local);
   const Ws2SmTmaMaps<kWideBn>& ws_tma = get_ws_2sm_tma_cached<kWideBn>(
       dev_id, mp.x_perm, mp.act, mp.x_sf_perm, mp.act_sf, ring_rows, layout.act_ring_blocks, mp.H, mp.I_local);
-  SfTmaMaps sf_maps{w_tma.sf_w13, w_tma.sf_w2, ws_tma.sf_x, ws_tma.sf_act};
+  SfTmaMaps sf_maps{w_tma.sf_w13, w_tma.sf_w2, ws_tma.sf_x, ws_tma.sf_act, ws_tma.tmap_act_store32};
 
   const uint32_t grid_sms = get_sm_count_cached(dev_id);
   const uint32_t grid_2sm = grid_sms & ~1u;

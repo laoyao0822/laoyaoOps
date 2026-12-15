@@ -27,14 +27,15 @@ _SPLIT_K_MAX_W1 = 128
 _SPLIT_K_MAX_TASKS1 = 256
 _SPLIT_K_MAX_W2 = 128
 _SPLIT_K_MAX_TASKS2 = 256
-_INFO_DEPTH_2SM = 2
+_INFO_DEPTH_2SM = 4
 MAX_EP_SIZE = 8
 
 
 def _compute_act_ring_blocks(hidden_size: int, inter_size: int, block_n: int) -> int:
+    _ = block_n
     b1 = inter_size // 128
     b2 = ((hidden_size // 128) + 1) // 2
-    target = 32 if block_n == 240 else 48
+    target = 48
     warmup_fc1 = (b1 + b2 - 1) // b2 + 1
     min_safe = (96 * (warmup_fc1 + 1) + b1 - 1) // b1 + (_INFO_DEPTH_2SM * 96 + b1 + b2 - 1) // (b1 + b2) + 8
     return target if target >= min_safe else min_safe
