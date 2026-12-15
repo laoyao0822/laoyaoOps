@@ -684,6 +684,60 @@ def test_cuda_graphs() -> None:
     print("[PASS] test_cuda_graphs")
 
 
+def test_sparse_mla_fp8_asymmetric_wg_rescale() -> None:
+    """Regression for cross-WG mbar_p_ready / mbar_qk_done lapping when one WG rescales on even chunks."""
+    dev = torch.device("cuda")
+    kv = torch.full((64, 64, 576), 0.25, device=dev, dtype=torch.bfloat16)
+    kv[32:, :, :128] = 1.0
+    kv[32:, :, 512:] = 2.0
+    kv_f8 = kv.to(torch.float8_e4m3fn)
+    sm_scale = 192.0 ** -0.5
+
+    for h in (32, 64, 96):
+        half = h // 2
+        for t in (32, 192):
+            for slow_hi in (False, True):
+                q = torch.zeros((t, h, 576), device=dev, dtype=torch.bfloat16)
+                q[:, :, :512] = 0.25
+                if slow_hi:
+                    q[:, half:, 512:] = 2.0
+                else:
+                    q[:, :half, 512:] = 2.0
+                q_f8 = q.to(torch.float8_e4m3fn)
+
+                for c_sp in (1, 2, 4, 6, 8, 10, 14, 15):
+                    topk = (torch.arange(2048, device=dev, dtype=torch.int32) % (32 * 64))[None, :].expand(t, 2048).contiguous()
+                    topk[:, c_sp * 128 : (c_sp + 1) * 128] = 32 * 64 + torch.arange(128, device=dev, dtype=torch.int32)[None, :]
+                    got_o, got_lse = sparse_mla_fwd_fp8(q_f8, kv_f8, topk, sm_scale=sm_scale, return_lse=True)
+                    ref_o, ref_lse = sparse_mla_fwd_ref(
+                        q_f8[:1], kv_f8, topk[:1],
+                        sm_scale=sm_scale,
+                        kv_format=KVCacheFormat.FP8_E4M3,
+                        block_size=64,
+                        return_lse=True,
+                    )
+                    o_err = (got_o.float() - ref_o.float()).abs().max().item()
+                    lse_err = (got_lse - ref_lse).abs().max().item()
+                    assert o_err < 0.02, f"asymmetric WG rescale O mismatch H={h} T={t} slow_hi={slow_hi} c_sp={c_sp}: {o_err}"
+                    assert lse_err < 1e-2, f"asymmetric WG rescale LSE mismatch H={h} T={t} slow_hi={slow_hi} c_sp={c_sp}: {lse_err}"
+
+    # Back-to-back stress loop (no sync between launches) to catch any mbarrier phase-skip hang
+    q_s = torch.zeros((192, 96, 576), device=dev, dtype=torch.bfloat16)
+    q_s[:, :, :512] = 0.25
+    q_s[:, :48, 512:] = 2.0
+    q_s = q_s.to(torch.float8_e4m3fn)
+    topks = []
+    for c_sp in (2, 4, 6, 8, 10, 12, 14):
+        tk = (torch.arange(2048, device=dev, dtype=torch.int32) % (32 * 64))[None, :].expand(192, 2048).contiguous()
+        tk[:, c_sp * 128 : (c_sp + 1) * 128] = 32 * 64 + torch.arange(128, device=dev, dtype=torch.int32)[None, :]
+        topks.append(tk)
+    for _ in range(50):
+        for tk in topks:
+            sparse_mla_fwd_fp8(q_s, kv_f8, tk, sm_scale=sm_scale, return_lse=True)
+    torch.cuda.synchronize()
+    print("[PASS] test_sparse_mla_fp8_asymmetric_wg_rescale")
+
+
 def test_fail_fast_contracts() -> None:
     dev = torch.device("cuda")
     q_f8, kv_f8, ptopk = _make_fp8_inputs(2, 16, 64, 4, 64, dev)
@@ -737,6 +791,7 @@ def main() -> None:
     )
 
     test_sparse_mla_fp8()
+    test_sparse_mla_fp8_asymmetric_wg_rescale()
     test_sparse_mla_bf16()
     test_wave_cliff_tail_split()
     test_cuda_graphs()

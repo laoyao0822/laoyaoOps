@@ -587,9 +587,9 @@ struct alignas(128) SparseMlaFp8Smem {
   alignas(8) uint64_t mbar_pe_empty;            // QK finished 2 PE MMAs on kv_pe
   alignas(8) uint64_t mbar_q_ready;
   alignas(8) uint64_t mbar_q_empty;
-  alignas(8) uint64_t mbar_qk_done;
+  alignas(8) uint64_t mbar_qk_done[2];
   alignas(8) uint64_t mbar_s_free;
-  alignas(8) uint64_t mbar_p_ready;
+  alignas(8) uint64_t mbar_p_ready[2];
   alignas(8) uint64_t mbar_pv_done[2];
   alignas(4) uint32_t tmem_base;
   alignas(4) uint32_t tail_t_idx;
@@ -749,9 +749,11 @@ sparse_mla_fp8_kernel(
     mbar_init(&smem_init.mbar_pe_empty, 1u);
     mbar_init(&smem_init.mbar_q_ready, 1u);
     mbar_init(&smem_init.mbar_q_empty, 1u);
-    mbar_init(&smem_init.mbar_qk_done, 1u);
+    mbar_init(&smem_init.mbar_qk_done[0], 1u);
+    mbar_init(&smem_init.mbar_qk_done[1], 1u);
     mbar_init(&smem_init.mbar_s_free, kSoftThreads);
-    mbar_init(&smem_init.mbar_p_ready, kSoftThreads);
+    mbar_init(&smem_init.mbar_p_ready[0], kSoftThreads);
+    mbar_init(&smem_init.mbar_p_ready[1], kSoftThreads);
     mbar_init(&smem_init.mbar_pv_done[0], 1u);
     mbar_init(&smem_init.mbar_pv_done[1], 1u);
     fence_barrier_init();
@@ -848,10 +850,11 @@ sparse_mla_fp8_kernel(
       }
 
       for (uint32_t c = 0u; c < num_chunks; ++c) {
-        const uint32_t qk_par = qk_seq & 1u;
+        const uint32_t qk_st = qk_seq & 1u;
+        const uint32_t qk_par = (qk_seq >> 1) & 1u;
 
         // Wait QK(c), drain S^T into registers, and release tmem_s on even chunks for QK(c+1)!
-        mbar_wait_cta(&smem.mbar_qk_done, qk_par);
+        mbar_wait_cta(&smem.mbar_qk_done[qk_st], qk_par);
         tc_fence_after();
 
         float s_all[kWgHTiles][kTileH];
@@ -859,7 +862,7 @@ sparse_mla_fp8_kernel(
         for (uint32_t ht = 0u; ht < kWgHTiles; ++ht) {
           tc_ld_32x32b_x16(tmem_s + wg_h_start + ht * kTileH, s_all[ht]);
         }
-        const uint32_t vmask = reinterpret_cast<const uint32_t*>(smem.key_valid_u16[qk_par])[w_loc];
+        const uint32_t vmask = reinterpret_cast<const uint32_t*>(smem.key_valid_u16[qk_st])[w_loc];
         const bool key_valid = ((vmask >> lane) & 1u) != 0u;
         tc_wait_ld();
         if ((c & 1u) == 0u && c + 1u < num_chunks) {
@@ -894,11 +897,12 @@ sparse_mla_fp8_kernel(
               add2_rn(l_acc[ht][j0 + 0u], l_acc[ht][j0 + 1u], p0, p1);
               add2_rn(l_acc[ht][j0 + 2u], l_acc[ht][j0 + 3u], p2, p3);
             }
-            reinterpret_cast<uint4*>(smem.pt[qk_par][tid_loc])[(wg_ht_start + ht) ^ pt_row_sw] =
+            reinterpret_cast<uint4*>(smem.pt[qk_st][tid_loc])[(wg_ht_start + ht) ^ pt_row_sw] =
                 make_uint4(packed[0], packed[1], packed[2], packed[3]);
           }
           fence_proxy_async_shared();
-          mbar_arrive(&smem.mbar_p_ready);
+          tc_fence_before();
+          mbar_arrive(&smem.mbar_p_ready[qk_st]);
           ++qk_seq;
         };
 
@@ -1027,7 +1031,6 @@ sparse_mla_fp8_kernel(
                 tc_wait_st();
               }
             }
-            tc_fence_before();
           }
 
 #pragma unroll
@@ -1455,7 +1458,7 @@ sparse_mla_fp8_kernel(
             tc_mma_fp8(tmem_s, da_base + uint64_t(k32 * 2u), db_base + uint64_t(k32 * 2u), idesc_qk, 1u);
           }
         }
-        tc_commit(&smem.mbar_qk_done);
+        tc_commit(&smem.mbar_qk_done[st]);
         if (release_q) {
           tc_commit(&smem.mbar_q_empty);
         }
@@ -1464,7 +1467,6 @@ sparse_mla_fp8_kernel(
       uint32_t tok_seq = 0u;
       uint32_t kv_seq = 0u;
       uint32_t sfree_seq = 0u;
-      uint32_t p_seq = 0u;
 
       for (uint32_t task = loop_start; task < loop_end; task += loop_step) {
         uint32_t t_idx, h_base, split_start, split_end;
@@ -1489,8 +1491,7 @@ sparse_mla_fp8_kernel(
             }
           }
 
-          mbar_wait_cta(&smem.mbar_p_ready, p_seq & 1u);
-          ++p_seq;
+          mbar_wait_cta(&smem.mbar_p_ready[st_c], kv_par_c);
           tc_fence_after();
 
           const uint64_t kv_st_pv = kv_v_pv_desc0 + uint64_t(st_c) * kKvStageDescStep;
