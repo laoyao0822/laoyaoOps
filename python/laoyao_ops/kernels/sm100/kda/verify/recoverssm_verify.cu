@@ -63,9 +63,9 @@ constexpr uint32_t kBKGroupBf16 = kBKGroupBytes / 2u;    // 136 bf16
 // tcgen05.mma kind::f16 idesc for M=128, N=8, K=16 (TMEM-pinned f_b_proj TS mode)
 [[maybe_unused]] constexpr uint32_t kTcF16IdescN8 =
     (1u << 4) | (1u << 7) | (1u << 10) | ((8u >> 3) << 17) | ((kHeadDim >> 4) << 24);
-// tcgen05.mma kind::f16 idesc for M=128, N=32, K=16 (Deferred fold ping-pong)
-[[maybe_unused]] constexpr uint32_t kTcF16IdescN32 =
-    (1u << 4) | (1u << 7) | (1u << 10) | ((32u >> 3) << 17) | ((kHeadDim >> 4) << 24);
+// tcgen05.mma kind::f16 idesc for M=128, N=64, K=16 (Deferred 2-pass half-tile fold)
+[[maybe_unused]] constexpr uint32_t kTcF16IdescN64 =
+    (1u << 4) | (1u << 7) | (1u << 10) | ((64u >> 3) << 17) | ((kHeadDim >> 4) << 24);
 #endif
 
 #if defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || \
@@ -431,6 +431,18 @@ __device__ __forceinline__ void bulk_load_1d(
       ::"r"(to_shared(smem_dst)), "l"(gmem_src), "r"(bytes), "r"(to_shared(bar))
       : "memory");
 }
+
+__device__ __forceinline__ void bulk_load_1d_evict_first(
+    void* smem_dst, const void* gmem_src, uint32_t bytes, uint64_t* bar) {
+  asm volatile(
+      "{\n\t"
+      ".reg .b64 pol;\n\t"
+      "createpolicy.fractional.L2::evict_first.b64 pol, 1.0;\n\t"
+      "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], pol;\n\t"
+      "}"
+      ::"r"(to_shared(smem_dst)), "l"(gmem_src), "r"(bytes), "r"(to_shared(bar))
+      : "memory");
+}
 #endif
 
 __device__ __forceinline__ void bulk_store_1d_evict_first(
@@ -531,7 +543,8 @@ __device__ __forceinline__ void prefetch_bulk_l2(const void* ptr, uint32_t bytes
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ void unpack_bf16x2_to_f32(uint32_t word, float& lo, float& hi) {
-  asm("shl.b32 %0, %2, 16; and.b32 %1, %2, 0xffff0000;" : "=f"(lo), "=f"(hi) : "r"(word));
+  // Use prmt.b32 (pipe_alu) instead of shl.b32 (which nvcc lowers to IMAD on pipe_fmaheavy)!
+  asm("prmt.b32 %0, %2, 0, 0x1044; and.b32 %1, %2, 0xffff0000;" : "=f"(lo), "=f"(hi) : "r"(word));
 }
 
 __device__ __forceinline__ uint32_t pack_f32x2_to_bf16x2(float lo, float hi) {
@@ -605,7 +618,7 @@ __device__ __forceinline__ void tc_umma_f16(
       : "memory");
 }
 
-__device__ __forceinline__ void tc_umma_f16_n32(
+__device__ __forceinline__ void tc_umma_f16_n64(
     uint32_t tmem_d, uint64_t a_desc, uint64_t b_desc, uint32_t accumulate) {
   asm volatile(
       "{\n\t"
@@ -613,7 +626,7 @@ __device__ __forceinline__ void tc_umma_f16_n32(
       "setp.ne.b32 p, %3, 0;\n\t"
       "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %4, p;\n\t"
       "}"
-      ::"r"(tmem_d), "l"(a_desc), "l"(b_desc), "r"(accumulate), "n"(kTcF16IdescN32)
+      ::"r"(tmem_d), "l"(a_desc), "l"(b_desc), "r"(accumulate), "n"(kTcF16IdescN64)
       : "memory");
 }
 
@@ -690,6 +703,22 @@ __device__ __forceinline__ void load_fb_weight_to_tmem(
         : "memory");
   }
   asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+}
+
+__device__ __forceinline__ void tc_ld_32x32b_x16_nowait(uint32_t taddr, float (&r)[16]) {
+  asm volatile(
+      "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+      "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, [%16];"
+      : "=f"(r[0]), "=f"(r[1]), "=f"(r[2]), "=f"(r[3]),
+        "=f"(r[4]), "=f"(r[5]), "=f"(r[6]), "=f"(r[7]),
+        "=f"(r[8]), "=f"(r[9]), "=f"(r[10]), "=f"(r[11]),
+        "=f"(r[12]), "=f"(r[13]), "=f"(r[14]), "=f"(r[15])
+      : "r"(taddr)
+      : "memory");
+}
+
+__device__ __forceinline__ void tc_wait_ld() {
+  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 }
 
 __device__ __forceinline__ void tc_ld_32x32b_x16(uint32_t taddr, float (&r)[16]) {
@@ -1995,49 +2024,68 @@ template <uint32_t kQ, bool kFuseOnorm = false, bool kDeferred = false>
 struct alignas(128) Bf16DsWsSmem {
   static constexpr uint32_t kNC = kQ * kQ;
   static constexpr uint32_t kNVNew = kNC + 2u * kQ;
-  static constexpr uint32_t kNV = kNC + (kDeferred ? (3u * kQ) : (2u * kQ));
+  static constexpr uint32_t kNV = kNVNew;
   static constexpr uint32_t kRounds = (kNV + 31u) / 32u;
   static constexpr uint32_t kP2Q = next_pow2_u32(kQ);
-  static constexpr uint32_t kFoldChunks = (kQ > 4u) ? 2u : 1u;
+  static constexpr bool kHalfBFold = kDeferred && (kQ == 6u);
+  static constexpr uint32_t kBFoldRows = kHalfBFold ? 64u : kHeadDim;
+  static constexpr uint32_t kRemTerms = (kDeferred && kQ > 5u) ? (kQ - 5u) : 1u;
 
+  // 3 CTAs/SM layout (444 CTAs on B300):
+  // - VerifyStd (!kDeferred): <= 64 KiB (196 KiB SMEM / 60 KiB L1 carveout, zero regression!)
+  // - Deferred (kDeferred): <= 75 KiB (3 CTAs/SM), with w_s in SMEM, act+cache strictly disjoint
+  //   from fold (a_fold + streaming b_fold_half), so act_empty fires BEFORE fold with zero Producer
+  //   wait on fold_done[1] and zero extra CTA barriers!
   __nv_bfloat16 a_tile[kHeadDim * kHeadDim];                        // 32,768 B (1024B aligned via smem_ds_raw)
-  alignas(128) __nv_bfloat16 b_hi[(kHeadDim / 8u) * kBKGroupBf16];  // 4,352 B
-  alignas(128) __nv_bfloat16 b_lo[(kHeadDim / 8u) * kBKGroupBf16];  // 4,352 B
-  // When kDeferred: act_def buffers are read before Barrier #1b, then reused for tcgen05 fold operands!
-  union alignas(128) {
-    struct {
-      alignas(128) __nv_bfloat16 qkv_s[3][kQ][kHeadDim];            // 4,608 B (kQ=6)
-      alignas(128) __nv_bfloat16 g_s[kQ][kHeadDim];                 // 1,536 B (kQ=6; raw_g or f_a)
-      alignas(128) __nv_bfloat16 og_s[kFuseOnorm ? kQ : 1u][kFuseOnorm ? kHeadDim : 1u];
-      alignas(128) float u_old_s[kDeferred ? kQ : 1u][kDeferred ? kHeadDim : 1u];
-      alignas(128) __nv_bfloat16 kg_old_s[kDeferred ? kQ : 1u][kDeferred ? (2u * kHeadDim) : 1u];
-    } act;
-    struct {
-      alignas(128) __nv_bfloat16 a_fold[kDeferred ? kFoldChunks : 1u][kDeferred ? 2u : 1u][kDeferred ? kHeadDim : 1u][kDeferred ? 8u : 1u];
-      alignas(128) __nv_bfloat16 b_fold[kDeferred ? kFoldChunks : 1u][kDeferred ? 2u : 1u][kDeferred ? kHeadDim : 1u][kDeferred ? 8u : 1u];
-    } fold;
-  } io;
-  alignas(16) float dn_s[kDeferred ? kHeadDim : 4u];
+  alignas(128) __nv_bfloat16 b_hi[(kHeadDim / 8u) * kBKGroupBf16];  // 4,352 B (zero bank conflicts!)
+  alignas(128) __nv_bfloat16 b_lo[(kHeadDim / 8u) * kBKGroupBf16];  // 4,352 B (zero bank conflicts!)
+  struct {
+    alignas(16) __nv_bfloat16 qkv_s[3][kQ][kHeadDim];               // 4,608 B (kQ=6)
+    alignas(16) __nv_bfloat16 g_s[kQ][kHeadDim];                    // 1,536 B (kQ=6; raw_g or f_a)
+    alignas(16) __nv_bfloat16 og_s[kFuseOnorm ? kQ : 1u][kFuseOnorm ? kHeadDim : 1u];
+    alignas(16) float u_old_s[kDeferred ? kQ : 1u][kDeferred ? kHeadDim : 1u];
+    alignas(16) __nv_bfloat16 kg_old_s[kDeferred ? kQ : 1u][kDeferred ? (2u * kHeadDim) : 1u];
+  } act;
+  struct alignas(kDeferred ? 128 : 16) {
+    alignas(kDeferred ? 128 : 16) __nv_bfloat16 a_fold[kDeferred ? 2u : 1u][kDeferred ? kHeadDim : 1u][kDeferred ? 8u : 1u];
+    alignas(kDeferred ? 128 : 16) __nv_bfloat16 b_fold[kDeferred ? 2u : 1u][kDeferred ? kBFoldRows : 1u][kDeferred ? 8u : 1u];
+  } fold;
   alignas(128) float w_s[3][kHeadDim][4];                           // 6,144 B (head-cached once/head)
-  alignas(128) float bias_s[kHeadDim];                              // 512 B (head-cached once/head)
+  alignas(16) float bias_s[kHeadDim];                               // 512 B (head-cached once/head)
+  union alignas(16) {
+    struct {
+      alignas(16) float dn_s[kDeferred ? kHeadDim : 4u];
+      alignas(16) float kp_rem[kRemTerms][(kDeferred && kQ > 5u) ? kHeadDim : 4u];
+    } fold_v;
+    struct {
+      alignas(16) float out_sums[kFuseOnorm ? 2u : 1u][kFuseOnorm ? kP2Q : 1u][4];
+      float pair_sums[kNC];
+      float inv_k[kQ];
+      float inv_q[kQ];
+      float betas[8];
+    } epi_v;
+  } scratch;
+  alignas(16) float ok_sums[kDeferred ? kQ : 1u][4];                // 96 B (kQ=6, dedicated, race-free!)
   float partial[kRounds][4][32];
-  float pair_sums[kNC];
   uint32_t pair_meta[kNC];
-  float inv_k[kQ];
-  float inv_q[kQ];
-  float betas[8];
-  float out_sums[kFuseOnorm ? 2u : 1u][kFuseOnorm ? kP2Q : 1u][4];
   Bf16DsMeta meta[2];
   alignas(8) uint64_t act_full;
   alignas(8) uint64_t act_empty;
   alignas(8) uint64_t state_full;
-  alignas(8) uint64_t state_empty;
   alignas(8) uint64_t mma_done;
   alignas(8) uint64_t fb_done;
-  alignas(8) uint64_t fold_done[kDeferred ? 2u : 1u];
+  // Deferred-only mbarriers: [0]=state_empty, [1]=state_half0_ready, [2..3]=fold_done[0..1]
+  alignas(8) uint64_t def_mbar[kDeferred ? 4u : 1u];
   uint32_t tmem_base;
   // Followed at 128B-aligned dynamic offset by `conv_s[3][128 * conv_state_len]` (BF16).
 };
+
+static_assert(
+    ((sizeof(Bf16DsWsSmem<6u, true, false>) + 127u) & ~127u) + 3u * kHeadDim * 8u * 2u <= 65536u,
+    "VerifyStd Bf16DsWsSmem<6, true, false> + conv_s(len=8) must fit <= 65536 B (3 CTAs/SM, 60 KiB L1)!");
+static_assert(
+    ((sizeof(Bf16DsWsSmem<6u, true, true>) + 127u) & ~127u) + 3u * kHeadDim * 8u * 2u <= 76800u,
+    "Deferred Bf16DsWsSmem<6, true, true> + conv_s(len=8) must fit <= 76800 B (75 KiB -> 3 CTAs/SM on B300)!");
 
 template <uint32_t kQ, bool kIndexed = false, bool kFuseFb = false, bool kFuseOnorm = false, bool kDeferred = false>
 __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws_kernel(
@@ -2130,9 +2178,10 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
       mbar_init(&smem.fb_done, 1u);
     }
     if constexpr (kDeferred) {
-      mbar_init(&smem.state_empty, 1u);
-      mbar_init(&smem.fold_done[0], 1u);
-      mbar_init(&smem.fold_done[1], 1u);
+#pragma unroll
+      for (uint32_t i = 0u; i < 4u; ++i) {
+        mbar_init(&smem.def_mbar[i], 1u);
+      }
     }
     fence_barrier_init();
   }
@@ -2161,6 +2210,11 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
     if (elect_one()) {
       const uint32_t d_proj = p.H * kHeadDim;
       uint32_t live_loads = 0u;
+      [[maybe_unused]] uint32_t store_phase = 0u;
+      [[maybe_unused]] bool prev_fold_pending = false;
+      [[maybe_unused]] bool pending_a_store = false;
+      [[maybe_unused]] int32_t prev_fold_slot = 0;
+      [[maybe_unused]] uint32_t prev_fold_head = 0u;
       bool prev_live = false;
       int32_t prev_slot = 0;
       uint32_t prev_head = 0u;
@@ -2201,19 +2255,19 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
               kFuseOnorm ? (p.o_gate + int64_t(bos) * p.ogate_row_stride + head * kHeadDim) : nullptr;
           const bool fa_contig = kFuseFb && (p.g_row_stride == kHeadDim);
           if (fa_contig) {
-            bulk_load_1d(&smem.io.act.g_s[0][0], g_src, qlen * (kHeadDim * 2u), &smem.act_full);
+            bulk_load_1d(&smem.act.g_s[0][0], g_src, qlen * (kHeadDim * 2u), &smem.act_full);
           }
 #pragma unroll
           for (uint32_t t = 0u; t < kQ; ++t) {
             if (t < qlen) {
-              bulk_load_1d(&smem.io.act.qkv_s[0][t][0], q_src, kHeadDim * 2u, &smem.act_full);
-              bulk_load_1d(&smem.io.act.qkv_s[1][t][0], q_src + d_proj, kHeadDim * 2u, &smem.act_full);
-              bulk_load_1d(&smem.io.act.qkv_s[2][t][0], q_src + 2u * d_proj, kHeadDim * 2u, &smem.act_full);
+              bulk_load_1d(&smem.act.qkv_s[0][t][0], q_src, kHeadDim * 2u, &smem.act_full);
+              bulk_load_1d(&smem.act.qkv_s[1][t][0], q_src + d_proj, kHeadDim * 2u, &smem.act_full);
+              bulk_load_1d(&smem.act.qkv_s[2][t][0], q_src + 2u * d_proj, kHeadDim * 2u, &smem.act_full);
               if (!fa_contig) {
-                bulk_load_1d(&smem.io.act.g_s[t][0], g_src, kHeadDim * 2u, &smem.act_full);
+                bulk_load_1d(&smem.act.g_s[t][0], g_src, kHeadDim * 2u, &smem.act_full);
               }
               if constexpr (kFuseOnorm) {
-                bulk_load_1d(&smem.io.act.og_s[t][0], og_src, kHeadDim * 2u, &smem.act_full);
+                bulk_load_1d(&smem.act.og_s[t][0], og_src, kHeadDim * 2u, &smem.act_full);
               }
             }
             q_src += p.qkv_row_stride;
@@ -2225,12 +2279,12 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           for (uint32_t t = 0u; t < kQ; ++t) {
             if (t < qlen) {
               const __nv_bfloat16* q_src = c_q[t];
-              bulk_load_1d(&smem.io.act.qkv_s[0][t][0], q_src, kHeadDim * 2u, &smem.act_full);
-              bulk_load_1d(&smem.io.act.qkv_s[1][t][0], q_src + d_proj, kHeadDim * 2u, &smem.act_full);
-              bulk_load_1d(&smem.io.act.qkv_s[2][t][0], q_src + 2u * d_proj, kHeadDim * 2u, &smem.act_full);
-              bulk_load_1d(&smem.io.act.g_s[t][0], c_g[t], kHeadDim * 2u, &smem.act_full);
+              bulk_load_1d(&smem.act.qkv_s[0][t][0], q_src, kHeadDim * 2u, &smem.act_full);
+              bulk_load_1d(&smem.act.qkv_s[1][t][0], q_src + d_proj, kHeadDim * 2u, &smem.act_full);
+              bulk_load_1d(&smem.act.qkv_s[2][t][0], q_src + 2u * d_proj, kHeadDim * 2u, &smem.act_full);
+              bulk_load_1d(&smem.act.g_s[t][0], c_g[t], kHeadDim * 2u, &smem.act_full);
               if constexpr (kFuseOnorm) {
-                bulk_load_1d(&smem.io.act.og_s[t][0], c_og[t], kHeadDim * 2u, &smem.act_full);
+                bulk_load_1d(&smem.act.og_s[t][0], c_og[t], kHeadDim * 2u, &smem.act_full);
               }
             }
           }
@@ -2244,20 +2298,38 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           const __nv_bfloat16* kg_src =
               p.key_gate_cache + int64_t(rec_i) * p.kg_stride_req + int64_t(head_i) * p.kg_stride_head;
           if (p.corr_stride_pos == kHeadDim) {
-            bulk_load_1d(&smem.io.act.u_old_s[0][0], u_src, np_i * (kHeadDim * 4u), &smem.act_full);
+            bulk_load_1d_evict_first(&smem.act.u_old_s[0][0], u_src, np_i * (kHeadDim * 4u), &smem.act_full);
           } else {
             for (uint32_t t = 0u; t < np_i; ++t) {
-              bulk_load_1d(
-                  &smem.io.act.u_old_s[t][0], u_src + int64_t(t) * p.corr_stride_pos, kHeadDim * 4u, &smem.act_full);
+              bulk_load_1d_evict_first(
+                  &smem.act.u_old_s[t][0], u_src + int64_t(t) * p.corr_stride_pos, kHeadDim * 4u, &smem.act_full);
             }
           }
           if (p.kg_stride_pos == 2u * kHeadDim) {
-            bulk_load_1d(&smem.io.act.kg_old_s[0][0], kg_src, np_i * (2u * kHeadDim * 2u), &smem.act_full);
+            bulk_load_1d_evict_first(&smem.act.kg_old_s[0][0], kg_src, np_i * (2u * kHeadDim * 2u), &smem.act_full);
           } else {
             for (uint32_t t = 0u; t < np_i; ++t) {
-              bulk_load_1d(
-                  &smem.io.act.kg_old_s[t][0], kg_src + int64_t(t) * p.kg_stride_pos, 2u * kHeadDim * 2u, &smem.act_full);
+              bulk_load_1d_evict_first(
+                  &smem.act.kg_old_s[t][0], kg_src + int64_t(t) * p.kg_stride_pos, 2u * kHeadDim * 2u, &smem.act_full);
             }
+          }
+        }
+      };
+
+      auto flush_prev_fold_tma_store = [&]() {
+        if constexpr (kDeferred) {
+          if (prev_fold_pending) {
+            mbar_wait_cta(&smem.def_mbar[1], store_phase);
+            tma_store_4d_evict_first(
+                &tmap_state, 0, 0, static_cast<int32_t>(prev_fold_head), prev_fold_slot, &smem.a_tile[0]);
+            bulk_store_commit();
+            mbar_wait_cta(&smem.def_mbar[0], store_phase);
+            tma_store_4d_evict_first(
+                &tmap_state, 64, 0, static_cast<int32_t>(prev_fold_head), prev_fold_slot, &smem.a_tile[8192]);
+            bulk_store_commit();
+            store_phase ^= 1u;
+            prev_fold_pending = false;
+            pending_a_store = true;
           }
         }
       };
@@ -2320,6 +2392,11 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
               if (np > 0) n_pend = static_cast<uint32_t>(np);
             }
             do_fold = live && (n_pend > 0u);
+            if (do_fold) {
+              prev_fold_pending = true;
+              prev_fold_slot = slot;
+              prev_fold_head = head;
+            }
           }
 
           smem.meta[mi].live = live ? 1 : 0;
@@ -2348,8 +2425,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           }
         } else {
           // j > 0 (post-PDL): launch prev conv_s bulk-store, overlap SMEM read drain with disjoint
-          // act/def/weight loads, THEN drain conv_s (read 0) & load conv_s, THEN wait state_empty/mma_done
-          // & load next 32KB a_tile! (Deferred a_tile 4D TMA stores are pipelined by Compute Warp 0!)
+          // act/def/weight loads, drain conv_s (read 0) & load conv_s, THEN wait state_empty/mma_done & load a_tile!
           mbar_wait_cta(&smem.act_empty, (j - 1u) & 1u);
           if (prev_live) {
             __nv_bfloat16* dst_slot =
@@ -2405,6 +2481,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           }
           if (prev_live) {
             bulk_store_wait_read0();
+            if constexpr (kDeferred) pending_a_store = false;
           }
           mbar_arrive_expect_tx(&smem.act_full, live ? conv_all_bytes : 0u);
           if (live) {
@@ -2419,22 +2496,33 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
                   conv_part_bytes,
                   &smem.act_full);
             }
+          }
+          flush_prev_fold_tma_store();
+          if (live) {
             if (live_loads > 0u) {
-              if constexpr (kDeferred) {
-                mbar_wait_cta(&smem.state_empty, (live_loads - 1u) & 1u);
-              } else {
-                mbar_wait_cta(&smem.mma_done, (live_loads - 1u) & 1u);
+              mbar_wait_cta(&smem.mma_done, (live_loads - 1u) & 1u);
+            }
+            if constexpr (kDeferred) {
+              if (pending_a_store) {
+                bulk_store_wait_read0();
+                pending_a_store = false;
               }
             }
             mbar_arrive_expect_tx(&smem.state_full, kHeadDim * kHeadDim * 2u);
             tma_load_4d_evict_first(&smem.a_tile[0], &tmap_state, 0, 0, static_cast<int32_t>(head), slot, &smem.state_full);
             tma_load_4d_evict_first(&smem.a_tile[8192], &tmap_state, 64, 0, static_cast<int32_t>(head), slot, &smem.state_full);
             ++live_loads;
+            if constexpr (kDeferred) {
+              if (do_fold) {
+                prev_fold_pending = true;
+                prev_fold_slot = slot;
+                prev_fold_head = head;
+              }
+            }
           }
         }
 
-        // Preload next item's metadata, issue 32KB ssm_state + conv_state (+ deferred caches + next head f_b_weight)
-        // prefetches FIRST, then compute & cache next item's indexed row pointers once!
+        // Preload next item's metadata & issue L2 prefetches (ssm_state, conv_state, deferred caches, f_b_weight, qkv/g/og)!
         if (j + 1u < count) {
           uint32_t n_req;
           head_partition_item(hp, j + 1u, p.B, c_head, n_req);
@@ -2445,14 +2533,6 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           c_qlen = (n_qlen_r > 0) ? static_cast<uint32_t>(n_qlen_r) : 0u;
           c_rec = p.record_rows[n_req];
           c_a_exp = (c_slot > 0 && c_qlen > 0u) ? fast_exp(p.a_log[c_head]) : 0.0f;
-          if constexpr (kDeferred) {
-            c_n_pend = 0u;
-            if (c_slot > 0 && c_qlen > 0u && c_rec >= 0) {
-              int32_t np = p.pending_accepted[c_rec];
-              if (np > static_cast<int32_t>(p.max_Q)) np = static_cast<int32_t>(p.max_Q);
-              if (np > 0) c_n_pend = static_cast<uint32_t>(np);
-            }
-          }
           if (c_slot > 0 && c_qlen > 0u) {
             prefetch_bulk_l2(
                 static_cast<const __nv_bfloat16*>(p.ssm_state) +
@@ -2466,6 +2546,12 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
               prefetch_bulk_l2(nc + int64_t(ch0) * p.conv_stride_dim, conv_part_bytes);
             }
             if constexpr (kDeferred) {
+              c_n_pend = 0u;
+              if (c_rec >= 0) {
+                int32_t np = p.pending_accepted[c_rec];
+                if (np > static_cast<int32_t>(p.max_Q)) np = static_cast<int32_t>(p.max_Q);
+                if (np > 0) c_n_pend = static_cast<uint32_t>(np);
+              }
               if (c_n_pend > 0u) {
                 const float* nu =
                     p.correction_cache + int64_t(c_rec) * p.corr_stride_req + int64_t(c_head) * p.corr_stride_head;
@@ -2486,6 +2572,8 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
                     kHeadDim * kHeadDim * 2u);
               }
             }
+          } else if constexpr (kDeferred) {
+            c_n_pend = 0u;
           }
           load_tok_rows(c_bos, c_qlen, c_rows);
           if (c_slot > 0 && c_qlen > 0u) {
@@ -2556,6 +2644,9 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
                 conv_part_bytes);
           }
           bulk_store_commit();
+        }
+        flush_prev_fold_tma_store();
+        if (prev_live || (kDeferred && pending_a_store)) {
           bulk_store_wait_all();
         }
       }
@@ -2568,7 +2659,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
     const uint32_t conv_part_elems = kHeadDim * conv_len;
     [[maybe_unused]] const float norm_w = kFuseOnorm ? load_norm_w(p.norm_weight, c, p.norm_w_is_fp32) : 0.0f;
     [[maybe_unused]] const int32_t real_tokens_pre = kIndexed ? __ldg(&p.query_start_loc[p.B]) : 0;
-    // Preload item-0 head's f_b_weight (32 KB) ONCE into TMEM cols [32..95] BEFORE pdl_wait_primary()!
+    // Preload item-0 head's f_b_weight (32 KB) ONCE into TMEM cols [64..127] BEFORE pdl_wait_primary()!
     [[maybe_unused]] uint32_t cached_fb_head = 0xFFFFFFFFu;
     [[maybe_unused]] uint32_t fb_phase = 0u;
     if constexpr (kFuseFb) {
@@ -2584,8 +2675,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
 
     uint32_t state_phase = 0u;
     uint32_t mma_phase = 0u;
-    [[maybe_unused]] uint32_t fold_phase0 = 0u;
-    [[maybe_unused]] uint32_t fold_phase1 = 0u;
+    [[maybe_unused]] uint32_t fold_phase = 0u;
 
     for (uint32_t j = 0u; j < count; ++j) {
       const uint32_t mi = j & 1u;
@@ -2611,7 +2701,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           }
 #pragma unroll
           for (uint32_t t = 0u; t < kQ; ++t) {
-            smem.b_hi[b_offset + t * 8u] = smem.io.act.g_s[t][c];
+            smem.b_hi[b_offset + t * 8u] = smem.act.g_s[t][c];
           }
           fence_proxy_async_shared();
           bar_sync(1u, kConsumers);
@@ -2642,15 +2732,15 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
         if constexpr (kFuseOnorm) {
           static_for<0u, (kQ + 1u) / 2u>([&](auto q_c) {
             constexpr uint32_t qi = decltype(q_c)::value;
-            const __nv_bfloat16 lo = smem.io.act.og_s[2u * qi][c];
+            const __nv_bfloat16 lo = smem.act.og_s[2u * qi][c];
             const __nv_bfloat16 hi =
-                (2u * qi + 1u < kQ) ? smem.io.act.og_s[2u * qi + 1u][c] : __float2bfloat16_rn(0.0f);
+                (2u * qi + 1u < kQ) ? smem.act.og_s[2u * qi + 1u][c] : __float2bfloat16_rn(0.0f);
             const __nv_bfloat162 v2 = __halves2bfloat162(lo, hi);
             og_pk[qi] = *reinterpret_cast<const uint32_t*>(&v2);
           });
         }
 
-        // 1. Streaming per-part Conv1D + SiLU + vectorized in-place conv_s roll (ZERO GMEM loads!)
+        // 1. Streaming per-part Conv1D + SiLU + vectorized in-place conv_s roll!
         //    Also streams k_bf16 directly to key_gate_cache in part==1 (saves kQ regs -> STACK:0 even at kQ=8!).
         float qv[kQ];
         float kv[kQ];
@@ -2665,13 +2755,20 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           const float4 w4 = load_smem_f32x4(&smem.w_s[part][c][0]);
           __nv_bfloat16* const cs_b = conv_s_base + part * conv_part_elems + ch_s;
           __nv_bfloat16 h0, h1, h2;
-          if ((!kDeferred || first_tap == 0u) && conv_aligned4) {
-            const uint2 h_raw = *reinterpret_cast<const uint2*>(cs_b);
+          if ((!kDeferred || (first_tap & 3u) == 0u) && conv_aligned4) {
+            const uint2 h_raw = *reinterpret_cast<const uint2*>(cs_b + (kDeferred ? first_tap : 0u));
             const __nv_bfloat162 h01 = *reinterpret_cast<const __nv_bfloat162*>(&h_raw.x);
             const __nv_bfloat162 h23 = *reinterpret_cast<const __nv_bfloat162*>(&h_raw.y);
             h0 = h01.x;
             h1 = h01.y;
             h2 = h23.x;
+          } else if (kDeferred && ((first_tap & 3u) == 1u) && conv_aligned4) {
+            const uint2 h_raw = *reinterpret_cast<const uint2*>(cs_b + (first_tap - 1u));
+            const __nv_bfloat162 h01 = *reinterpret_cast<const __nv_bfloat162*>(&h_raw.x);
+            const __nv_bfloat162 h23 = *reinterpret_cast<const __nv_bfloat162*>(&h_raw.y);
+            h0 = h01.y;
+            h1 = h23.x;
+            h2 = h23.y;
           } else {
             h0 = cs_b[first_tap];
             h1 = cs_b[first_tap + 1u];
@@ -2680,7 +2777,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           __nv_bfloat16 raw_p[kQ];
 #pragma unroll
           for (uint32_t t = 0u; t < kQ; ++t) {
-            raw_p[t] = smem.io.act.qkv_s[part][t][c];
+            raw_p[t] = smem.act.qkv_s[part][t][c];
           }
           if constexpr (kQ == 6u) {
             if (conv_vec_k6) {
@@ -2741,7 +2838,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
         }
 
         // Retrieve raw_g from SMEM g_s or TMEM [16..23] and immediately compute bounded log-decays,
-        // L1::no_allocate gate cache writes, and unnormalized bf16_split probes (no extra g_b[kQ] regs!)
+        // L1::no_allocate gate cache writes, and unnormalized bf16_split probes!
         [[maybe_unused]] float g_f[kFuseFb ? 8u : 1u];
         if constexpr (kFuseFb) {
           mbar_wait_cta(&smem.fb_done, fb_phase);
@@ -2759,7 +2856,12 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
 #pragma unroll
         for (uint32_t t = 0u; t < kQ; ++t) {
           if (t < qlen) {
-            const __nv_bfloat16 gb = kFuseFb ? __float2bfloat16_rn(g_f[t]) : smem.io.act.g_s[t][c];
+            __nv_bfloat16 gb;
+            if constexpr (kFuseFb) {
+              gb = __float2bfloat16_rn(g_f[t]);
+            } else {
+              gb = smem.act.g_s[t][c];
+            }
             if (rec >= 0) {
               st_global_na_bf16(kg_g_p, gb);
             }
@@ -2807,20 +2909,6 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
               prods[nq_i - 32u * rnd] = qv[t] * qv[t];
             }
           });
-          if constexpr (kDeferred) {
-            if (do_fold) {
-              static_for<0u, kQ>([&](auto t_c) {
-                constexpr uint32_t t = decltype(t_c)::value;
-                constexpr uint32_t nok_i = kNC + 2u * kQ + t;
-                if constexpr (nok_i >= 32u * rnd && nok_i < 32u * rnd + kChunk) {
-                  if (t < n_pend) {
-                    const float ok = __bfloat162float(smem.io.act.kg_old_s[t][c]);
-                    prods[nok_i - 32u * rnd] = ok * ok;
-                  }
-                }
-              });
-            }
-          }
           float tot;
           uint32_t sel;
           warp_scatter_reduce<kChunk>(prods, lane, tot, sel);
@@ -2829,14 +2917,36 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           }
         });
 
+        // Dedicated race-free ok_sums[kQ][4] (96 B)!
+        if constexpr (kDeferred) {
+          if (do_fold) {
+            constexpr uint32_t kP2Q = S::kP2Q;
+            float ok_sq[kP2Q];
+#pragma unroll
+            for (uint32_t t = 0u; t < kP2Q; ++t) {
+              if (t < n_pend) {
+                const float ok = __bfloat162float(smem.act.kg_old_s[t][c]);
+                ok_sq[t] = ok * ok;
+              } else {
+                ok_sq[t] = 0.0f;
+              }
+            }
+            float ok_tot;
+            uint32_t ok_sel;
+            warp_scatter_reduce<kP2Q>(ok_sq, lane, ok_tot, ok_sel);
+            if ((lane & (32u / kP2Q - 1u)) == 0u && ok_sel < kQ) {
+              smem.ok_sums[ok_sel][warp] = ok_tot;
+            }
+          }
+        }
+
         fence_proxy_async_shared();
         tc_fence_before();
         bar_sync(1u, kConsumers);  // Barrier #1
 
-        // 3b. Deferred in-place SWIZZLE_128B fold of a_tile via 4x(M=128, N=32, K=16) ping-pong tcgen05 UMMAs!
-        //     TMEM [0..31]/[32..63] ping-pong (f_b_weight lives at [64..127]); half-0 4D TMA store + probe UMMAs
-        //     kt=0..3 fire at nt==2 overlapped with nt=2,3; act_empty fires at nt==3 once a_fold/b_fold finish;
-        //     half-1 4D TMA store + probe UMMAs kt=4..7 fire right after nt==3!
+        // 3b. Deferred in-place SWIZZLE_128B fold of a_tile via 2x(M=128, N=64, K=16) tcgen05 UMMAs!
+        //     - act (qkv_s, g_s, og_s, u_old_s, kg_old_s) is strictly disjoint from fold (a_fold, b_fold_half):
+        //       single barrier before fold_done[0], and act_empty fires BEFORE fold!
         if constexpr (kDeferred) {
           if (do_fold) {
             float u_reg[kQ];
@@ -2846,15 +2956,11 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
               constexpr uint32_t r_idx = decltype(r_c)::value;
               constexpr uint32_t t = kQ - 1u - r_idx;
               if (t < n_pend) {
-                constexpr uint32_t nok_i = kNC + 2u * kQ + t;
-                constexpr uint32_t r0 = nok_i >> 5;
-                constexpr uint32_t j0 = nok_i & 31u;
-                const float ok_sq = (smem.partial[r0][0][j0] + smem.partial[r0][1][j0]) +
-                                    (smem.partial[r0][2][j0] + smem.partial[r0][3][j0]);
-                const float ok = __bfloat162float(smem.io.act.kg_old_s[t][c]);
-                const float og = __bfloat162float(smem.io.act.kg_old_s[t][kHeadDim + c]);
+                const float ok_sq = quad_sum_f32(smem.ok_sums[t]);
+                const float ok = __bfloat162float(smem.act.kg_old_s[t][c]);
+                const float og = __bfloat162float(smem.act.kg_old_s[t][kHeadDim + c]);
                 const float od = fast_exp(p.lower_bound * fast_sigmoid(a_exp * (og + bias)));
-                u_reg[t] = smem.io.act.u_old_s[t][c];
+                u_reg[t] = smem.act.u_old_s[t][c];
                 kp_reg[t] = (ok * fast_rsqrt(ok_sq + kL2NormEps)) * fd;
                 fd *= od;
               } else {
@@ -2862,175 +2968,199 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
                 kp_reg[t] = 0.0f;
               }
             });
-            // Sync before reusing union smem.io.act -> smem.io.fold
-            bar_sync(1u, kConsumers);
 
             const __nv_bfloat16 z_bf = __float2bfloat16_rn(0.0f);
-            constexpr uint32_t kFoldChunks = S::kFoldChunks;
-            static_for<0u, kFoldChunks>([&](auto ch_c) {
-              constexpr uint32_t ch = decltype(ch_c)::value;
-              if (ch == 0u || n_pend > 4u) {
-                __nv_bfloat16 uh[4], ul[4], kh[4], kl[4];
-                static_for<0u, 4u>([&](auto i_c) {
-                  constexpr uint32_t i = decltype(i_c)::value;
-                  constexpr uint32_t t = 4u * ch + i;
-                  if constexpr (t < kQ) {
-                    bf16_split(u_reg[t], uh[i], ul[i]);
-                    bf16_split(kp_reg[t], kh[i], kl[i]);
-                  } else {
-                    uh[i] = z_bf;
-                    ul[i] = z_bf;
-                    kh[i] = z_bf;
-                    kl[i] = z_bf;
-                  }
-                });
-                auto pack4 = [](__nv_bfloat16 a0, __nv_bfloat16 a1, __nv_bfloat16 a2, __nv_bfloat16 a3,
-                                __nv_bfloat16 b0, __nv_bfloat16 b1, __nv_bfloat16 b2, __nv_bfloat16 b3) -> uint4 {
-                  const __nv_bfloat162 v0 = __halves2bfloat162(a0, a1);
-                  const __nv_bfloat162 v1 = __halves2bfloat162(a2, a3);
-                  const __nv_bfloat162 v2 = __halves2bfloat162(b0, b1);
-                  const __nv_bfloat162 v3 = __halves2bfloat162(b2, b3);
-                  return make_uint4(
-                      *reinterpret_cast<const uint32_t*>(&v0),
-                      *reinterpret_cast<const uint32_t*>(&v1),
-                      *reinterpret_cast<const uint32_t*>(&v2),
-                      *reinterpret_cast<const uint32_t*>(&v3));
-                };
-                *reinterpret_cast<uint4*>(&smem.io.fold.a_fold[ch][0][c][0]) =
-                    pack4(uh[0], uh[1], uh[2], uh[3], ul[0], ul[1], ul[2], ul[3]);
-                *reinterpret_cast<uint4*>(&smem.io.fold.a_fold[ch][1][c][0]) =
-                    pack4(uh[0], uh[1], uh[2], uh[3], z_bf, z_bf, z_bf, z_bf);
-                *reinterpret_cast<uint4*>(&smem.io.fold.b_fold[ch][0][c][0]) =
-                    pack4(kh[0], kh[1], kh[2], kh[3], kh[0], kh[1], kh[2], kh[3]);
-                *reinterpret_cast<uint4*>(&smem.io.fold.b_fold[ch][1][c][0]) =
-                    pack4(kl[0], kl[1], kl[2], kl[3], z_bf, z_bf, z_bf, z_bf);
+            __nv_bfloat16 uh[5], ul[5], kh[5], kl[5];
+            static_for<0u, 5u>([&](auto i_c) {
+              constexpr uint32_t i = decltype(i_c)::value;
+              if constexpr (i < kQ) {
+                bf16_split(u_reg[i], uh[i], ul[i]);
+                bf16_split(kp_reg[i], kh[i], kl[i]);
+              } else {
+                uh[i] = z_bf;
+                ul[i] = z_bf;
+                kh[i] = z_bf;
+                kl[i] = z_bf;
               }
             });
-            smem.dn_s[c] = fd;
+            auto pack8 = [](__nv_bfloat16 a0, __nv_bfloat16 a1, __nv_bfloat16 a2, __nv_bfloat16 a3,
+                            __nv_bfloat16 b0, __nv_bfloat16 b1, __nv_bfloat16 b2, __nv_bfloat16 b3) -> uint4 {
+              const __nv_bfloat162 v0 = __halves2bfloat162(a0, a1);
+              const __nv_bfloat162 v1 = __halves2bfloat162(a2, a3);
+              const __nv_bfloat162 v2 = __halves2bfloat162(b0, b1);
+              const __nv_bfloat162 v3 = __halves2bfloat162(b2, b3);
+              return make_uint4(
+                  *reinterpret_cast<const uint32_t*>(&v0),
+                  *reinterpret_cast<const uint32_t*>(&v1),
+                  *reinterpret_cast<const uint32_t*>(&v2),
+                  *reinterpret_cast<const uint32_t*>(&v3));
+            };
+            *reinterpret_cast<uint4*>(&smem.fold.a_fold[0][c][0]) =
+                pack8(uh[0], uh[1], uh[2], uh[3], uh[4], ul[0], ul[1], ul[2]);
+            *reinterpret_cast<uint4*>(&smem.fold.a_fold[1][c][0]) =
+                pack8(ul[3], ul[4], uh[0], uh[1], uh[2], uh[3], uh[4], z_bf);
+            const uint4 bf0 = pack8(kh[0], kh[1], kh[2], kh[3], kh[4], kh[0], kh[1], kh[2]);
+            const uint4 bf1 = pack8(kh[3], kh[4], kl[0], kl[1], kl[2], kl[3], kl[4], z_bf);
+            if constexpr (S::kHalfBFold) {
+              if (c < 64u) {
+                *reinterpret_cast<uint4*>(&smem.fold.b_fold[0][c][0]) = bf0;
+                *reinterpret_cast<uint4*>(&smem.fold.b_fold[1][c][0]) = bf1;
+              }
+            } else {
+              *reinterpret_cast<uint4*>(&smem.fold.b_fold[0][c][0]) = bf0;
+              *reinterpret_cast<uint4*>(&smem.fold.b_fold[1][c][0]) = bf1;
+            }
+            smem.scratch.fold_v.dn_s[c] = fd;
+
+            [[maybe_unused]] float u_rem[S::kRemTerms];
+            if constexpr (kQ > 5u) {
+              if (n_pend > 5u) {
+                static_for<5u, kQ>([&](auto rt_c) {
+                  constexpr uint32_t rt = decltype(rt_c)::value;
+                  u_rem[rt - 5u] = u_reg[rt];
+                  smem.scratch.fold_v.kp_rem[rt - 5u][c] = kp_reg[rt];
+                });
+              }
+            }
 
             fence_proxy_async_shared();
             tc_fence_before();
             bar_sync(1u, kConsumers);
 
-            auto launch_fold_tile = [&](uint32_t nt_i, uint32_t tmem_dst, uint64_t* bar) {
-              const uint64_t a0 = make_nosw_desc(to_shared(&smem.io.fold.a_fold[0][0][0][0]), 2048u, 128u);
-              const uint64_t b0 = make_nosw_desc(to_shared(&smem.io.fold.b_fold[0][0][32u * nt_i][0]), 2048u, 128u);
-              tc_umma_f16_n32(tmem_dst, a0, b0, 0u);
-              if constexpr (kQ > 4u) {
-                if (n_pend > 4u) {
-                  const uint64_t a1 = make_nosw_desc(to_shared(&smem.io.fold.a_fold[1][0][0][0]), 2048u, 128u);
-                  const uint64_t b1 =
-                      make_nosw_desc(to_shared(&smem.io.fold.b_fold[1][0][32u * nt_i][0]), 2048u, 128u);
-                  tc_umma_f16_n32(tmem_dst, a1, b1, 1u);
-                }
-              }
-              tc_commit(bar);
-            };
-
-            // Fire tile 0 & tile 1 UMMAs BEFORE waiting on state_full so Tensor Core fold hides under TMA load!
+            constexpr uint32_t kBFoldPlaneBytes = S::kBFoldRows * 16u;
             if (warp == 0u && elect_one()) {
+              mbar_arrive(&smem.act_empty);  // Producer stores conv_s & loads next act+def+conv_s under fold!
               tc_fence_after();
-              launch_fold_tile(0u, tmem + 0u, &smem.fold_done[0]);
-              launch_fold_tile(1u, tmem + 32u, &smem.fold_done[1]);
-              mbar_wait_cta(&smem.state_full, state_phase);
+              const uint64_t a0 = make_nosw_desc(to_shared(&smem.fold.a_fold[0][0][0]), 2048u, 128u);
+              const uint64_t b0 = make_nosw_desc(to_shared(&smem.fold.b_fold[0][0][0]), kBFoldPlaneBytes, 128u);
+              tc_umma_f16_n64(tmem + 0u, a0, b0, 0u);
+              tc_commit(&smem.def_mbar[2]);
             }
-            bar_sync(1u, kConsumers);
 
             uint8_t* const a_row_base = reinterpret_cast<uint8_t*>(smem.a_tile) + c * 128u;
             const uint32_t c_sw = c & 7u;
-            auto apply_fold_half16 = [&](uint32_t half, uint32_t k_blk0, uint32_t col_base, float (&delta)[16]) {
-              const uint32_t sw_c0 = k_blk0 ^ c_sw;
-              const uint32_t sw_c1 = (k_blk0 + 1u) ^ c_sw;
-              uint4* const tile_ptr0 = reinterpret_cast<uint4*>(a_row_base + half * 16384u + sw_c0 * 16u);
-              uint4* const tile_ptr1 = reinterpret_cast<uint4*>(a_row_base + half * 16384u + sw_c1 * 16u);
-              const uint4 raw0 = *tile_ptr0;
-              const uint4 raw1 = *tile_ptr1;
-              const float4 d0 = load_smem_f32x4(&smem.dn_s[col_base + 0u]);
-              const float4 d1 = load_smem_f32x4(&smem.dn_s[col_base + 4u]);
-              const float4 d2 = load_smem_f32x4(&smem.dn_s[col_base + 8u]);
-              const float4 d3 = load_smem_f32x4(&smem.dn_s[col_base + 12u]);
-              float s0, s1;
-              uint4 p0, p1;
-              unpack_bf16x2_to_f32(raw0.x, s0, s1);
-              fma2_rn(s0, s1, d0.x, d0.y, delta[0], delta[1]);
-              p0.x = pack_f32x2_to_bf16x2(delta[0], delta[1]);
-              unpack_bf16x2_to_f32(raw0.y, s0, s1);
-              fma2_rn(s0, s1, d0.z, d0.w, delta[2], delta[3]);
-              p0.y = pack_f32x2_to_bf16x2(delta[2], delta[3]);
-              unpack_bf16x2_to_f32(raw0.z, s0, s1);
-              fma2_rn(s0, s1, d1.x, d1.y, delta[4], delta[5]);
-              p0.z = pack_f32x2_to_bf16x2(delta[4], delta[5]);
-              unpack_bf16x2_to_f32(raw0.w, s0, s1);
-              fma2_rn(s0, s1, d1.z, d1.w, delta[6], delta[7]);
-              p0.w = pack_f32x2_to_bf16x2(delta[6], delta[7]);
-              *tile_ptr0 = p0;
-              unpack_bf16x2_to_f32(raw1.x, s0, s1);
-              fma2_rn(s0, s1, d2.x, d2.y, delta[8], delta[9]);
-              p1.x = pack_f32x2_to_bf16x2(delta[8], delta[9]);
-              unpack_bf16x2_to_f32(raw1.y, s0, s1);
-              fma2_rn(s0, s1, d2.z, d2.w, delta[10], delta[11]);
-              p1.y = pack_f32x2_to_bf16x2(delta[10], delta[11]);
-              unpack_bf16x2_to_f32(raw1.z, s0, s1);
-              fma2_rn(s0, s1, d3.x, d3.y, delta[12], delta[13]);
-              p1.z = pack_f32x2_to_bf16x2(delta[12], delta[13]);
-              unpack_bf16x2_to_f32(raw1.w, s0, s1);
-              fma2_rn(s0, s1, d3.z, d3.w, delta[14], delta[15]);
-              p1.w = pack_f32x2_to_bf16x2(delta[14], delta[15]);
-              *tile_ptr1 = p1;
-            };
-#pragma unroll 1
-            for (uint32_t nt = 0u; nt < 4u; ++nt) {
-              const uint32_t slot_t = nt & 1u;
-              if (slot_t == 0u) {
-                mbar_wait_cta(&smem.fold_done[0], fold_phase0);
-                fold_phase0 ^= 1u;
-              } else {
-                mbar_wait_cta(&smem.fold_done[1], fold_phase1);
-                fold_phase1 ^= 1u;
-              }
-              if (nt == 3u && warp == 0u && elect_one()) {
-                mbar_arrive(&smem.act_empty);
-              }
-              tc_fence_after();
-              __syncwarp();
-              const uint32_t tmem_slot = tmem + slot_t * 32u + ((warp * 32u) << 16);
-              const uint32_t half = nt >> 1;
-              const uint32_t k_blk0 = (nt & 1u) * 4u;
-              const uint32_t col_base = nt * 32u;
+            const uint32_t tmem_row = tmem + ((warp * 32u) << 16);
+
+            auto apply_fold_half64 = [&](uint32_t half) {
+              uint8_t* const half_row_base = a_row_base + half * 16384u;
+              const uint32_t half_col_base = half * 64u;
+              uint4* ptr0 = reinterpret_cast<uint4*>(half_row_base + (0u ^ c_sw) * 16u);
+              uint4* ptr1 = reinterpret_cast<uint4*>(half_row_base + (1u ^ c_sw) * 16u);
+              uint4 raw0 = *ptr0;
+              uint4 raw1 = *ptr1;
               float delta[16];
-              tc_ld_32x32b_x16(tmem_slot, delta);
-              apply_fold_half16(half, k_blk0, col_base, delta);
-              tc_ld_32x32b_x16(tmem_slot + 16u, delta);
-              if (nt < 3u) {
-                if (nt == 2u) {
-                  fence_proxy_async_shared();
+              tc_ld_32x32b_x16_nowait(tmem_row, delta);
+#pragma unroll 1
+              for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t col_base = half_col_base + q * 16u;
+                const float4 d0 = load_smem_f32x4(&smem.scratch.fold_v.dn_s[col_base + 0u]);
+                const float4 d1 = load_smem_f32x4(&smem.scratch.fold_v.dn_s[col_base + 4u]);
+                const float4 d2 = load_smem_f32x4(&smem.scratch.fold_v.dn_s[col_base + 8u]);
+                const float4 d3 = load_smem_f32x4(&smem.scratch.fold_v.dn_s[col_base + 12u]);
+                uint4* nptr0 = nullptr;
+                uint4* nptr1 = nullptr;
+                uint4 nraw0, nraw1;
+                if (q < 3u) {
+                  const uint32_t nk = 2u * (q + 1u);
+                  nptr0 = reinterpret_cast<uint4*>(half_row_base + (nk ^ c_sw) * 16u);
+                  nptr1 = reinterpret_cast<uint4*>(half_row_base + ((nk + 1u) ^ c_sw) * 16u);
+                  nraw0 = *nptr0;
+                  nraw1 = *nptr1;
                 }
-                tc_fence_before();
-                bar_sync(1u, kConsumers);
-                if (warp == 0u && elect_one()) {
-                  tc_fence_after();
-                  if (nt < 2u) {
-                    launch_fold_tile(nt + 2u, tmem + slot_t * 32u, &smem.fold_done[slot_t]);
-                  } else {
-                    tma_store_4d_evict_first(
-                        &tmap_state, 0, 0, static_cast<int32_t>(head), smem.meta[mi].slot, &smem.a_tile[0]);
-                    bulk_store_commit();
-                    const uint32_t a_base = to_shared(smem.a_tile);
-                    const uint32_t hi_base = to_shared(smem.b_hi);
-                    const uint32_t lo_base = to_shared(smem.b_lo);
-#pragma unroll
-                    for (uint32_t kt = 0u; kt < 4u; ++kt) {
-                      const uint64_t a_desc = make_sw128_desc(a_base + kt * 32u);
-                      const uint64_t b_hi_d = make_nosw_desc(hi_base + kt * (2u * kBKGroupBytes), kBKGroupBytes, 128u);
-                      const uint64_t b_lo_d = make_nosw_desc(lo_base + kt * (2u * kBKGroupBytes), kBKGroupBytes, 128u);
-                      tc_umma_f16(tmem, a_desc, b_hi_d, (kt == 0u) ? 0u : 1u);
-                      tc_umma_f16(tmem, a_desc, b_lo_d, 1u);
-                    }
+                tc_wait_ld();
+                if constexpr (kQ > 5u) {
+                  if (n_pend > 5u) {
+                    static_for<5u, kQ>([&](auto rt_c) {
+                      constexpr uint32_t rt = decltype(rt_c)::value;
+                      if (rt < n_pend) {
+                        const float ur = u_rem[rt - 5u];
+                        const float4 k0 = load_smem_f32x4(&smem.scratch.fold_v.kp_rem[rt - 5u][col_base + 0u]);
+                        const float4 k1 = load_smem_f32x4(&smem.scratch.fold_v.kp_rem[rt - 5u][col_base + 4u]);
+                        const float4 k2 = load_smem_f32x4(&smem.scratch.fold_v.kp_rem[rt - 5u][col_base + 8u]);
+                        const float4 k3 = load_smem_f32x4(&smem.scratch.fold_v.kp_rem[rt - 5u][col_base + 12u]);
+                        fma2_rn(ur, ur, k0.x, k0.y, delta[0], delta[1]);
+                        fma2_rn(ur, ur, k0.z, k0.w, delta[2], delta[3]);
+                        fma2_rn(ur, ur, k1.x, k1.y, delta[4], delta[5]);
+                        fma2_rn(ur, ur, k1.z, k1.w, delta[6], delta[7]);
+                        fma2_rn(ur, ur, k2.x, k2.y, delta[8], delta[9]);
+                        fma2_rn(ur, ur, k2.z, k2.w, delta[10], delta[11]);
+                        fma2_rn(ur, ur, k3.x, k3.y, delta[12], delta[13]);
+                        fma2_rn(ur, ur, k3.z, k3.w, delta[14], delta[15]);
+                      }
+                    });
                   }
                 }
+                float s0, s1;
+                uint4 p0, p1;
+                unpack_bf16x2_to_f32(raw0.x, s0, s1);
+                fma2_rn(s0, s1, d0.x, d0.y, delta[0], delta[1]);
+                p0.x = pack_f32x2_to_bf16x2(delta[0], delta[1]);
+                unpack_bf16x2_to_f32(raw0.y, s0, s1);
+                fma2_rn(s0, s1, d0.z, d0.w, delta[2], delta[3]);
+                p0.y = pack_f32x2_to_bf16x2(delta[2], delta[3]);
+                unpack_bf16x2_to_f32(raw0.z, s0, s1);
+                fma2_rn(s0, s1, d1.x, d1.y, delta[4], delta[5]);
+                p0.z = pack_f32x2_to_bf16x2(delta[4], delta[5]);
+                unpack_bf16x2_to_f32(raw0.w, s0, s1);
+                fma2_rn(s0, s1, d1.z, d1.w, delta[6], delta[7]);
+                p0.w = pack_f32x2_to_bf16x2(delta[6], delta[7]);
+                *ptr0 = p0;
+                unpack_bf16x2_to_f32(raw1.x, s0, s1);
+                fma2_rn(s0, s1, d2.x, d2.y, delta[8], delta[9]);
+                p1.x = pack_f32x2_to_bf16x2(delta[8], delta[9]);
+                unpack_bf16x2_to_f32(raw1.y, s0, s1);
+                fma2_rn(s0, s1, d2.z, d2.w, delta[10], delta[11]);
+                p1.y = pack_f32x2_to_bf16x2(delta[10], delta[11]);
+                unpack_bf16x2_to_f32(raw1.z, s0, s1);
+                fma2_rn(s0, s1, d3.x, d3.y, delta[12], delta[13]);
+                p1.z = pack_f32x2_to_bf16x2(delta[12], delta[13]);
+                unpack_bf16x2_to_f32(raw1.w, s0, s1);
+                fma2_rn(s0, s1, d3.z, d3.w, delta[14], delta[15]);
+                p1.w = pack_f32x2_to_bf16x2(delta[14], delta[15]);
+                *ptr1 = p1;
+                if (q < 3u) {
+                  tc_ld_32x32b_x16_nowait(tmem_row + (q + 1u) * 16u, delta);
+                  ptr0 = nptr0;
+                  ptr1 = nptr1;
+                  raw0 = nraw0;
+                  raw1 = nraw1;
+                }
               }
-              apply_fold_half16(half, k_blk0 + 2u, col_base + 16u, delta);
+            };
+
+            mbar_wait_cta(&smem.state_full, state_phase);
+            mbar_wait_cta(&smem.def_mbar[2], fold_phase);
+            if constexpr (S::kHalfBFold) {
+              // Half-0 UMMA finished reading b_fold: warps 2..3 immediately stage Half-1 b_fold!
+              if (c >= 64u) {
+                *reinterpret_cast<uint4*>(&smem.fold.b_fold[0][c - 64u][0]) = bf0;
+                *reinterpret_cast<uint4*>(&smem.fold.b_fold[1][c - 64u][0]) = bf1;
+              }
             }
+            tc_fence_after();
+            __syncwarp();
+            apply_fold_half64(0u);
+            fence_proxy_async_shared();
+            tc_fence_before();
+            bar_sync(1u, kConsumers);
+
+            if (warp == 0u && elect_one()) {
+              mbar_arrive(&smem.def_mbar[1]);  // Producer immediately fires Half-0 TMA 4D store!
+              tc_fence_after();
+              const uint64_t a0 = make_nosw_desc(to_shared(&smem.fold.a_fold[0][0][0]), 2048u, 128u);
+              const uint32_t b1_addr = S::kHalfBFold
+                  ? to_shared(&smem.fold.b_fold[0][0][0])
+                  : to_shared(&smem.fold.b_fold[0][64][0]);
+              const uint64_t b1 = make_nosw_desc(b1_addr, kBFoldPlaneBytes, 128u);
+              tc_umma_f16_n64(tmem + 0u, a0, b1, 0u);
+              tc_commit(&smem.def_mbar[3]);
+            }
+
+            mbar_wait_cta(&smem.def_mbar[3], fold_phase);
+            fold_phase ^= 1u;
+            tc_fence_after();
+            __syncwarp();
+            apply_fold_half64(1u);
             fence_proxy_async_shared();
             tc_fence_before();
             bar_sync(1u, kConsumers);
@@ -3039,88 +3169,64 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
 
         if (warp == 0u && elect_one()) {
           if (do_fold) {
-            tc_fence_after();
-            tma_store_4d_evict_first(
-                &tmap_state, 64, 0, static_cast<int32_t>(head), smem.meta[mi].slot, &smem.a_tile[8192]);
-            bulk_store_commit();
-            const uint32_t a_base = to_shared(smem.a_tile);
-            const uint32_t hi_base = to_shared(smem.b_hi);
-            const uint32_t lo_base = to_shared(smem.b_lo);
-#pragma unroll
-            for (uint32_t kt = 4u; kt < 8u; ++kt) {
-              const uint64_t a_desc = make_sw128_desc(a_base + 16384u + (kt - 4u) * 32u);
-              const uint64_t b_hi_d = make_nosw_desc(hi_base + kt * (2u * kBKGroupBytes), kBKGroupBytes, 128u);
-              const uint64_t b_lo_d = make_nosw_desc(lo_base + kt * (2u * kBKGroupBytes), kBKGroupBytes, 128u);
-              tc_umma_f16(tmem, a_desc, b_hi_d, 1u);
-              tc_umma_f16(tmem, a_desc, b_lo_d, 1u);
-            }
-            tc_commit(&smem.mma_done);
+            mbar_arrive(&smem.def_mbar[0]);  // Producer fires Half-1 TMA 4D store (Compute NEVER waits!)
           } else {
             mbar_arrive(&smem.act_empty);  // Producer bulk-stores conv_s & loads next act under UMMA!
             mbar_wait_cta(&smem.state_full, state_phase);
-            tc_fence_after();
-            const uint32_t a_base = to_shared(smem.a_tile);
-            const uint32_t hi_base = to_shared(smem.b_hi);
-            const uint32_t lo_base = to_shared(smem.b_lo);
-#pragma unroll
-            for (uint32_t kt = 0u; kt < 8u; ++kt) {
-              const uint64_t a_desc = make_sw128_desc(a_base + (kt >> 2) * 16384u + (kt & 3u) * 32u);
-              const uint64_t b_hi_d = make_nosw_desc(hi_base + kt * (2u * kBKGroupBytes), kBKGroupBytes, 128u);
-              const uint64_t b_lo_d = make_nosw_desc(lo_base + kt * (2u * kBKGroupBytes), kBKGroupBytes, 128u);
-              tc_umma_f16(tmem, a_desc, b_hi_d, (kt == 0u) ? 0u : 1u);
-              tc_umma_f16(tmem, a_desc, b_lo_d, 1u);
-            }
-            tc_commit(&smem.mma_done);
           }
+          tc_fence_after();
+          const uint32_t a_base = to_shared(smem.a_tile);
+          const uint32_t hi_base = to_shared(smem.b_hi);
+          const uint32_t lo_base = to_shared(smem.b_lo);
+#pragma unroll
+          for (uint32_t kt = 0u; kt < 8u; ++kt) {
+            const uint64_t a_desc = make_sw128_desc(a_base + (kt >> 2) * 16384u + (kt & 3u) * 32u);
+            const uint64_t b_hi_d = make_nosw_desc(hi_base + kt * (2u * kBKGroupBytes), kBKGroupBytes, 128u);
+            const uint64_t b_lo_d = make_nosw_desc(lo_base + kt * (2u * kBKGroupBytes), kBKGroupBytes, 128u);
+            tc_umma_f16(tmem, a_desc, b_hi_d, (kt == 0u) ? 0u : 1u);
+            tc_umma_f16(tmem, a_desc, b_lo_d, 1u);
+          }
+          tc_commit(&smem.mma_done);
         }
         state_phase ^= 1u;
 
-        // 4. Overlapped underneath UMMA: Warps 1..3 normalize couplings, inv_k/inv_q & betas;
-        //    when kDeferred, idle Warp 0 waits mma_done + TMA store SMEM-read drain & frees state_empty!
+        // 4. Overlapped underneath UMMA: Warps 1..3 normalize couplings, inv_k/inv_q & betas!
         if (tid >= 32u && tid < 32u + kNVNew) {
           const uint32_t idx = tid - 32u;
-          const uint32_t r0 = idx >> 5;
-          const uint32_t j0 = idx & 31u;
-          const float tot = (smem.partial[r0][0][j0] + smem.partial[r0][1][j0]) +
-                            (smem.partial[r0][2][j0] + smem.partial[r0][3][j0]);
+          const uint32_t r = idx >> 5;
+          const uint32_t slot = idx & 31u;
+          const float tot = (smem.partial[r][0][slot] + smem.partial[r][1][slot]) +
+                            (smem.partial[r][2][slot] + smem.partial[r][3][slot]);
           if (idx < kNC) {
             const uint32_t meta_w = smem.pair_meta[idx];
             const uint32_t na = (meta_w >> 8) & 0xFFu;
             const uint32_t nb = (meta_w >> 16) & 0xFFu;
-            const float sa = (smem.partial[na >> 5][0][na & 31u] + smem.partial[na >> 5][1][na & 31u]) +
-                             (smem.partial[na >> 5][2][na & 31u] + smem.partial[na >> 5][3][na & 31u]);
-            const float sb = (smem.partial[nb >> 5][0][nb & 31u] + smem.partial[nb >> 5][1][nb & 31u]) +
-                             (smem.partial[nb >> 5][2][nb & 31u] + smem.partial[nb >> 5][3][nb & 31u]);
+            const uint32_t ra = na >> 5, sa_i = na & 31u;
+            const uint32_t rb = nb >> 5, sb_i = nb & 31u;
+            const float sa = (smem.partial[ra][0][sa_i] + smem.partial[ra][1][sa_i]) +
+                             (smem.partial[ra][2][sa_i] + smem.partial[ra][3][sa_i]);
+            const float sb = (smem.partial[rb][0][sb_i] + smem.partial[rb][1][sb_i]) +
+                             (smem.partial[rb][2][sb_i] + smem.partial[rb][3][sb_i]);
             float sc = fast_rsqrt(sa + kL2NormEps) * fast_rsqrt(sb + kL2NormEps);
             if ((meta_w & 1u) != 0u) sc *= p.scale;
-            smem.pair_sums[idx] = tot * sc;
+            smem.scratch.epi_v.pair_sums[idx] = tot * sc;
           } else {
             const uint32_t idx_n = idx - kNC;
             const float inv = fast_rsqrt(tot + kL2NormEps);
             if (idx_n < kQ) {
-              smem.inv_k[idx_n] = inv;
+              smem.scratch.epi_v.inv_k[idx_n] = inv;
             } else {
-              smem.inv_q[idx_n - kQ] = inv * p.scale;
+              smem.scratch.epi_v.inv_q[idx_n - kQ] = inv * p.scale;
             }
           }
         } else if (tid >= kBetaTid) {
           const uint32_t bt = tid - kBetaTid;
-          smem.betas[bt] = (bt < qlen) ? fast_sigmoid(beta_raw) : 0.0f;
-        } else if constexpr (kDeferred) {
-          if (warp == 0u && elect_one()) {
-            if (do_fold) {
-              bulk_store_wait_read0();
-            }
-            mbar_wait_cta(&smem.mma_done, mma_phase);
-            mbar_arrive(&smem.state_empty);
-          }
+          smem.scratch.epi_v.betas[bt] = (bt < qlen) ? fast_sigmoid(beta_raw) : 0.0f;
         }
         bar_sync(1u, kConsumers);  // Barrier #2
 
         // 5. Wait UMMA -> load TMEM row -> triangular solve -> [optional fused sigmoid-gated RMSNorm] -> store!
-        if constexpr (!kDeferred) {
-          mbar_wait_cta(&smem.mma_done, mma_phase);
-        }
+        mbar_wait_cta(&smem.mma_done, mma_phase);
         mma_phase ^= 1u;
         tc_fence_after();
         __syncwarp();
@@ -3136,18 +3242,18 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           [[maybe_unused]] __nv_bfloat16* out_p = out_col_base + int64_t(bos) * p.out_row_stride;
           static_for<0u, kQ>([&](auto t_c) {
             constexpr uint32_t t = decltype(t_c)::value;
-            float acc = proj[t] * smem.inv_k[t];
+            float acc = proj[t] * smem.scratch.epi_v.inv_k[t];
             if constexpr (t > 0u) {
               static_for<0u, t>([&](auto s_c) {
                 constexpr uint32_t s = decltype(s_c)::value;
-                acc = fmaf(smem.pair_sums[a_pair_idx(t, s)], u_new[s], acc);
+                acc = fmaf(smem.scratch.epi_v.pair_sums[a_pair_idx(t, s)], u_new[s], acc);
               });
             }
-            u_new[t] = (vv[t] - acc) * smem.betas[t];
-            float o = proj[kQ + t] * smem.inv_q[t];
+            u_new[t] = (vv[t] - acc) * smem.scratch.epi_v.betas[t];
+            float o = proj[kQ + t] * smem.scratch.epi_v.inv_q[t];
             static_for<0u, t + 1u>([&](auto s_c) {
               constexpr uint32_t s = decltype(s_c)::value;
-              o = fmaf(smem.pair_sums[b_pair_idx(kQ, t, s)], u_new[s], o);
+              o = fmaf(smem.scratch.epi_v.pair_sums[b_pair_idx(kQ, t, s)], u_new[s], o);
             });
             if (t < qlen) {
               if constexpr (!kIndexed) {
@@ -3169,27 +3275,28 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           float o_val[kQ];
           static_for<0u, kQ>([&](auto t_c) {
             constexpr uint32_t t = decltype(t_c)::value;
-            float acc = proj[t] * smem.inv_k[t];
+            float acc = proj[t] * smem.scratch.epi_v.inv_k[t];
             if constexpr (t > 0u) {
               static_for<0u, t>([&](auto s_c) {
                 constexpr uint32_t s = decltype(s_c)::value;
-                acc = fmaf(smem.pair_sums[a_pair_idx(t, s)], u_new[s], acc);
+                acc = fmaf(smem.scratch.epi_v.pair_sums[a_pair_idx(t, s)], u_new[s], acc);
               });
             }
-            u_new[t] = (vv[t] - acc) * smem.betas[t];
+            u_new[t] = (vv[t] - acc) * smem.scratch.epi_v.betas[t];
             if (t < qlen && rec >= 0) {
               st_global_na_f32(corr_p, u_new[t]);
             }
             corr_p += p.corr_stride_pos;
-            float o = proj[kQ + t] * smem.inv_q[t];
+            float o = proj[kQ + t] * smem.scratch.epi_v.inv_q[t];
             static_for<0u, t + 1u>([&](auto s_c) {
               constexpr uint32_t s = decltype(s_c)::value;
-              o = fmaf(smem.pair_sums[b_pair_idx(kQ, t, s)], u_new[s], o);
+              o = fmaf(smem.scratch.epi_v.pair_sums[b_pair_idx(kQ, t, s)], u_new[s], o);
             });
             o_val[t] = o;
           });
-          // Single warp scatter-reduce for all kQ RMSNorm squared norms (double-buffered out_sums[mi])!
+          // Single warp scatter-reduce for all kQ RMSNorm squared norms (double-buffered across items)!
           constexpr uint32_t kP2Q = S::kP2Q;
+          const uint32_t os_buf = j & 1u;
           float o_sq[kP2Q];
 #pragma unroll
           for (uint32_t t = 0u; t < kP2Q; ++t) {
@@ -3199,7 +3306,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           uint32_t sq_sel;
           warp_scatter_reduce<kP2Q>(o_sq, lane, sq_tot, sq_sel);
           if ((lane & (32u / kP2Q - 1u)) == 0u && sq_sel < kQ) {
-            smem.out_sums[mi][sq_sel][warp] = sq_tot;
+            smem.scratch.epi_v.out_sums[os_buf][sq_sel][warp] = sq_tot;
           }
           bar_sync(1u, kConsumers);  // Barrier #3 (compute warps only; Producer unblocked!)
           __nv_bfloat16* const out_col_base = p.out + head * kHeadDim + tid;
@@ -3211,7 +3318,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
             {
               constexpr uint32_t t = 2u * qi;
               if (t < qlen) {
-                const float sumsq = quad_sum_f32(smem.out_sums[mi][t]);
+                const float sumsq = quad_sum_f32(smem.scratch.epi_v.out_sums[os_buf][t]);
                 const float rstd = fast_rsqrt(sumsq * (1.0f / 128.0f) + p.norm_eps);
                 const float y = (o_val[t] * rstd * norm_w) * fast_sigmoid(og0);
                 if constexpr (!kIndexed) {
@@ -3228,7 +3335,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
             if constexpr (2u * qi + 1u < kQ) {
               constexpr uint32_t t = 2u * qi + 1u;
               if (t < qlen) {
-                const float sumsq = quad_sum_f32(smem.out_sums[mi][t]);
+                const float sumsq = quad_sum_f32(smem.scratch.epi_v.out_sums[os_buf][t]);
                 const float rstd = fast_rsqrt(sumsq * (1.0f / 128.0f) + p.norm_eps);
                 const float y = (o_val[t] * rstd * norm_w) * fast_sigmoid(og1);
                 if constexpr (!kIndexed) {
@@ -4048,6 +4155,7 @@ struct alignas(1024) Fp32WsSmem {
   float dots[kHeadDim][2u * kQ + 1u];                     // Scan row dot products
 
   alignas(8) uint64_t state_full;
+  alignas(8) uint64_t state_half0_ready;
   alignas(8) uint64_t state_empty;
   alignas(8) uint64_t ops_full[4];
   alignas(8) uint64_t done[4];

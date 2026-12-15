@@ -272,16 +272,23 @@ __device__ __forceinline__ FpVec<kPairs> zero_fp() {
   return f;
 }
 
-template <int kPairs, bool kAligned>
+// kQkvAlign: 2 = 8-byte aligned (64-bit ld_u32x2_stream), 1 = 4-byte aligned (32-bit ld_u32_stream),
+//            0 = 2-byte aligned (16-bit ld_u16_l2).
+template <int kPairs, int kQkvAlign>
 __device__ __forceinline__ RawVec<kPairs> load_qkv_raw(const uint8_t* addr) {
   RawVec<kPairs> r;
-  if constexpr (kAligned) {
+  if constexpr (kQkvAlign == 2) {
     if constexpr (kPairs == 2) {
       const uint2 v = ld_u32x2_stream(addr);
       r.w[0] = v.x;
       r.w[1] = v.y;
     } else {
       r.w[0] = ld_u32_stream(addr);
+    }
+  } else if constexpr (kQkvAlign == 1) {
+#pragma unroll
+    for (int k = 0; k < kPairs; ++k) {
+      r.w[k] = ld_u32_stream(addr + k * 4);
     }
   } else {
 #pragma unroll
@@ -294,11 +301,11 @@ __device__ __forceinline__ RawVec<kPairs> load_qkv_raw(const uint8_t* addr) {
   return r;
 }
 
-template <int kPairs, bool kAligned>
+template <int kPairs, int kQkvAlign>
 __device__ __forceinline__ RawVec<kPairs> load_qkv_raw_lt(
     const uint8_t* addr, int32_t idx, int32_t bound) {
   if (idx < bound) {
-    return load_qkv_raw<kPairs, kAligned>(addr);
+    return load_qkv_raw<kPairs, kQkvAlign>(addr);
   }
   return zero_raw<kPairs>();
 }
@@ -553,7 +560,7 @@ struct Conv1dParams {
 // Unified High-Throughput 1-Warp/CTA 64-Register Causal Conv1D Kernel
 // ---------------------------------------------------------------------------
 
-template <int kPairs, bool kApplySilu, bool kQkvAligned>
+template <int kPairs, bool kApplySilu, bool kHasBias, int kQkvAlign>
 __global__ void __launch_bounds__(32, 32)
     kda_causal_conv1d_prefill_kernel(const __grid_constant__ Conv1dParams p) {
   constexpr int kElems = kPairs * 2;
@@ -624,7 +631,7 @@ __global__ void __launch_bounds__(32, 32)
     const uint8_t* xp = x_seq + int64_t(row0) * p.s_qkv_bytes;
 #pragma unroll
     for (int i = 0; i < kPrefetch; ++i) {
-      q_buf[i] = load_qkv_raw_lt<kPairs, kQkvAligned>(xp, i, n_rows);
+      q_buf[i] = load_qkv_raw_lt<kPairs, kQkvAlign>(xp, i, n_rows);
       xp += p.s_qkv_bytes;
     }
 
@@ -635,11 +642,11 @@ __global__ void __launch_bounds__(32, 32)
     const bool cs_vec_sd = (p.cs_vec_sd != 0);
     if (chunk > 0) {
       h0 = unpack_raw<kPairs>(
-          load_qkv_raw<kPairs, kQkvAligned>(x_seq + int64_t(row0 - 3) * p.s_qkv_bytes));
+          load_qkv_raw<kPairs, kQkvAlign>(x_seq + int64_t(row0 - 3) * p.s_qkv_bytes));
       h1 = unpack_raw<kPairs>(
-          load_qkv_raw<kPairs, kQkvAligned>(x_seq + int64_t(row0 - 2) * p.s_qkv_bytes));
+          load_qkv_raw<kPairs, kQkvAlign>(x_seq + int64_t(row0 - 2) * p.s_qkv_bytes));
       h2 = unpack_raw<kPairs>(
-          load_qkv_raw<kPairs, kQkvAligned>(x_seq + int64_t(row0 - 1) * p.s_qkv_bytes));
+          load_qkv_raw<kPairs, kQkvAlign>(x_seq + int64_t(row0 - 1) * p.s_qkv_bytes));
     } else if (in_slot > 0 && has_init_flag != 0u) {
       const uint8_t* cs_in =
           p.conv_state + int64_t(in_slot) * p.s_slot_bytes + int64_t(my_col) * p.s_dim_bytes;
@@ -661,7 +668,7 @@ __global__ void __launch_bounds__(32, 32)
     }
 
     FpVec<kPairs> b_vec = zero_fp<kPairs>();
-    if (p.bias != nullptr) {
+    if constexpr (kHasBias) {
       const float* bp = p.bias + my_col;
       if constexpr (kPairs == 2) {
         const float4 ba = ld_f32x4_nc(bp);
@@ -672,7 +679,7 @@ __global__ void __launch_bounds__(32, 32)
       }
     }
 
-    // Unified 8-row ring-buffer token loop (zero spills, 64 regs = 32 warps/SM).
+    // Unified 8-row ring-buffer token loop (zero spills, <=64 regs = 32 warps/SM).
     const int32_t num_sub = (n_rows + kPrefetch - 1) >> 3;
     int32_t r_off = 0;
 #pragma unroll 1
@@ -681,13 +688,18 @@ __global__ void __launch_bounds__(32, 32)
       for (int i = 0; i < kPrefetch; ++i) {
         const int32_t ri = r_off + i;
         const FpVec<kPairs> cur = unpack_raw<kPairs>(q_buf[i]);
-        q_buf[i] = load_qkv_raw_lt<kPairs, kQkvAligned>(xp, ri + kPrefetch, n_rows);
+        q_buf[i] = load_qkv_raw_lt<kPairs, kQkvAlign>(xp, ri + kPrefetch, n_rows);
         xp += p.s_qkv_bytes;
 
         RawVec<kPairs> ow;
 #pragma unroll
         for (int k = 0; k < kPairs; ++k) {
-          float2 acc = fma_f32x2(h0.p[k], w0.p[k], b_vec.p[k]);
+          float2 acc;
+          if constexpr (kHasBias) {
+            acc = fma_f32x2(h0.p[k], w0.p[k], b_vec.p[k]);
+          } else {
+            acc = mul_f32x2(h0.p[k], w0.p[k]);
+          }
           acc = fma_f32x2(h1.p[k], w1.p[k], acc);
           acc = fma_f32x2(h2.p[k], w2.p[k], acc);
           acc = fma_f32x2(cur.p[k], w3.p[k], acc);
@@ -751,17 +763,17 @@ __global__ void __launch_bounds__(32, 32)
           auto write_bf16_taps = [&](int32_t dst_slot, int32_t end_off) {
             RawVec<kPairs> n0, n1, n2;
             if (end_off >= 3) {
-              n0 = load_qkv_raw<kPairs, kQkvAligned>(x_seq_e + int64_t(end_off - 3) * p.s_qkv_bytes);
-              n1 = load_qkv_raw<kPairs, kQkvAligned>(x_seq_e + int64_t(end_off - 2) * p.s_qkv_bytes);
-              n2 = load_qkv_raw<kPairs, kQkvAligned>(x_seq_e + int64_t(end_off - 1) * p.s_qkv_bytes);
+              n0 = load_qkv_raw<kPairs, kQkvAlign>(x_seq_e + int64_t(end_off - 3) * p.s_qkv_bytes);
+              n1 = load_qkv_raw<kPairs, kQkvAlign>(x_seq_e + int64_t(end_off - 2) * p.s_qkv_bytes);
+              n2 = load_qkv_raw<kPairs, kQkvAlign>(x_seq_e + int64_t(end_off - 1) * p.s_qkv_bytes);
             } else if (end_off == 1) {
               n0 = it1;
               n1 = it2;
-              n2 = load_qkv_raw<kPairs, kQkvAligned>(x_seq_e);
+              n2 = load_qkv_raw<kPairs, kQkvAlign>(x_seq_e);
             } else {
               n0 = it2;
-              n1 = load_qkv_raw<kPairs, kQkvAligned>(x_seq_e);
-              n2 = load_qkv_raw<kPairs, kQkvAligned>(x_seq_e + p.s_qkv_bytes);
+              n1 = load_qkv_raw<kPairs, kQkvAlign>(x_seq_e);
+              n2 = load_qkv_raw<kPairs, kQkvAlign>(x_seq_e + p.s_qkv_bytes);
             }
             store_state_3taps_bf16<kPairs>(
                 cs_col_base + int64_t(dst_slot) * p.s_slot_bytes,
@@ -794,19 +806,19 @@ __global__ void __launch_bounds__(32, 32)
             FpVec<kPairs> p0, p1, p2;
             if (end_off >= 3) {
               p0 = unpack_raw<kPairs>(
-                  load_qkv_raw<kPairs, kQkvAligned>(x_seq_e + int64_t(end_off - 3) * p.s_qkv_bytes));
+                  load_qkv_raw<kPairs, kQkvAlign>(x_seq_e + int64_t(end_off - 3) * p.s_qkv_bytes));
               p1 = unpack_raw<kPairs>(
-                  load_qkv_raw<kPairs, kQkvAligned>(x_seq_e + int64_t(end_off - 2) * p.s_qkv_bytes));
+                  load_qkv_raw<kPairs, kQkvAlign>(x_seq_e + int64_t(end_off - 2) * p.s_qkv_bytes));
               p2 = unpack_raw<kPairs>(
-                  load_qkv_raw<kPairs, kQkvAligned>(x_seq_e + int64_t(end_off - 1) * p.s_qkv_bytes));
+                  load_qkv_raw<kPairs, kQkvAlign>(x_seq_e + int64_t(end_off - 1) * p.s_qkv_bytes));
             } else if (end_off == 1) {
               p0 = fp1;
               p1 = fp2;
-              p2 = unpack_raw<kPairs>(load_qkv_raw<kPairs, kQkvAligned>(x_seq_e));
+              p2 = unpack_raw<kPairs>(load_qkv_raw<kPairs, kQkvAlign>(x_seq_e));
             } else {
               p0 = fp2;
-              p1 = unpack_raw<kPairs>(load_qkv_raw<kPairs, kQkvAligned>(x_seq_e));
-              p2 = unpack_raw<kPairs>(load_qkv_raw<kPairs, kQkvAligned>(x_seq_e + p.s_qkv_bytes));
+              p1 = unpack_raw<kPairs>(load_qkv_raw<kPairs, kQkvAlign>(x_seq_e));
+              p2 = unpack_raw<kPairs>(load_qkv_raw<kPairs, kQkvAlign>(x_seq_e + p.s_qkv_bytes));
             }
             store_state_3taps_fp32<kPairs>(
                 cs_col_base + int64_t(dst_slot) * p.s_slot_bytes,
@@ -848,12 +860,13 @@ inline bool is_u8_or_bool(const tvm::ffi::TensorView& t) {
   return (dt.code == kDLUInt || dt.code == kDLBool) && dt.bits == 8 && dt.lanes == 1;
 }
 
-template <int kPairs, bool kQkvAligned>
+template <int kPairs, int kQkvAlign, bool kAllowBias = true>
 inline void launch_dispatch_silu(
     const Conv1dParams& p,
     uint32_t grid_x,
     cudaStream_t stream,
-    bool apply_silu) {
+    bool apply_silu,
+    bool has_bias) {
   cudaLaunchAttribute pdl_attr{};
   pdl_attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
   pdl_attr.val.programmaticStreamSerializationAllowed = 1;
@@ -867,11 +880,25 @@ inline void launch_dispatch_silu(
   cfg.numAttrs = kUsePdl ? 1u : 0u;
 
   if (apply_silu) {
+    if constexpr (kAllowBias) {
+      if (has_bias) {
+        TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(
+            &cfg, kda_causal_conv1d_prefill_kernel<kPairs, true, true, kQkvAlign>, p));
+        return;
+      }
+    }
     TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(
-        &cfg, kda_causal_conv1d_prefill_kernel<kPairs, true, kQkvAligned>, p));
+        &cfg, kda_causal_conv1d_prefill_kernel<kPairs, true, false, kQkvAlign>, p));
   } else {
+    if constexpr (kAllowBias) {
+      if (has_bias) {
+        TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(
+            &cfg, kda_causal_conv1d_prefill_kernel<kPairs, false, true, kQkvAlign>, p));
+        return;
+      }
+    }
     TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(
-        &cfg, kda_causal_conv1d_prefill_kernel<kPairs, false, kQkvAligned>, p));
+        &cfg, kda_causal_conv1d_prefill_kernel<kPairs, false, false, kQkvAlign>, p));
   }
 }
 
@@ -948,7 +975,10 @@ void RunKdaCausalConv1dPrefill(
   //   - Tiny T (<= 256, small batch): BLOCK_N=64 + CHUNK=8 maximizes SM spread.
   //   - Medium T (257..8192): BLOCK_N=128 + CHUNK=16 (T<=1024) or CHUNK=32 (1-2 exact waves).
   //   - Long T (> 8192): BLOCK_N=128 + CHUNK=16 keeps active working set <= 40 MB (L2/TLB hit -> 6.7 TB/s).
-  const bool use_n128 = ((d_proj & 127) == 0) && qkv_align8 && (T > 256 || num_seqs > 8);
+  const bool silu = (apply_silu != 0);
+  const bool bias_flag = (has_bias != 0);
+  const bool use_n128 =
+      ((d_proj & 127) == 0) && (qkv_align8 || (qkv_align4 && !bias_flag)) && (T > 256 || num_seqs > 8);
   const int32_t block_n = use_n128 ? 128 : 64;
   const int32_t num_col_blocks = dim / block_n;
 
@@ -1004,14 +1034,17 @@ void RunKdaCausalConv1dPrefill(
   params.use_has_init = use_has_init;
   params.has_ckpts = has_ckpts;
 
-  const bool silu = (apply_silu != 0);
-
   if (use_n128) {
-    launch_dispatch_silu<2, true>(params, total_work, stream, silu);
+    if (qkv_align8) {
+      launch_dispatch_silu<2, 2>(params, total_work, stream, silu, bias_flag);
+    } else {
+      // use_n128 with !qkv_align8 implies qkv_align4 && !bias_flag (0-spill 64-reg path).
+      launch_dispatch_silu<2, 1, false>(params, total_work, stream, silu, false);
+    }
   } else if (qkv_align4) {
-    launch_dispatch_silu<1, true>(params, total_work, stream, silu);
+    launch_dispatch_silu<1, 1>(params, total_work, stream, silu, bias_flag);
   } else {
-    launch_dispatch_silu<1, false>(params, total_work, stream, silu);
+    launch_dispatch_silu<1, 0>(params, total_work, stream, silu, bias_flag);
   }
 }
 
