@@ -42,6 +42,15 @@ _STATE_DTYPE_KEYS: dict[torch.dtype, StaticKey] = {
     torch.bfloat16: canonicalize_key(state_dtype="bf16"),
 }
 
+_STATE_DTYPE_MXFP8_KEYS: dict[torch.dtype, StaticKey] = {
+    torch.float32: canonicalize_key(state_dtype="fp32", out_dtype="mxfp8"),
+    torch.bfloat16: canonicalize_key(state_dtype="bf16", out_dtype="mxfp8"),
+}
+
+_MXFP8_SF_DTYPES: tuple[torch.dtype, ...] = (
+    (torch.uint8, torch.float8_e8m0fnu) if hasattr(torch, "float8_e8m0fnu") else (torch.uint8,)
+)
+
 _CONV_STATE_DTYPE_KEYS: dict[torch.dtype, StaticKey] = {
     torch.bfloat16: canonicalize_key(conv_state_dtype="bf16"),
     torch.float32: canonicalize_key(conv_state_dtype="fp32"),
@@ -365,6 +374,102 @@ def _check_gate_inputs(
         raise ValueError(f"{op_name}: f_b_weight must be contiguous bfloat16 ({d_proj}, 128)")
     _check_align16(op_name, "f_b_weight", f_b_weight)
     return f_a, f_b_weight, 1
+
+
+def _prepare_kda_mxfp8_outputs(
+    op_name: str,
+    rows: int,
+    num_heads: int,
+    swizzled: bool,
+    dev: torch.device,
+    out_q: Optional[torch.Tensor],
+    out_sf: Optional[torch.Tensor],
+    inputs: Sequence[torch.Tensor],
+    *,
+    zero_init_unreferenced: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Validate/allocate contiguous OCP MXFP8 `(out_q, out_sf)` outputs and zero-copy uint8 views."""
+    if not isinstance(swizzled, bool):
+        raise ValueError(f"{op_name}: swizzled must be a bool, got {type(swizzled).__name__}")
+
+    d_proj = num_heads * _KDA_HEAD_DIM
+    num_groups = num_heads * 4
+    padded_rows = ((rows + 127) // 128) * 128
+
+    if out_q is None:
+        if zero_init_unreferenced:
+            out_q_buf = torch.zeros((rows, d_proj), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+        else:
+            out_q_buf = torch.empty((rows, d_proj), dtype=torch.float8_e4m3fn, device=dev)
+    else:
+        if (
+            not isinstance(out_q, torch.Tensor)
+            or not out_q.is_cuda
+            or out_q.device != dev
+            or out_q.dtype != torch.float8_e4m3fn
+            or not out_q.is_contiguous()
+            or out_q.shape != (rows, d_proj)
+        ):
+            raise ValueError(
+                f"{op_name}: out_q must be contiguous CUDA float8_e4m3fn ({rows}, {d_proj}) on {dev}, "
+                f"got shape={getattr(out_q, 'shape', None)}, dtype={getattr(out_q, 'dtype', None)}"
+            )
+        out_q_buf = out_q
+
+    if swizzled:
+        expected_numel = padded_rows * num_groups
+        if out_sf is None:
+            if zero_init_unreferenced:
+                out_sf_buf = torch.zeros((padded_rows, num_groups), dtype=torch.uint8, device=dev)
+            else:
+                out_sf_buf = torch.empty((padded_rows, num_groups), dtype=torch.uint8, device=dev)
+        else:
+            if (
+                not isinstance(out_sf, torch.Tensor)
+                or not out_sf.is_cuda
+                or out_sf.device != dev
+                or out_sf.dtype not in _MXFP8_SF_DTYPES
+                or not out_sf.is_contiguous()
+                or tuple(out_sf.shape) not in ((padded_rows, num_groups), (expected_numel,))
+            ):
+                raise ValueError(
+                    f"{op_name} (swizzled=True): out_sf must be contiguous CUDA uint8/float8_e8m0fnu on {dev} "
+                    f"of shape ({padded_rows}, {num_groups}) or ({expected_numel},), "
+                    f"got shape={getattr(out_sf, 'shape', None)}, dtype={getattr(out_sf, 'dtype', None)}"
+                )
+            out_sf_buf = out_sf
+        out_sf_arg = out_sf_buf.view(torch.uint8).view(-1)
+    else:
+        if out_sf is None:
+            if zero_init_unreferenced:
+                out_sf_buf = torch.zeros((rows, num_groups), dtype=torch.uint8, device=dev)
+            else:
+                out_sf_buf = torch.empty((rows, num_groups), dtype=torch.uint8, device=dev)
+        else:
+            if (
+                not isinstance(out_sf, torch.Tensor)
+                or not out_sf.is_cuda
+                or out_sf.device != dev
+                or out_sf.dtype not in _MXFP8_SF_DTYPES
+                or not out_sf.is_contiguous()
+                or out_sf.shape != (rows, num_groups)
+            ):
+                raise ValueError(
+                    f"{op_name} (swizzled=False): out_sf must be contiguous CUDA uint8/float8_e8m0fnu on {dev} "
+                    f"of shape ({rows}, {num_groups}), "
+                    f"got shape={getattr(out_sf, 'shape', None)}, dtype={getattr(out_sf, 'dtype', None)}"
+                )
+            out_sf_buf = out_sf
+        out_sf_arg = out_sf_buf.view(torch.uint8).view(rows, num_groups)
+
+    if rows > 0:
+        _check_align16(op_name, "out_q", out_q_buf)
+        if swizzled:
+            _check_align16(op_name, "out_sf", out_sf_buf)
+
+    _check_non_overlapping(op_name, [out_q_buf, out_sf_buf], inputs)
+    out_q_arg = out_q_buf.view(torch.uint8).view(rows, d_proj)
+    return out_q_buf, out_sf_buf, out_q_arg, out_sf_arg
 
 
 # ---------------------------------------------------------------------------
@@ -726,9 +831,20 @@ def kda_fused_decode(
     norm_eps: float = 1e-5,
     conv_layout: str = "SD",
     out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """1-token fully fused KDA decode (`[f_b_proj] + conv1d + gate + L2Norm + step + o_norm`)."""
+    out_mxfp8: bool = False,
+    swizzled: bool = True,
+    out_q: Optional[torch.Tensor] = None,
+    out_sf: Optional[torch.Tensor] = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """1-token fully fused KDA decode (`[f_b_proj] + conv1d + gate + L2Norm + step + o_norm [+ MXFP8]`)."""
     op = "kda_fused_decode"
+    if not isinstance(out_mxfp8, bool):
+        raise ValueError(f"{op}: out_mxfp8 must be a bool, got {type(out_mxfp8).__name__}")
+    if not out_mxfp8:
+        if out_q is not None or out_sf is not None:
+            raise ValueError(f"{op}: out_q and out_sf require out_mxfp8=True")
+    elif out is not None:
+        raise ValueError(f"{op}: out must be None when out_mxfp8=True; use out_q/out_sf")
     if qkv.ndim != 2 or qkv.dtype != torch.bfloat16 or qkv.stride(1) != 1:
         raise ValueError(
             f"{op}: qkv must be 2D bfloat16 with stride(1)==1, "
@@ -781,6 +897,58 @@ def kda_fused_decode(
     use_lb, lb_val = _check_lower_bound(op, lower_bound)
     sc = (_KDA_HEAD_DIM ** -0.5) if scale is None else _check_f32_scalar(op, "scale", scale)
     eps = _check_f32_scalar(op, "norm_eps", norm_eps, positive=True)
+
+    if out_mxfp8:
+        inps = [
+            qkv,
+            raw_g_or_fa,
+            raw_beta,
+            o_gate,
+            w,
+            a_log,
+            dt_bias,
+            norm_weight,
+            conv_state,
+            ssm_state,
+            in_idx,
+            out_state_indices,
+        ]
+        if fuse_fb != 0:
+            inps.append(fb_w_arg)
+        if use_has_init != 0:
+            inps.append(has_init_arg)
+        out_q_buf, out_sf_buf, out_q_arg, out_sf_arg = _prepare_kda_mxfp8_outputs(
+            op, b_size, num_heads, swizzled, dev, out_q, out_sf, inps
+        )
+        fn = _get_fn(op, _STATE_DTYPE_MXFP8_KEYS[ssm_state.dtype], dev)
+        if b_size == 0:
+            return out_q_buf, out_sf_buf
+        fn(
+            qkv,
+            raw_g_or_fa,
+            fb_w_arg,
+            raw_beta,
+            o_gate,
+            w,
+            a_log,
+            dt_bias,
+            norm_weight,
+            cs_view,
+            ssm_state,
+            in_idx,
+            out_state_indices,
+            has_init_arg,
+            out_q_arg,
+            out_sf_arg,
+            sc,
+            lb_val,
+            eps,
+            use_lb,
+            fuse_fb,
+            use_has_init,
+            1 if swizzled else 0,
+        )
+        return out_q_buf, out_sf_buf
 
     if out is None:
         out_t = torch.empty((b_size, num_heads, _KDA_HEAD_DIM), dtype=torch.bfloat16, device=dev)
@@ -850,12 +1018,17 @@ def kda_recoverssm_verify(
     norm_eps: float = 1e-5,
     conv_layout: str = "SD",
     out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+    out_mxfp8: bool = False,
+    swizzled: bool = True,
+    out_q: Optional[torch.Tensor] = None,
+    out_sf: Optional[torch.Tensor] = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """RecoverSSM speculative verify (Standard & Deferred Fused modes, `1 <= Q <= 8`).
 
     Fuses `[optional f_b_proj] + conv1d + SiLU + conv_state roll + [optional deferred fold
     when pending_accepted is given] + Q-token speculative probe & triangular solve +
-    correction/key_gate cache recording + [optional sigmoid-gated RMSNorm]`.
+    correction/key_gate cache recording + [optional sigmoid-gated RMSNorm] + [optional direct
+    OCP MXFP8 E4M3FN + UE8M0 SWIZZLE_32_4_4/linear output when out_mxfp8=True]`.
 
     Deferred JIT Commit (`pending_accepted`, optional 1D contiguous `int32` with length
     `> max(record_rows)` over active requests):
@@ -881,6 +1054,13 @@ def kda_recoverssm_verify(
     Requires `conv_state` length `>= max_Q + 2` (where `max_Q = correction_cache.size(2)`).
     """
     op = "kda_recoverssm_verify"
+    if not isinstance(out_mxfp8, bool):
+        raise ValueError(f"{op}: out_mxfp8 must be a bool, got {type(out_mxfp8).__name__}")
+    if not out_mxfp8:
+        if out_q is not None or out_sf is not None:
+            raise ValueError(f"{op}: out_q and out_sf require out_mxfp8=True")
+    elif out is not None:
+        raise ValueError(f"{op}: out must be None when out_mxfp8=True; use out_q/out_sf")
     if qkv.ndim != 2 or qkv.dtype != torch.bfloat16 or qkv.stride(1) != 1:
         raise ValueError(
             f"{op}: qkv must be 2D bfloat16 with stride(1)==1, "
@@ -1027,6 +1207,80 @@ def kda_recoverssm_verify(
     use_lb, lb_val = _check_lower_bound(op, lower_bound)
     sc = (_KDA_HEAD_DIM ** -0.5) if scale is None else _check_f32_scalar(op, "scale", scale)
     eps = _check_f32_scalar(op, "norm_eps", norm_eps, positive=True)
+
+    if out_mxfp8:
+        inps = [
+            qkv,
+            raw_g_or_fa,
+            raw_beta,
+            w,
+            a_log,
+            dt_bias,
+            conv_state,
+            ssm_state,
+            state_indices,
+            qsl,
+            record_rows,
+            correction_cache,
+            key_gate_cache,
+        ]
+        if fuse_fb != 0:
+            inps.append(fb_w_arg)
+        if o_gate is not None:
+            inps.append(o_gate)
+        if norm_weight is not None:
+            inps.append(norm_weight)
+        if pending_accepted is not None:
+            inps.append(pending_accepted)
+        if token_indx is not None:
+            inps.append(token_indx)
+        zero_unreferenced = token_indx is not None and token_indx.size(0) < t_total
+        out_q_buf, out_sf_buf, out_q_arg, out_sf_arg = _prepare_kda_mxfp8_outputs(
+            op,
+            t_total,
+            num_heads,
+            swizzled,
+            dev,
+            out_q,
+            out_sf,
+            inps,
+            zero_init_unreferenced=zero_unreferenced,
+        )
+        fn = _get_fn(op, _STATE_DTYPE_MXFP8_KEYS[ssm_state.dtype], dev)
+        if t_total == 0:
+            return out_q_buf, out_sf_buf
+        fn(
+            qkv,
+            raw_g_or_fa,
+            fb_w_arg,
+            raw_beta,
+            og_arg,
+            w,
+            a_log,
+            dt_bias,
+            nw_arg,
+            cs_view,
+            ssm_state,
+            state_indices,
+            qsl,
+            record_rows,
+            pend_arg,
+            correction_cache,
+            key_gate_cache,
+            tok_idx_arg,
+            out_q_arg,
+            out_sf_arg,
+            sc,
+            lb_val,
+            eps,
+            use_lb,
+            fuse_fb,
+            fuse_onorm,
+            use_deferred,
+            has_token_indx,
+            1 if swizzled else 0,
+        )
+        return out_q_buf, out_sf_buf
 
     if out is None:
         if token_indx is not None and token_indx.size(0) < t_total:

@@ -42,6 +42,10 @@
 #error "LAOYAO_KDA_STATE_BF16 must be defined (0 for fp32, 1 for bf16)"
 #endif
 
+#ifndef LAOYAO_KDA_OUT_MXFP8
+#define LAOYAO_KDA_OUT_MXFP8 0
+#endif
+
 #ifndef LAOYAO_EXPORT_SYMBOL
 #error "LAOYAO_EXPORT_SYMBOL must be defined for AOT TVM-FFI export"
 #endif
@@ -49,6 +53,7 @@
 namespace {
 
 constexpr bool kStateBf16 = (LAOYAO_KDA_STATE_BF16 != 0);
+[[maybe_unused]] constexpr bool kOutMxfp8 = (LAOYAO_KDA_OUT_MXFP8 != 0);
 constexpr uint32_t kHeadDim = 128u;
 [[maybe_unused]] constexpr float kL2NormEps = 1e-6f;
 constexpr uint32_t kMaxCachedDevices = 64u;
@@ -98,13 +103,20 @@ struct VerifyParams {
   const void* token_indx;              // [token_indx_len] int32|int64 (nullptr when unindexed)
   float* correction_cache;             // [max_reqs, H, max_Q, 128] fp32
   __nv_bfloat16* key_gate_cache;       // [max_reqs, H, max_Q, 256] bf16
+#if LAOYAO_KDA_OUT_MXFP8
+  uint8_t* out_q;                      // [T, H*128] float8_e4m3fn contiguous (16B aligned)
+  uint8_t* out_sf;                     // SWIZZLE_32_4_4 [padded_T*H*4] or linear [T, H*4] uint8
+#else
   __nv_bfloat16* out;                  // [T, H*128] bf16 (row-strided)
+#endif
 
   int64_t qkv_row_stride;
   int64_t g_row_stride;
   int64_t beta_row_stride;
   int64_t ogate_row_stride;
+#if !LAOYAO_KDA_OUT_MXFP8
   int64_t out_row_stride;
+#endif
 
   int64_t conv_stride_slot;
   int64_t conv_stride_dim;
@@ -123,6 +135,10 @@ struct VerifyParams {
 
   uint32_t B;
   uint32_t H;
+#if LAOYAO_KDA_OUT_MXFP8
+  uint32_t T;
+  uint32_t swizzled;
+#endif
   uint32_t max_Q;
   uint32_t conv_state_len;
   float scale;
@@ -887,19 +903,258 @@ __device__ __forceinline__ void push_float_dsmem(
 
 #endif  // LAOYAO_SM100_SPECIFIC_ARCH
 
-// Standalone zero-fill for B == 0 indexed batches with trailing padding rows.
+#if LAOYAO_KDA_OUT_MXFP8
+// ---------------------------------------------------------------------------
+// Direct OCP MXFP8 (1x32 E4M3FN + UE8M0 RCEIL, SWIZZLE_32_4_4 / linear) Primitives
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void st_global_na_u8(void* ptr, uint32_t val) {
+  asm volatile("st.global.L1::no_allocate.u8 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_global_na_u32(void* ptr, uint32_t val) {
+  asm volatile("st.global.L1::no_allocate.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_global_na_u32x2(void* ptr, uint32_t v0, uint32_t v1) {
+  asm volatile("st.global.L1::no_allocate.v2.u32 [%0], {%1, %2};"
+               :: "l"(ptr), "r"(v0), "r"(v1)
+               : "memory");
+}
+
+__device__ __forceinline__ void st_global_na_u32x4(
+    void* ptr, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
+  asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1, %2, %3, %4};"
+               :: "l"(ptr), "r"(v0), "r"(v1), "r"(v2), "r"(v3)
+               : "memory");
+}
+
+__device__ __forceinline__ uint64_t swizzle_d128_head_offset(uint32_t row, uint32_t head, uint32_t H) {
+  const uint32_t tile_idx = (row >> 7) * H + head;
+  const uint32_t in_tile = ((row & 31u) << 4) | ((row & 96u) >> 3);
+  return (static_cast<uint64_t>(tile_idx) << 9) | static_cast<uint64_t>(in_tile);
+}
+
+__device__ __forceinline__ void store_d128_head_scale4(
+    const VerifyParams& p, uint32_t packed4, uint32_t row, uint32_t head) {
+  if (p.swizzled != 0u) {
+    st_global_na_u32(p.out_sf + swizzle_d128_head_offset(row, head, p.H), packed4);
+  } else {
+    uint8_t* sp = p.out_sf + ((static_cast<uint64_t>(row) * p.H + head) << 2);
+    if ((reinterpret_cast<uintptr_t>(p.out_sf) & 3u) == 0u) {
+      st_global_na_u32(sp, packed4);
+    } else {
+      st_global_na_u8(sp + 0, packed4 & 0xffu);
+      st_global_na_u8(sp + 1, (packed4 >> 8) & 0xffu);
+      st_global_na_u8(sp + 2, (packed4 >> 16) & 0xffu);
+      st_global_na_u8(sp + 3, (packed4 >> 24) & 0xffu);
+    }
+  }
+}
+
+__device__ __forceinline__ void zero_d128_head_mxfp8(
+    const VerifyParams& p, int64_t row, uint32_t head, uint32_t tid128) {
+  if (tid128 < 8u) {
+    uint8_t* qp = p.out_q + ((row * int64_t(p.H) + int64_t(head)) << 7) + (tid128 << 4);
+    st_global_na_u32x4(qp, 0u, 0u, 0u, 0u);
+  }
+  if (tid128 == 0u) {
+    store_d128_head_scale4(p, 0u, static_cast<uint32_t>(row), head);
+  }
+}
+
+__device__ __forceinline__ void zero_swizzled_pad_head(
+    uint8_t* __restrict__ s_base,
+    uint32_t head,
+    uint32_t r0,
+    uint32_t H,
+    uint32_t rb_last,
+    uint32_t m_rem) {
+  const int64_t tile_idx = int64_t(rb_last) * int64_t(H) + int64_t(head);
+  uint8_t* dst = s_base + (tile_idx << 9) + (int64_t(r0) << 4);
+  if (r0 >= m_rem) {
+    st_global_na_u32x4(dst, 0u, 0u, 0u, 0u);
+  } else if (r0 + 32u >= m_rem) {
+    st_global_na_u32(dst + 4, 0u);
+    st_global_na_u32x2(dst + 8, 0u, 0u);
+  } else if (r0 + 64u >= m_rem) {
+    st_global_na_u32x2(dst + 8, 0u, 0u);
+  } else if (r0 + 96u >= m_rem) {
+    st_global_na_u32(dst + 12, 0u);
+  }
+}
+
+__device__ __forceinline__ void zero_swizzled_pad_grid(const VerifyParams& p, uint32_t tid) {
+  if (p.swizzled != 0u && (p.T & 127u) != 0u && tid < 32u) {
+    const uint32_t rb_last = p.T >> 7;
+    const uint32_t m_rem = p.T & 127u;
+    for (uint32_t h_pad = blockIdx.x; h_pad < p.H; h_pad += gridDim.x) {
+      zero_swizzled_pad_head(p.out_sf, h_pad, tid, p.H, rb_last, m_rem);
+    }
+  }
+}
+
+#if LAOYAO_SM100_SPECIFIC_ARCH
+__device__ __forceinline__ float abs_f32_nan0(float x) {
+  float r;
+  asm("{ .reg .f32 a; abs.f32 a, %1; max.f32 %0, a, 0f00000000; }" : "=f"(r) : "f"(x));
+  return r;
+}
+
+#if !LAOYAO_KDA_STATE_BF16
+__device__ __forceinline__ float max_f32(float a, float b) {
+  float r;
+  asm("max.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+#endif
+
+template <int kWidth>
+__device__ __forceinline__ float warp_reduce_amax_f32(float y) {
+  static_assert(kWidth == 16 || kWidth == 32);
+  constexpr uint32_t kMask = (kWidth == 16) ? 0x0000FFFFu : 0xFFFFFFFFu;
+  const float a = abs_f32_nan0(y);
+  uint32_t m;
+  asm("redux.sync.max.u32 %0, %1, %2;" : "=r"(m) : "r"(__float_as_uint(a)), "n"(kMask));
+  return __uint_as_float(m);
+}
+
+// Exact bit-level OCP MXFP8 UE8M0 RCEIL scale byte sf in [0, 254] & inv_scale = 2^(127 - sf)
+// via Blackwell SM100/SM103 native cvt.rp.satfinite.ue8m0x2.f32 + cvt.rn.bf16x2.ue8m0x2.
+__device__ __forceinline__ void compute_mxfp8_scale(float amax, uint32_t& sf, float& inv_scale) {
+  asm("{ .reg .f32 norm; "
+      ".reg .b16 ue2, inv_u16; "
+      ".reg .b32 bf2, inv_bits; "
+      ".reg .u32 s, inv_u32; "
+      "mul.rn.f32 norm, %2, 0f3b124925; "
+      "cvt.rp.satfinite.ue8m0x2.f32 ue2, norm, norm; "
+      "cvt.u32.u16 s, ue2; "
+      "and.b32 s, s, 0xff; "
+      "sub.u32 inv_u32, 254, s; "
+      "cvt.u16.u32 inv_u16, inv_u32; "
+      "cvt.rn.bf16x2.ue8m0x2 bf2, inv_u16; "
+      "shl.b32 inv_bits, bf2, 16; "
+      "mov.u32 %0, s; "
+      "mov.b32 %1, inv_bits; }"
+      : "=r"(sf), "=f"(inv_scale)
+      : "f"(amax));
+}
+
+// Non-FTZ FP32 scaling + native cvt.rn.satfinite.e4m3x2.f32 (low 8 bits = E4M3FN(y * inv_scale)).
+__device__ __forceinline__ uint32_t scale_cvt_e4m3x1(float y, float inv_scale) {
+  uint32_t out;
+  asm("{ .reg .f32 q; .reg .b16 h; "
+      "mul.rn.f32 q, %1, %2; "
+      "cvt.rn.satfinite.e4m3x2.f32 h, q, q; "
+      "cvt.u32.u16 %0, h; }"
+      : "=r"(out)
+      : "f"(y), "f"(inv_scale));
+  return out;
+}
+
+#if LAOYAO_KDA_STATE_BF16
+__device__ __forceinline__ void compute_mxfp8_scale_x2(
+    float amax0, float amax1, uint32_t& sf0, uint32_t& sf1, float& inv0, float& inv1) {
+  asm("{ .reg .f32 c, n0, n1; .reg .b64 a2, c2, n2; .reg .b16 ue2, inv_u16; "
+      ".reg .b32 bf2, i0, i1; .reg .u32 packed, inv_p, s0, s1; "
+      "mov.f32 c, 0f3b124925; "
+      "mov.b64 a2, {%4, %5}; "
+      "mov.b64 c2, {c, c}; "
+      "mul.rn.f32x2 n2, a2, c2; "
+      "mov.b64 {n0, n1}, n2; "
+      "cvt.rp.satfinite.ue8m0x2.f32 ue2, n1, n0; "
+      "cvt.u32.u16 packed, ue2; "
+      "sub.u32 inv_p, 0xfefe, packed; "
+      "cvt.u16.u32 inv_u16, inv_p; "
+      "cvt.rn.bf16x2.ue8m0x2 bf2, inv_u16; "
+      "and.b32 s0, packed, 0xff; "
+      "shr.u32 s1, packed, 8; "
+      "shl.b32 i0, bf2, 16; "
+      "and.b32 i1, bf2, 0xffff0000; "
+      "mov.u32 %0, s0; "
+      "mov.u32 %1, s1; "
+      "mov.b32 %2, i0; "
+      "mov.b32 %3, i1; }"
+      : "=r"(sf0), "=r"(sf1), "=f"(inv0), "=f"(inv1)
+      : "f"(amax0), "f"(amax1));
+}
+
+__device__ __forceinline__ uint32_t scale_cvt_e4m3x2_pair(float y0, float y1, float inv0, float inv1) {
+  uint32_t out;
+  asm("{ .reg .b64 y2, s2, q2; .reg .f32 q0, q1; .reg .b16 h; "
+      "mov.b64 y2, {%1, %2}; "
+      "mov.b64 s2, {%3, %4}; "
+      "mul.rn.f32x2 q2, y2, s2; "
+      "mov.b64 {q0, q1}, q2; "
+      "cvt.rn.satfinite.e4m3x2.f32 h, q1, q0; "
+      "cvt.u32.u16 %0, h; }"
+      : "=r"(out)
+      : "f"(y0), "f"(y1), "f"(inv0), "f"(inv1));
+  return out;
+}
+
+__device__ __forceinline__ uint32_t quant_store_q_only_get_sf(uint8_t* q_ptr, float y) {
+  const float amax = warp_reduce_amax_f32<32>(y);
+  uint32_t sf = 0u;
+  float inv_scale = 0.0f;
+  compute_mxfp8_scale(amax, sf, inv_scale);
+  st_global_na_u8(q_ptr, scale_cvt_e4m3x1(y, inv_scale));
+  return sf;
+}
+#endif
+
+#if !LAOYAO_KDA_STATE_BF16
+__device__ __forceinline__ void store_d128_group_scale1(
+    const VerifyParams& p, uint32_t sf_byte, uint32_t row, uint32_t head, uint32_t grp_in_head) {
+  const uint64_t off = (p.swizzled != 0u)
+      ? (swizzle_d128_head_offset(row, head, p.H) + grp_in_head)
+      : ((static_cast<uint64_t>(row) * p.H + head) << 2) + grp_in_head;
+  st_global_na_u8(p.out_sf + off, sf_byte);
+}
+
+__device__ __forceinline__ void quant_store_warp_mxfp8(
+    const VerifyParams& p, uint8_t* q_ptr, uint32_t row, uint32_t head, float y, uint32_t grp_in_head, uint32_t lane) {
+  const float amax = warp_reduce_amax_f32<32>(y);
+  uint32_t sf = 0u;
+  float inv_scale = 0.0f;
+  compute_mxfp8_scale(amax, sf, inv_scale);
+  st_global_na_u8(q_ptr, scale_cvt_e4m3x1(y, inv_scale));
+  if (lane == 0u) {
+    store_d128_group_scale1(p, sf, row, head, grp_in_head);
+  }
+}
+
+__device__ __forceinline__ void quant_store_warp_mxfp8_row(
+    const VerifyParams& p, int64_t row, uint32_t head, float y, uint32_t grp_in_head, uint32_t lane) {
+  uint8_t* q_ptr = p.out_q + ((row * int64_t(p.H) + int64_t(head)) << 7) + (grp_in_head << 5) + lane;
+  quant_store_warp_mxfp8(p, q_ptr, static_cast<uint32_t>(row), head, y, grp_in_head, lane);
+}
+#endif
+#endif  // LAOYAO_SM100_SPECIFIC_ARCH
+#endif  // LAOYAO_KDA_OUT_MXFP8
+
+// Standalone zero-fill for B == 0 indexed batches with trailing padding rows (and swizzle padding).
 __global__ void kda_verify_zero_indexed_rows_kernel(const VerifyParams p) {
   const uint32_t tid = threadIdx.x;
   const uint32_t pad_items = p.token_indx_len * p.H;
+#if !LAOYAO_KDA_OUT_MXFP8
   const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
+#endif
   for (uint32_t pi = blockIdx.x; pi < pad_items; pi += gridDim.x) {
     const uint32_t p_tok = pi / p.H;
     const uint32_t p_head = pi - p_tok * p.H;
     const int64_t p_row = (p.token_indx_is_i64 != 0u)
         ? static_cast<const int64_t*>(p.token_indx)[p_tok]
         : static_cast<int64_t>(static_cast<const int32_t*>(p.token_indx)[p_tok]);
+#if LAOYAO_KDA_OUT_MXFP8
+    zero_d128_head_mxfp8(p, p_row, p_head, tid);
+#else
     p.out[p_row * p.out_row_stride + p_head * kHeadDim + tid] = z;
+#endif
   }
+#if LAOYAO_KDA_OUT_MXFP8
+  zero_swizzled_pad_grid(p, tid);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -940,7 +1195,13 @@ struct alignas(1024) Bf16VerifySmem {
 };
 
 template <uint32_t kQ, bool kDeferred, bool kStdFast = false, bool kIndexed = false>
-__global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 : 4) : 2) kda_verify_bf16_tcgen05_kernel(
+#if LAOYAO_KDA_OUT_MXFP8
+__global__ void __launch_bounds__(
+    128, !kDeferred ? ((kStdFast && kQ <= 5u && kQ != 4u) ? 5 : ((kQ <= 6u) ? 4 : 3)) : 2)
+#else
+__global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 : 4) : 2)
+#endif
+kda_verify_bf16_tcgen05_kernel(
     const __grid_constant__ CUtensorMap tmap_state,
     const VerifyParams p) {
 #if LAOYAO_SM100_SPECIFIC_ARCH
@@ -1304,8 +1565,12 @@ __global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 
 
         float u_new[kQ];
         u_new[0] = 0.0f;
+#if LAOYAO_KDA_OUT_MXFP8
+        float (*const o_smem)[kHeadDim] = reinterpret_cast<float (*)[kHeadDim]>(smem.b_hi);
+#else
         [[maybe_unused]] __nv_bfloat16* out_p =
             p.out + int64_t(bos) * p.out_row_stride + head * kHeadDim + tid;
+#endif
         float* corr_p = p.correction_cache + int64_t(rec) * p.corr_stride_req + int64_t(head) * p.corr_stride_head + tid;
         static_for<0u, kQ>([&](auto t_c) {
           constexpr uint32_t t = decltype(t_c)::value;
@@ -1323,21 +1588,53 @@ __global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 
             o = fmaf(smem.pair_sums[b_pair_idx(kQ, t, s)], u_new[s], o);
           });
           if (t < qlen) {
+#if LAOYAO_KDA_OUT_MXFP8
+            o_smem[t][tid] = o;
+#else
             if constexpr (!kIndexed) {
               *out_p = __float2bfloat16_rn(o);
             } else {
               const int64_t o_row = static_cast<int64_t>(smem.tok_rows[t]);
               p.out[o_row * p.out_row_stride + head * kHeadDim + tid] = __float2bfloat16_rn(o);
             }
+#endif
             if (rec >= 0) *corr_p = u_new[t];
           }
+#if !LAOYAO_KDA_OUT_MXFP8
           if constexpr (!kIndexed) {
             out_p += p.out_row_stride;
           }
+#endif
           corr_p += p.corr_stride_pos;
         });
+#if LAOYAO_KDA_OUT_MXFP8
+        asm volatile("" ::: "memory");
+        uint8_t* const sf_bytes = reinterpret_cast<uint8_t*>(smem.b_lo);
+        const uint32_t qlen_u = __shfl_sync(0xFFFFFFFFu, qlen, 0);
+#pragma unroll 1
+        for (uint32_t t = 0u; t < qlen_u; ++t) {
+          const int64_t o_row = kIndexed ? static_cast<int64_t>(smem.tok_rows[t]) : (int64_t(bos) + int64_t(t));
+          uint8_t* qp = p.out_q + ((o_row * int64_t(p.H) + int64_t(head)) << 7) + tid;
+          const uint32_t sf = quant_store_q_only_get_sf(qp, o_smem[t][tid]);
+          if (lane == 0u) sf_bytes[t * 4u + warp] = static_cast<uint8_t>(sf);
+        }
+        __syncthreads();
+        if (tid < qlen_u) {
+          const uint32_t o_row =
+              kIndexed ? static_cast<uint32_t>(smem.tok_rows[tid]) : (static_cast<uint32_t>(bos) + tid);
+          const uint32_t packed4 = *reinterpret_cast<const uint32_t*>(sf_bytes + tid * 4u);
+          store_d128_head_scale4(p, packed4, o_row, head);
+        }
+#endif
       } else {
         if (slot <= 0 && qlen > 0u) {
+#if LAOYAO_KDA_OUT_MXFP8
+#pragma unroll 1
+          for (uint32_t t = 0u; t < qlen; ++t) {
+            const int64_t z_row = map_tok_row<kIndexed>(p, bos + int32_t(t));
+            zero_d128_head_mxfp8(p, z_row, head, tid);
+          }
+#else
           const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
           if constexpr (!kIndexed) {
             __nv_bfloat16* out_p = p.out + int64_t(bos) * p.out_row_stride + head * kHeadDim + tid;
@@ -1353,6 +1650,7 @@ __global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 
               p.out[z_row * p.out_row_stride + head * kHeadDim + tid] = z;
             }
           }
+#endif
         }
         __syncthreads();
         if (warp == 0u) {
@@ -1847,7 +2145,11 @@ __global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 
       tc_ld_32x32b_x16(tmem + ((warp * 32u) << 16), proj);
 
       float u_new[kQ];
+#if LAOYAO_KDA_OUT_MXFP8
+      float (*const o_smem)[kHeadDim] = reinterpret_cast<float (*)[kHeadDim]>(smem.b_hi);
+#else
       float o_val[kQ];
+#endif
       u_new[0] = 0.0f;
       static_for<0u, kQ>([&](auto t_c) {
         constexpr uint32_t t = decltype(t_c)::value;
@@ -1868,19 +2170,31 @@ __global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 
           constexpr uint32_t s = decltype(s_c)::value;
           o = fmaf(smem.pair_sums[b_pair_idx(kQ, t, s)], u_new[s], o);
         });
+#if LAOYAO_KDA_OUT_MXFP8
+        o_smem[t][tid] = o;
+#else
         o_val[t] = o;
+#endif
         if (t < qlen && rec >= 0) {
           *corr_p = u_new[t];
         }
         corr_p += p.corr_stride_pos;
       });
 
+#if LAOYAO_KDA_OUT_MXFP8
+      asm volatile("" ::: "memory");
+#endif
       if (p.fuse_onorm != 0u) {
         constexpr uint32_t kP2Q = next_pow2_u32(kQ);
         float o_sq[kP2Q];
 #pragma unroll
         for (uint32_t t = 0u; t < kP2Q; ++t) {
+#if LAOYAO_KDA_OUT_MXFP8
+          const float ov = (t < kQ) ? o_smem[t][tid] : 0.0f;
+          o_sq[t] = ov * ov;
+#else
           o_sq[t] = (t < kQ) ? (o_val[t] * o_val[t]) : 0.0f;
+#endif
         }
         float sq_tot;
         uint32_t sq_sel;
@@ -1890,6 +2204,16 @@ __global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 
         }
         __syncthreads();
         const float nw = load_norm_w(p.norm_weight, tid, p.norm_w_is_fp32);
+#if LAOYAO_KDA_OUT_MXFP8
+#pragma unroll 1
+        for (uint32_t t = 0u; t < qlen; ++t) {
+          const int64_t row = kIndexed ? static_cast<int64_t>(smem.tok_rows[t]) : (int64_t(bos) + int64_t(t));
+          const float sumsq = quad_sum_f32(smem.out_sums[t]);
+          const float rstd = fast_rsqrt(sumsq * (1.0f / 128.0f) + p.norm_eps);
+          const float og = __bfloat162float(p.o_gate[row * p.ogate_row_stride + head * kHeadDim + tid]);
+          o_smem[t][tid] = (o_smem[t][tid] * rstd * nw) * fast_sigmoid(og);
+        }
+#else
         if constexpr (!kIndexed) {
           const __nv_bfloat16* og_p = p.o_gate + int64_t(bos) * p.ogate_row_stride + head * kHeadDim + tid;
           __nv_bfloat16* out_p = p.out + int64_t(bos) * p.out_row_stride + head * kHeadDim + tid;
@@ -1918,7 +2242,29 @@ __global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 
             }
           }
         }
-      } else {
+#endif
+      }
+#if LAOYAO_KDA_OUT_MXFP8
+      {
+        uint8_t* const sf_bytes = reinterpret_cast<uint8_t*>(smem.b_lo);
+        const uint32_t qlen_u = __shfl_sync(0xFFFFFFFFu, qlen, 0);
+#pragma unroll 1
+        for (uint32_t t = 0u; t < qlen_u; ++t) {
+          const int64_t row = kIndexed ? static_cast<int64_t>(smem.tok_rows[t]) : (int64_t(bos) + int64_t(t));
+          uint8_t* qp = p.out_q + ((row * int64_t(p.H) + int64_t(head)) << 7) + tid;
+          const uint32_t sf = quant_store_q_only_get_sf(qp, o_smem[t][tid]);
+          if (lane == 0u) sf_bytes[t * 4u + warp] = static_cast<uint8_t>(sf);
+        }
+        __syncthreads();
+        if (tid < qlen_u) {
+          const uint32_t o_row =
+              kIndexed ? static_cast<uint32_t>(smem.tok_rows[tid]) : (static_cast<uint32_t>(bos) + tid);
+          const uint32_t packed4 = *reinterpret_cast<const uint32_t*>(sf_bytes + tid * 4u);
+          store_d128_head_scale4(p, packed4, o_row, head);
+        }
+      }
+#else
+      else {
         if constexpr (!kIndexed) {
           __nv_bfloat16* out_p = p.out + int64_t(bos) * p.out_row_stride + head * kHeadDim + tid;
 #pragma unroll
@@ -1938,8 +2284,16 @@ __global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 
           }
         }
       }
+#endif
     } else {
       if (slot <= 0 && qlen > 0u) {
+#if LAOYAO_KDA_OUT_MXFP8
+#pragma unroll 1
+        for (uint32_t t = 0u; t < qlen; ++t) {
+          const int64_t z_row = map_tok_row<kIndexed>(p, bos + int32_t(t));
+          zero_d128_head_mxfp8(p, z_row, head, tid);
+        }
+#else
         const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
         if constexpr (!kIndexed) {
           __nv_bfloat16* out_p = p.out + int64_t(bos) * p.out_row_stride + head * kHeadDim + tid;
@@ -1955,6 +2309,7 @@ __global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 
             p.out[z_row * p.out_row_stride + head * kHeadDim + tid] = z;
           }
         }
+#endif
       }
       __syncthreads();
       if (warp == 0u) {
@@ -1969,15 +2324,24 @@ __global__ void __launch_bounds__(128, !kDeferred ? ((kStdFast && kQ <= 6u) ? 5 
     const int32_t pad_tokens = static_cast<int32_t>(p.token_indx_len) - real_tokens;
     if (pad_tokens > 0) {
       const uint32_t pad_items = static_cast<uint32_t>(pad_tokens) * p.H;
+#if !LAOYAO_KDA_OUT_MXFP8
       const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
+#endif
       for (uint32_t pi = blockIdx.x; pi < pad_items; pi += gridDim.x) {
         const uint32_t p_tok = pi / p.H;
         const uint32_t p_head = pi - p_tok * p.H;
         const int64_t p_row = map_tok_row<true>(p, real_tokens + static_cast<int32_t>(p_tok));
+#if LAOYAO_KDA_OUT_MXFP8
+        zero_d128_head_mxfp8(p, p_row, p_head, tid);
+#else
         p.out[p_row * p.out_row_stride + p_head * kHeadDim + tid] = z;
+#endif
       }
     }
   }
+#if LAOYAO_KDA_OUT_MXFP8
+  zero_swizzled_pad_grid(p, tid);
+#endif
 
   pdl_trigger_secondary();
   tc_fence_before();
@@ -2063,6 +2427,9 @@ struct alignas(128) Bf16DsWsSmem {
       float inv_k[kQ];
       float inv_q[kQ];
       float betas[8];
+#if LAOYAO_KDA_OUT_MXFP8
+      alignas(16) uint8_t sf_bytes[2][kP2Q * 4u];
+#endif
     } epi_v;
   } scratch;
   alignas(16) float ok_sums[kDeferred ? kQ : 1u][4];                // 96 B (kQ=6, dedicated, race-free!)
@@ -3238,8 +3605,16 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
         float* corr_p =
             p.correction_cache + int64_t(rec) * p.corr_stride_req + int64_t(head) * p.corr_stride_head + tid;
         if constexpr (!kFuseOnorm) {
+#if LAOYAO_KDA_OUT_MXFP8
+          uint8_t* const out_q_col_base = p.out_q + head * kHeadDim + tid;
+          const int64_t q_row_stride = int64_t(p.H) << 7;
+          [[maybe_unused]] uint8_t* out_qp = out_q_col_base + int64_t(bos) * q_row_stride;
+          uint8_t* const sf_bytes = smem.scratch.epi_v.sf_bytes[j & 1u];
+          const uint32_t qlen_u = __shfl_sync(0xFFFFFFFFu, qlen, 0);
+#else
           __nv_bfloat16* const out_col_base = p.out + head * kHeadDim + tid;
           [[maybe_unused]] __nv_bfloat16* out_p = out_col_base + int64_t(bos) * p.out_row_stride;
+#endif
           static_for<0u, kQ>([&](auto t_c) {
             constexpr uint32_t t = decltype(t_c)::value;
             float acc = proj[t] * smem.scratch.epi_v.inv_k[t];
@@ -3256,21 +3631,42 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
               o = fmaf(smem.scratch.epi_v.pair_sums[b_pair_idx(kQ, t, s)], u_new[s], o);
             });
             if (t < qlen) {
+#if LAOYAO_KDA_OUT_MXFP8
+              uint8_t* qp = kIndexed
+                  ? (out_q_col_base + int64_t(smem.meta[mi].rows[t]) * q_row_stride)
+                  : out_qp;
+              const uint32_t sf = quant_store_q_only_get_sf(qp, o);
+              if (lane == 0u) sf_bytes[t * 4u + warp] = static_cast<uint8_t>(sf);
+#else
               if constexpr (!kIndexed) {
                 st_global_na_bf16(out_p, __float2bfloat16_rn(o));
               } else {
                 const int64_t o_row = static_cast<int64_t>(smem.meta[mi].rows[t]);
                 st_global_na_bf16(out_col_base + o_row * p.out_row_stride, __float2bfloat16_rn(o));
               }
+#endif
               if (rec >= 0) {
                 st_global_na_f32(corr_p, u_new[t]);
               }
             }
             if constexpr (!kIndexed) {
+#if LAOYAO_KDA_OUT_MXFP8
+              out_qp += q_row_stride;
+#else
               out_p += p.out_row_stride;
+#endif
             }
             corr_p += p.corr_stride_pos;
           });
+#if LAOYAO_KDA_OUT_MXFP8
+          bar_sync(1u, kConsumers);
+          if (tid < qlen_u) {
+            const uint32_t o_row =
+                kIndexed ? static_cast<uint32_t>(smem.meta[mi].rows[tid]) : (static_cast<uint32_t>(bos) + tid);
+            const uint32_t packed4 = *reinterpret_cast<const uint32_t*>(sf_bytes + tid * 4u);
+            store_d128_head_scale4(p, packed4, o_row, head);
+          }
+#endif
         } else {
           float o_val[kQ];
           static_for<0u, kQ>([&](auto t_c) {
@@ -3309,6 +3705,75 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
             smem.scratch.epi_v.out_sums[os_buf][sq_sel][warp] = sq_tot;
           }
           bar_sync(1u, kConsumers);  // Barrier #3 (compute warps only; Producer unblocked!)
+#if LAOYAO_KDA_OUT_MXFP8
+          uint8_t* const out_q_col_base = p.out_q + head * kHeadDim + tid;
+          const int64_t q_row_stride = int64_t(p.H) << 7;
+          [[maybe_unused]] uint8_t* out_qp = out_q_col_base + int64_t(bos) * q_row_stride;
+          uint8_t* const sf_bytes = smem.scratch.epi_v.sf_bytes[os_buf];
+          const uint32_t qlen_u = __shfl_sync(0xFFFFFFFFu, qlen, 0);
+          static_for<0u, (kQ + 1u) / 2u>([&](auto q_c) {
+            constexpr uint32_t qi = decltype(q_c)::value;
+            constexpr uint32_t t0 = 2u * qi;
+            constexpr uint32_t t1 = 2u * qi + 1u;
+            if (t0 < qlen_u) {
+              float og0, og1;
+              unpack_bf16x2_to_f32(og_pk[qi], og0, og1);
+              const float rstd0 = fast_rsqrt(quad_sum_f32(smem.scratch.epi_v.out_sums[os_buf][t0]) * (1.0f / 128.0f) + p.norm_eps);
+              const float y0 = (o_val[t0] * rstd0 * norm_w) * fast_sigmoid(og0);
+              if constexpr (t1 < kQ) {
+                if (t1 < qlen_u) {
+                  const float rstd1 = fast_rsqrt(quad_sum_f32(smem.scratch.epi_v.out_sums[os_buf][t1]) * (1.0f / 128.0f) + p.norm_eps);
+                  const float y1 = (o_val[t1] * rstd1 * norm_w) * fast_sigmoid(og1);
+                  const float amax0 = warp_reduce_amax_f32<32>(y0);
+                  const float amax1 = warp_reduce_amax_f32<32>(y1);
+                  uint32_t sf0, sf1;
+                  float inv0, inv1;
+                  compute_mxfp8_scale_x2(amax0, amax1, sf0, sf1, inv0, inv1);
+                  const uint32_t q2 = scale_cvt_e4m3x2_pair(y0, y1, inv0, inv1);
+                  if constexpr (!kIndexed) {
+                    st_global_na_u8(out_qp, q2);
+                    st_global_na_u8(out_qp + q_row_stride, q2 >> 8);
+                  } else {
+                    const uint32_t r0 = static_cast<uint32_t>(smem.meta[mi].rows[t0]);
+                    const uint32_t r1 = static_cast<uint32_t>(smem.meta[mi].rows[t1]);
+                    st_global_na_u8(out_q_col_base + int64_t(r0) * q_row_stride, q2);
+                    st_global_na_u8(out_q_col_base + int64_t(r1) * q_row_stride, q2 >> 8);
+                  }
+                  if (lane == 0u) {
+                    sf_bytes[t0 * 4u + warp] = static_cast<uint8_t>(sf0);
+                    sf_bytes[t1 * 4u + warp] = static_cast<uint8_t>(sf1);
+                  }
+                } else {
+                  uint8_t* qp0 = kIndexed
+                      ? (out_q_col_base + int64_t(smem.meta[mi].rows[t0]) * q_row_stride)
+                      : out_qp;
+                  const uint32_t sf0 = quant_store_q_only_get_sf(qp0, y0);
+                  if (lane == 0u) sf_bytes[t0 * 4u + warp] = static_cast<uint8_t>(sf0);
+                }
+                if constexpr (!kIndexed) {
+                  out_qp += 2 * q_row_stride;
+                }
+              } else {
+                uint8_t* qp0 = kIndexed
+                    ? (out_q_col_base + int64_t(smem.meta[mi].rows[t0]) * q_row_stride)
+                    : out_qp;
+                const uint32_t sf0 = quant_store_q_only_get_sf(qp0, y0);
+                if (lane == 0u) sf_bytes[t0 * 4u + warp] = static_cast<uint8_t>(sf0);
+                if constexpr (!kIndexed) {
+                  out_qp += q_row_stride;
+                }
+              }
+            } else if constexpr (!kIndexed) {
+              out_qp += ((t1 < kQ) ? 2 : 1) * q_row_stride;
+            }
+          });
+          bar_sync(1u, kConsumers);
+          if (tid < qlen_u) {
+            const uint32_t o_row = kIndexed ? static_cast<uint32_t>(smem.meta[mi].rows[tid]) : (static_cast<uint32_t>(bos) + tid);
+            const uint32_t packed4 = *reinterpret_cast<const uint32_t*>(sf_bytes + tid * 4u);
+            store_d128_head_scale4(p, packed4, o_row, head);
+          }
+#else
           __nv_bfloat16* const out_col_base = p.out + head * kHeadDim + tid;
           [[maybe_unused]] __nv_bfloat16* out_p = out_col_base + int64_t(bos) * p.out_row_stride;
           static_for<0u, (kQ + 1u) / 2u>([&](auto q_c) {
@@ -3350,12 +3815,21 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
               }
             }
           });
+#endif
         }
       } else {
         const int32_t m_slot = smem.meta[mi].slot;
         const uint32_t m_qlen = smem.meta[mi].qlen;
         if (m_slot <= 0 && m_qlen > 0u) {
           const uint32_t m_head = smem.meta[mi].head;
+#if LAOYAO_KDA_OUT_MXFP8
+          const int32_t m_bos = smem.meta[mi].bos;
+#pragma unroll 1
+          for (uint32_t t = 0u; t < m_qlen; ++t) {
+            const int64_t z_row = kIndexed ? static_cast<int64_t>(smem.meta[mi].rows[t]) : (int64_t(m_bos) + int64_t(t));
+            zero_d128_head_mxfp8(p, z_row, m_head, tid);
+          }
+#else
           const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
           if constexpr (!kIndexed) {
             __nv_bfloat16* out_p =
@@ -3372,6 +3846,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
               p.out[z_row * p.out_row_stride + m_head * kHeadDim + tid] = z;
             }
           }
+#endif
         }
         bar_sync(1u, kConsumers);
         if (warp == 0u && elect_one()) {
@@ -3384,15 +3859,24 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
       const int32_t pad_tokens = static_cast<int32_t>(p.token_indx_len) - real_tokens;
       if (pad_tokens > 0) {
         const uint32_t pad_items = static_cast<uint32_t>(pad_tokens) * p.H;
+#if !LAOYAO_KDA_OUT_MXFP8
         const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
+#endif
         for (uint32_t pi = blockIdx.x; pi < pad_items; pi += gridDim.x) {
           const uint32_t p_tok = pi / p.H;
           const uint32_t p_head = pi - p_tok * p.H;
           const int64_t p_row = map_tok_row<true>(p, real_tokens + static_cast<int32_t>(p_tok));
+#if LAOYAO_KDA_OUT_MXFP8
+          zero_d128_head_mxfp8(p, p_row, p_head, tid);
+#else
           p.out[p_row * p.out_row_stride + p_head * kHeadDim + tid] = z;
+#endif
         }
       }
     }
+#if LAOYAO_KDA_OUT_MXFP8
+    zero_swizzled_pad_grid(p, tid);
+#endif
     if constexpr (kDeferred) {
       if (warp == 0u && elect_one()) {
         bulk_store_wait_all();
@@ -3449,6 +3933,11 @@ struct alignas(128) Fp32SplitSmem {
   float received[kSplit][kQ];
   alignas(8) uint64_t state_full;
   alignas(8) uint64_t exchange;
+#if LAOYAO_KDA_OUT_MXFP8
+  alignas(16) float local_amax_s[kSplit == 8u ? kQ : 1u];
+  alignas(16) float peer_amax[kSplit == 8u ? kQ : 1u];
+  alignas(8) uint64_t amax_exchange;
+#endif
   alignas(16) float kp[kDeferred ? kQ : 1u][kDeferred ? kHeadDim : 1u];
   alignas(16) float u_old_s[kDeferred ? kQ : 1u][kDeferred ? kRC : 1u];
   alignas(16) float decay_n[kDeferred ? kHeadDim : 4u];
@@ -3494,22 +3983,53 @@ __global__ void __launch_bounds__(256, (kQ <= 5u) ? 2 : 1) kda_verify_fp32_split
       const int32_t real_tokens = p.query_start_loc[p.B];
       const int32_t pad_tokens = static_cast<int32_t>(p.token_indx_len) - real_tokens;
       if (pad_tokens > 0 && tid < kRC) {
+#if LAOYAO_KDA_OUT_MXFP8
+        for (int32_t p_i = static_cast<int32_t>(req); p_i < pad_tokens; p_i += static_cast<int32_t>(p.B)) {
+          const int64_t p_row = map_tok_row<true>(p, real_tokens + p_i);
+          if (tid < kRC / 16u) {
+            uint8_t* qp = p.out_q + ((p_row * int64_t(p.H) + int64_t(head)) << 7) + row0 + (tid << 4);
+            st_global_na_u32x4(qp, 0u, 0u, 0u, 0u);
+          }
+          if (rank == 0u && tid < 4u) {
+            store_d128_group_scale1(p, 0u, static_cast<uint32_t>(p_row), head, tid);
+          }
+        }
+#else
         const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
         for (int32_t p_i = static_cast<int32_t>(req); p_i < pad_tokens; p_i += static_cast<int32_t>(p.B)) {
           const int64_t p_row = map_tok_row<true>(p, real_tokens + p_i);
           p.out[p_row * p.out_row_stride + head * kHeadDim + row0 + tid] = z;
         }
+#endif
       }
     }
+#if LAOYAO_KDA_OUT_MXFP8
+    if (p.swizzled != 0u && (p.T & 127u) != 0u && rank == 0u && req == 0u && tid < 32u) {
+      zero_swizzled_pad_head(p.out_sf, head, tid, p.H, p.T >> 7, p.T & 127u);
+    }
+#endif
   };
 
   if (slot <= 0 || qlen == 0u) {
     if (slot <= 0 && qlen > 0u && tid < kRC) {
+#if LAOYAO_KDA_OUT_MXFP8
+      for (uint32_t t = 0u; t < qlen; ++t) {
+        const int64_t z_row = map_tok_row<kIndexed>(p, bos + int32_t(t));
+        if (tid < kRC / 16u) {
+          uint8_t* qp = p.out_q + ((z_row * int64_t(p.H) + int64_t(head)) << 7) + row0 + (tid << 4);
+          st_global_na_u32x4(qp, 0u, 0u, 0u, 0u);
+        }
+        if (rank == 0u && tid < 4u) {
+          store_d128_group_scale1(p, 0u, static_cast<uint32_t>(z_row), head, tid);
+        }
+      }
+#else
       const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
       for (uint32_t t = 0u; t < qlen; ++t) {
         const int64_t z_row = map_tok_row<kIndexed>(p, bos + int32_t(t));
         p.out[z_row * p.out_row_stride + head * kHeadDim + row0 + tid] = z;
       }
+#endif
     }
     zero_trailing_pad_split();
     pdl_trigger_secondary();
@@ -3526,6 +4046,12 @@ __global__ void __launch_bounds__(256, (kQ <= 5u) ? 2 : 1) kda_verify_fp32_split
       mbar_init(&smem.exchange, 1u);
       mbar_arrive_expect_tx(&smem.exchange, kSplit * kQ * sizeof(float));
     }
+#if LAOYAO_KDA_OUT_MXFP8
+    if constexpr (kSplit == 8u) {
+      mbar_init(&smem.amax_exchange, 1u);
+      mbar_arrive_expect_tx(&smem.amax_exchange, kQ * sizeof(float));
+    }
+#endif
     fence_barrier_init();
     constexpr uint32_t kTotalBytes = kRC * kHeadDim * sizeof(float);
     mbar_arrive_expect_tx(&smem.state_full, kTotalBytes);
@@ -3984,8 +4510,10 @@ __global__ void __launch_bounds__(256, (kQ <= 5u) ? 2 : 1) kda_verify_fp32_split
       us[t] = (smem.shared_v[t][g_row] - tot) * smem.shared_beta[t];
     });
     float* corr_p = p.correction_cache + int64_t(rec) * p.corr_stride_req + int64_t(head) * p.corr_stride_head + g_row;
+#if !LAOYAO_KDA_OUT_MXFP8
     [[maybe_unused]] __nv_bfloat16* out_p =
         p.out + int64_t(bos) * p.out_row_stride + head * kHeadDim + g_row;
+#endif
     static_for<0u, kQ>([&](auto t_c) {
       constexpr uint32_t t = decltype(t_c)::value;
       float o = smem.dots[tid][kQ + t];
@@ -3996,6 +4524,9 @@ __global__ void __launch_bounds__(256, (kQ <= 5u) ? 2 : 1) kda_verify_fp32_split
       if (t < qlen && rec >= 0) {
         *corr_p = us[t];
       }
+#if LAOYAO_KDA_OUT_MXFP8
+      smem.shared_o[t][tid] = o;
+#else
       if (p.fuse_onorm != 0u) {
         smem.shared_o[t][tid] = o;
       } else if (t < qlen) {
@@ -4006,10 +4537,11 @@ __global__ void __launch_bounds__(256, (kQ <= 5u) ? 2 : 1) kda_verify_fp32_split
           p.out[o_row * p.out_row_stride + head * kHeadDim + g_row] = __float2bfloat16_rn(o);
         }
       }
-      corr_p += p.corr_stride_pos;
       if constexpr (!kIndexed) {
         out_p += p.out_row_stride;
       }
+#endif
+      corr_p += p.corr_stride_pos;
     });
   }
 
@@ -4043,7 +4575,9 @@ __global__ void __launch_bounds__(256, (kQ <= 5u) ? 2 : 1) kda_verify_fp32_split
       const float nw = load_norm_w(p.norm_weight, g_row, p.norm_w_is_fp32);
       if constexpr (!kIndexed) {
         const __nv_bfloat16* og_p = p.o_gate + int64_t(bos) * p.ogate_row_stride + head * kHeadDim + g_row;
+#if !LAOYAO_KDA_OUT_MXFP8
         __nv_bfloat16* out_p = p.out + int64_t(bos) * p.out_row_stride + head * kHeadDim + g_row;
+#endif
 #pragma unroll
         for (uint32_t t = 0u; t < kQ; ++t) {
           if (t < qlen) {
@@ -4058,10 +4592,16 @@ __global__ void __launch_bounds__(256, (kQ <= 5u) ? 2 : 1) kda_verify_fp32_split
             const float rstd = fast_rsqrt(sumsq * (1.0f / 128.0f) + p.norm_eps);
             const float og = __bfloat162float(*og_p);
             const float y = (smem.shared_o[t][tid] * rstd * nw) * fast_sigmoid(og);
+#if LAOYAO_KDA_OUT_MXFP8
+            smem.shared_o[t][tid] = y;
+#else
             *out_p = __float2bfloat16_rn(y);
+#endif
           }
           og_p += p.ogate_row_stride;
+#if !LAOYAO_KDA_OUT_MXFP8
           out_p += p.out_row_stride;
+#endif
         }
       } else {
 #pragma unroll
@@ -4079,7 +4619,11 @@ __global__ void __launch_bounds__(256, (kQ <= 5u) ? 2 : 1) kda_verify_fp32_split
             const float rstd = fast_rsqrt(sumsq * (1.0f / 128.0f) + p.norm_eps);
             const float og = __bfloat162float(p.o_gate[row * p.ogate_row_stride + head * kHeadDim + g_row]);
             const float y = (smem.shared_o[t][tid] * rstd * nw) * fast_sigmoid(og);
+#if LAOYAO_KDA_OUT_MXFP8
+            smem.shared_o[t][tid] = y;
+#else
             p.out[row * p.out_row_stride + head * kHeadDim + g_row] = __float2bfloat16_rn(y);
+#endif
           }
         }
       }
@@ -4087,6 +4631,56 @@ __global__ void __launch_bounds__(256, (kQ <= 5u) ? 2 : 1) kda_verify_fp32_split
   } else if constexpr (kSplit > 1u) {
     cluster_wait();
   }
+
+#if LAOYAO_KDA_OUT_MXFP8
+  if constexpr (kSplit == 8u) {
+    float y_r[kQ];
+    float local_amax[kQ];
+    if (tid < 16u) {
+#pragma unroll
+      for (uint32_t t = 0u; t < kQ; ++t) {
+        y_r[t] = (t < qlen) ? smem.shared_o[t][tid] : 0.0f;
+        local_amax[t] = warp_reduce_amax_f32<16>(y_r[t]);
+        if (tid == 0u) {
+          smem.local_amax_s[t] = local_amax[t];
+        }
+      }
+    }
+    __syncthreads();
+    if (tid < kQ) {
+      push_float_dsmem(&smem.peer_amax[tid], smem.local_amax_s[tid], &smem.amax_exchange, rank ^ 1u);
+    }
+    mbar_wait_cluster(&smem.amax_exchange, 0u);
+    if (tid < 16u) {
+#pragma unroll
+      for (uint32_t t = 0u; t < kQ; ++t) {
+        if (t < qlen) {
+          const int64_t o_row = map_tok_row<kIndexed>(p, bos + int32_t(t));
+          const float amax = max_f32(local_amax[t], smem.peer_amax[t]);
+          uint32_t sf = 0u;
+          float inv_scale = 0.0f;
+          compute_mxfp8_scale(amax, sf, inv_scale);
+          uint8_t* q_ptr = p.out_q + ((o_row * int64_t(p.H) + int64_t(head)) << 7) + row0 + lane;
+          st_global_na_u8(q_ptr, scale_cvt_e4m3x1(y_r[t], inv_scale));
+          if ((rank & 1u) == 0u && tid == 0u) {
+            store_d128_group_scale1(p, sf, static_cast<uint32_t>(o_row), head, rank >> 1);
+          }
+        }
+      }
+    }
+  } else {
+    if (tid < kRC) {
+#pragma unroll
+      for (uint32_t t = 0u; t < kQ; ++t) {
+        if (t < qlen) {
+          const int64_t o_row = map_tok_row<kIndexed>(p, bos + int32_t(t));
+          const float y = smem.shared_o[t][tid];
+          quant_store_warp_mxfp8_row(p, o_row, head, y, (row0 >> 5) + warp, lane);
+        }
+      }
+    }
+  }
+#endif
 
   // 9. For kSplit > 1, rank 0 writes rolled conv_state and new key_gate_cache (ordered after cluster_wait!)
   if constexpr (kSplit > 1u) {
@@ -4199,7 +4793,7 @@ __global__ void __launch_bounds__(512, 1) kda_verify_fp32_ws_kernel(const Verify
 
   if (tid >= kGroupThreads) {
     // ================= 2 PREP WARPGROUPS (128 threads each -> STACK:0 across all kQ!) =================
-    if constexpr (kQ <= 6u && kFusedFull) {
+    if constexpr (kQ <= 6u && kFusedFull && !(kOutMxfp8 && kQ == 5u)) {
       asm volatile("setmaxnreg.dec.sync.aligned.u32 96;" ::: "memory");
     } else if constexpr (kQ > 6u && !kFusedFull) {
       asm volatile("setmaxnreg.dec.sync.aligned.u32 112;" ::: "memory");
@@ -4554,6 +5148,13 @@ __global__ void __launch_bounds__(512, 1) kda_verify_fp32_ws_kernel(const Verify
             smem.meta[blk].live = 0;
           }
           if (slot <= 0 && qlen > 0u) {
+#if LAOYAO_KDA_OUT_MXFP8
+#pragma unroll 1
+            for (uint32_t t = 0u; t < qlen; ++t) {
+              const int64_t z_row = kIndexed ? static_cast<int64_t>(smem.stage_rows[w][t]) : (int64_t(bos) + int64_t(t));
+              zero_d128_head_mxfp8(p, z_row, head, c);
+            }
+#else
             const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
             if constexpr (!kIndexed) {
               __nv_bfloat16* out_p = p.out + int64_t(bos) * p.out_row_stride + head * kHeadDim + c;
@@ -4569,6 +5170,7 @@ __global__ void __launch_bounds__(512, 1) kda_verify_fp32_ws_kernel(const Verify
                 st_global_na_bf16(&p.out[z_row * p.out_row_stride + head * kHeadDim + c], z);
               }
             }
+#endif
           }
         }
         mbar_arrive(&smem.ops_full[blk]);
@@ -4757,7 +5359,7 @@ __global__ void __launch_bounds__(512, 1) kda_verify_fp32_ws_kernel(const Verify
     }
   } else {
     // ================= SCAN GROUP (256 threads -> STACK:0 across all kQ!) =================
-    if constexpr (kQ <= 6u && kFusedFull) {
+    if constexpr (kQ <= 6u && kFusedFull && !(kOutMxfp8 && kQ == 5u)) {
       asm volatile("setmaxnreg.inc.sync.aligned.u32 160;" ::: "memory");
     } else if constexpr (kQ > 6u && !kFusedFull) {
       asm volatile("setmaxnreg.inc.sync.aligned.u32 144;" ::: "memory");
@@ -4991,8 +5593,10 @@ __global__ void __launch_bounds__(512, 1) kda_verify_fp32_ws_kernel(const Verify
             us_new[t] = (smem.v_s[blk][t][t_g] - tot) * smem.beta_s[blk][t];
           });
           float* corr_p = p.correction_cache + int64_t(rec) * p.corr_stride_req + int64_t(head) * p.corr_stride_head + t_g;
+#if !LAOYAO_KDA_OUT_MXFP8
           [[maybe_unused]] __nv_bfloat16* out_p =
               p.out + int64_t(bos) * p.out_row_stride + head * kHeadDim + t_g;
+#endif
           static_for<0u, kQ>([&](auto t_c) {
             constexpr uint32_t t = decltype(t_c)::value;
             float o = smem.dots[t_g][kQ + t];
@@ -5006,17 +5610,24 @@ __global__ void __launch_bounds__(512, 1) kda_verify_fp32_ws_kernel(const Verify
             if (kFusedFull || p.fuse_onorm != 0u) {
               smem.xv_s[blk][t][t_g] = o;
             } else if (t < qlen) {
+#if LAOYAO_KDA_OUT_MXFP8
+              const int64_t o_row = kIndexed ? static_cast<int64_t>(smem.meta[blk].rows[t]) : (int64_t(bos) + int64_t(t));
+              quant_store_warp_mxfp8_row(p, o_row, head, o, warp, lane);
+#else
               if constexpr (!kIndexed) {
                 st_global_na_bf16(out_p, __float2bfloat16_rn(o));
               } else {
                 const int64_t o_row = static_cast<int64_t>(smem.meta[blk].rows[t]);
                 st_global_na_bf16(&p.out[o_row * p.out_row_stride + head * kHeadDim + t_g], __float2bfloat16_rn(o));
               }
+#endif
             }
             corr_p += p.corr_stride_pos;
+#if !LAOYAO_KDA_OUT_MXFP8
             if constexpr (!kIndexed) {
               out_p += p.out_row_stride;
             }
+#endif
           });
         }
 
@@ -5035,6 +5646,18 @@ __global__ void __launch_bounds__(512, 1) kda_verify_fp32_ws_kernel(const Verify
             }
           }
           bar_sync(3u, kGroupThreads);
+#if LAOYAO_KDA_OUT_MXFP8
+#pragma unroll 1
+          for (uint32_t t = half_g; t < qlen; t += 2u) {
+            const int64_t o_row =
+                kIndexed ? static_cast<int64_t>(smem.meta[blk].rows[t]) : (int64_t(bos) + int64_t(t));
+            const float sumsq = quad_sum_f32(smem.out_sums[os_buf][t]);
+            const float rstd = fast_rsqrt(sumsq * (1.0f / 128.0f) + p.norm_eps);
+            const float og = __bfloat162float(smem.g_s[blk][t][c_ch]);
+            const float y = (smem.xv_s[blk][t][c_ch] * rstd * nw) * fast_sigmoid(og);
+            quant_store_warp_mxfp8_row(p, o_row, head, y, warp & 3u, lane);
+          }
+#else
           if constexpr (!kIndexed) {
             __nv_bfloat16* out_p = p.out + int64_t(bos) * p.out_row_stride + head * kHeadDim + c_ch;
 #pragma unroll
@@ -5061,6 +5684,7 @@ __global__ void __launch_bounds__(512, 1) kda_verify_fp32_ws_kernel(const Verify
               }
             }
           }
+#endif
         } else {
           bar_sync(3u, kGroupThreads);
         }
@@ -5073,16 +5697,25 @@ __global__ void __launch_bounds__(512, 1) kda_verify_fp32_ws_kernel(const Verify
         const int32_t pad_tokens = static_cast<int32_t>(p.token_indx_len) - real_tokens;
         if (pad_tokens > 0) {
           const uint32_t pad_items = static_cast<uint32_t>(pad_tokens) * p.H;
+#if !LAOYAO_KDA_OUT_MXFP8
           const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
+#endif
           for (uint32_t pi = blockIdx.x; pi < pad_items; pi += gridDim.x) {
             const uint32_t p_tok = pi / p.H;
             const uint32_t p_head = pi - p_tok * p.H;
             const int64_t p_row = map_tok_row<true>(p, real_tokens + static_cast<int32_t>(p_tok));
+#if LAOYAO_KDA_OUT_MXFP8
+            zero_d128_head_mxfp8(p, p_row, p_head, t_g);
+#else
             p.out[p_row * p.out_row_stride + p_head * kHeadDim + t_g] = z;
+#endif
           }
         }
       }
     }
+#if LAOYAO_KDA_OUT_MXFP8
+    zero_swizzled_pad_grid(p, t_g);
+#endif
   }
   pdl_trigger_secondary();
 #else
@@ -5413,6 +6046,13 @@ inline bool is_i64(const tvm::ffi::TensorView& t) {
   return dt.code == kDLInt && dt.bits == 64 && dt.lanes == 1;
 }
 
+#if LAOYAO_KDA_OUT_MXFP8
+inline bool is_u8(const tvm::ffi::TensorView& t) {
+  const DLDataType dt = t.dtype();
+  return dt.code == kDLUInt && dt.bits == 8 && dt.lanes == 1;
+}
+#endif
+
 void RunKdaRecoverSsmVerify(
     tvm::ffi::TensorView qkv,
     tvm::ffi::TensorView raw_g_or_fa,
@@ -5432,7 +6072,12 @@ void RunKdaRecoverSsmVerify(
     tvm::ffi::TensorView correction_cache,
     tvm::ffi::TensorView key_gate_cache,
     tvm::ffi::TensorView token_indx,
+#if LAOYAO_KDA_OUT_MXFP8
+    tvm::ffi::TensorView out_q,
+    tvm::ffi::TensorView out_sf,
+#else
     tvm::ffi::TensorView out,
+#endif
     double scale,
     double lower_bound,
     double norm_eps,
@@ -5440,7 +6085,11 @@ void RunKdaRecoverSsmVerify(
     int32_t fuse_fb,
     int32_t fuse_onorm,
     int32_t use_deferred,
-    int32_t has_token_indx) {
+    int32_t has_token_indx
+#if LAOYAO_KDA_OUT_MXFP8
+    , int32_t swizzled
+#endif
+    ) {
   TVM_FFI_ICHECK_EQ(qkv.device().device_type, kDLCUDA);
   const int dev_id = qkv.device().device_id;
 
@@ -5529,6 +6178,21 @@ void RunKdaRecoverSsmVerify(
   TVM_FFI_ICHECK_EQ(key_gate_cache.size(2), max_Q64);
   TVM_FFI_ICHECK_EQ(key_gate_cache.size(3), 256);
 
+#if LAOYAO_KDA_OUT_MXFP8
+  TVM_FFI_ICHECK(is_u8(out_q) && out_q.IsContiguous());
+  TVM_FFI_ICHECK_EQ(out_q.ndim(), 2);
+  TVM_FFI_ICHECK_EQ(out_q.size(0), T64);
+  TVM_FFI_ICHECK_EQ(out_q.size(1), d_proj);
+  TVM_FFI_ICHECK(is_u8(out_sf) && out_sf.IsContiguous());
+  if (swizzled != 0) {
+    const int64_t padded_T = ((T64 + 127) / 128) * 128;
+    TVM_FFI_ICHECK_EQ(out_sf.numel(), padded_T * H64 * 4);
+  } else {
+    TVM_FFI_ICHECK_EQ(out_sf.ndim(), 2);
+    TVM_FFI_ICHECK_EQ(out_sf.size(0), T64);
+    TVM_FFI_ICHECK_EQ(out_sf.size(1), H64 * 4);
+  }
+#else
   TVM_FFI_ICHECK(is_bf16(out));
   if (out.ndim() == 3) {
     TVM_FFI_ICHECK_EQ(out.size(0), T64);
@@ -5542,6 +6206,7 @@ void RunKdaRecoverSsmVerify(
     TVM_FFI_ICHECK_EQ(out.size(1), d_proj);
     TVM_FFI_ICHECK_EQ(out.stride(1), 1);
   }
+#endif
 
   TVM_FFI_ICHECK(is_bf16(raw_g_or_fa));
   if (fuse_fb != 0) {
@@ -5614,7 +6279,39 @@ void RunKdaRecoverSsmVerify(
   if (T64 == 0) {
     return;
   }
+#if LAOYAO_KDA_OUT_MXFP8
+  TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(out_q.data_ptr()) & 15u, 0u)
+      << "out_q must be 16-byte aligned";
+  if (swizzled != 0) {
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(out_sf.data_ptr()) & 15u, 0u)
+        << "swizzled out_sf must be 16-byte aligned";
+  }
+#endif
   if (B64 == 0) {
+#if LAOYAO_KDA_OUT_MXFP8
+    const bool need_idx_zero = (has_token_indx != 0 && token_indx_len > 0);
+    const bool need_swz_pad = (swizzled != 0 && (T64 & 127) != 0);
+    if (need_idx_zero || need_swz_pad) {
+      tvm::ffi::CUDADeviceGuard guard(dev_id);
+      cudaStream_t stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, dev_id));
+      const uint32_t sm_count = get_sm_count_cached(dev_id);
+      VerifyParams zp{};
+      zp.out_q = static_cast<uint8_t*>(out_q.data_ptr());
+      zp.out_sf = static_cast<uint8_t*>(out_sf.data_ptr());
+      zp.token_indx = need_idx_zero ? token_indx.data_ptr() : nullptr;
+      zp.token_indx_is_i64 = token_indx_i64 ? 1u : 0u;
+      zp.token_indx_len = need_idx_zero ? static_cast<uint32_t>(token_indx_len) : 0u;
+      zp.H = static_cast<uint32_t>(H64);
+      zp.T = static_cast<uint32_t>(T64);
+      zp.swizzled = (swizzled != 0) ? 1u : 0u;
+      const uint32_t pad_items = zp.token_indx_len * zp.H;
+      const uint32_t work = (pad_items > zp.H) ? pad_items : zp.H;
+      const uint32_t max_grid = sm_count * 4u;
+      const uint32_t grid_x = (work < max_grid) ? work : max_grid;
+      kda_verify_zero_indexed_rows_kernel<<<grid_x, 128u, 0u, stream>>>(zp);
+      TVM_FFI_CHECK_CUDA_ERROR(cudaGetLastError());
+    }
+#else
     if (has_token_indx != 0 && token_indx_len > 0) {
       tvm::ffi::CUDADeviceGuard guard(dev_id);
       cudaStream_t stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, dev_id));
@@ -5632,6 +6329,7 @@ void RunKdaRecoverSsmVerify(
       kda_verify_zero_indexed_rows_kernel<<<grid_x, 128u, 0u, stream>>>(zp);
       TVM_FFI_CHECK_CUDA_ERROR(cudaGetLastError());
     }
+#endif
     return;
   }
 
@@ -5668,13 +6366,20 @@ void RunKdaRecoverSsmVerify(
   p.token_indx = (has_token_indx != 0) ? token_indx.data_ptr() : nullptr;
   p.correction_cache = static_cast<float*>(correction_cache.data_ptr());
   p.key_gate_cache = static_cast<__nv_bfloat16*>(key_gate_cache.data_ptr());
+#if LAOYAO_KDA_OUT_MXFP8
+  p.out_q = static_cast<uint8_t*>(out_q.data_ptr());
+  p.out_sf = static_cast<uint8_t*>(out_sf.data_ptr());
+#else
   p.out = static_cast<__nv_bfloat16*>(out.data_ptr());
+#endif
 
   p.qkv_row_stride = qkv.stride(0);
   p.g_row_stride = raw_g_or_fa.stride(0);
   p.beta_row_stride = raw_beta.stride(0);
   p.ogate_row_stride = ogate_row_stride;
+#if !LAOYAO_KDA_OUT_MXFP8
   p.out_row_stride = out.stride(0);
+#endif
 
   p.conv_stride_slot = conv_stride_slot;
   p.conv_stride_dim = conv_stride_dim;
@@ -5693,6 +6398,10 @@ void RunKdaRecoverSsmVerify(
 
   p.B = static_cast<uint32_t>(B64);
   p.H = static_cast<uint32_t>(H64);
+#if LAOYAO_KDA_OUT_MXFP8
+  p.T = static_cast<uint32_t>(T64);
+  p.swizzled = (swizzled != 0) ? 1u : 0u;
+#endif
   p.max_Q = static_cast<uint32_t>(max_Q64);
   p.conv_state_len = static_cast<uint32_t>(conv_state_len);
   p.scale = static_cast<float>(scale);

@@ -44,6 +44,10 @@
 #error "LAOYAO_KDA_STATE_BF16 must be defined (0 for fp32, 1 for bf16)"
 #endif
 
+#ifndef LAOYAO_KDA_OUT_MXFP8
+#define LAOYAO_KDA_OUT_MXFP8 0
+#endif
+
 #ifndef LAOYAO_EXPORT_SYMBOL
 #error "LAOYAO_EXPORT_SYMBOL must be defined for AOT TVM-FFI export"
 #endif
@@ -51,6 +55,7 @@
 namespace {
 
 constexpr bool kStateBf16 = (LAOYAO_KDA_STATE_BF16 != 0);
+[[maybe_unused]] constexpr bool kOutMxfp8 = (LAOYAO_KDA_OUT_MXFP8 != 0);
 using StateT = std::conditional_t<kStateBf16, __nv_bfloat16, float>;
 
 constexpr uint32_t kDim = 128;
@@ -78,7 +83,12 @@ struct KdaDecodeParams {
   const int32_t* in_state_indices;
   const int32_t* out_state_indices;
   const uint8_t* has_initial_state;
+#if LAOYAO_KDA_OUT_MXFP8
+  uint8_t* out_q;
+  uint8_t* out_sf;
+#else
   __nv_bfloat16* out;
+#endif
 
   int64_t qkv_row_stride;
   int64_t g_row_stride;
@@ -86,8 +96,10 @@ struct KdaDecodeParams {
   int64_t beta_row_stride;
   int64_t og_row_stride;
   int64_t og_head_stride;
+#if !LAOYAO_KDA_OUT_MXFP8
   int64_t out_row_stride;
   int64_t out_head_stride;
+#endif
   int64_t conv_slot_stride;
   int64_t conv_ch_stride;
   int64_t conv_tap_stride;
@@ -103,6 +115,9 @@ struct KdaDecodeParams {
   uint8_t conv_is_fp32;
   uint8_t nw_is_fp32;
   uint8_t fa_aligned_16;
+#if LAOYAO_KDA_OUT_MXFP8
+  uint8_t swizzled;
+#endif
 };
 
 // ---------------------------------------------------------------------------
@@ -544,6 +559,162 @@ __device__ __forceinline__ float load_norm_weight(const KdaDecodeParams& p, uint
   return __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(p.norm_weight) + d));
 }
 
+#if LAOYAO_KDA_OUT_MXFP8
+// ---------------------------------------------------------------------------
+// Direct OCP MXFP8 (1x32 E4M3FN + UE8M0 RCEIL, SWIZZLE_32_4_4 / linear) Epilogue
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void st_global_na_u8(void* ptr, uint32_t val) {
+  asm volatile("st.global.L1::no_allocate.u8 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_global_na_u32(void* ptr, uint32_t val) {
+  asm volatile("st.global.L1::no_allocate.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_global_na_u32x2(void* ptr, uint32_t v0, uint32_t v1) {
+  asm volatile("st.global.L1::no_allocate.v2.u32 [%0], {%1, %2};"
+               :: "l"(ptr), "r"(v0), "r"(v1)
+               : "memory");
+}
+
+__device__ __forceinline__ void st_global_na_u32x4(
+    void* ptr, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
+  asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1, %2, %3, %4};"
+               :: "l"(ptr), "r"(v0), "r"(v1), "r"(v2), "r"(v3)
+               : "memory");
+}
+
+__device__ __forceinline__ float abs_f32_nan0(float x) {
+  float r;
+  asm("{ .reg .f32 a; abs.f32 a, %1; max.f32 %0, a, 0f00000000; }" : "=f"(r) : "f"(x));
+  return r;
+}
+
+__device__ __forceinline__ float warp_reduce_amax_32(float y) {
+  const float a = abs_f32_nan0(y);
+  uint32_t m;
+  asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(m) : "r"(__float_as_uint(a)));
+  return __uint_as_float(m);
+}
+
+// Exact bit-level OCP MXFP8 UE8M0 RCEIL scale byte sf in [0, 254] & inv_scale = 2^(127 - sf)
+// via Blackwell SM100/SM103 native cvt.rp.satfinite.ue8m0x2.f32 + cvt.rn.bf16x2.ue8m0x2.
+__device__ __forceinline__ void compute_mxfp8_scale(float amax, uint32_t& sf, float& inv_scale) {
+  asm("{ .reg .f32 norm; "
+      ".reg .b16 ue2, inv_u16; "
+      ".reg .b32 bf2, inv_bits; "
+      ".reg .u32 s, inv_u32; "
+      "mul.rn.f32 norm, %2, 0f3b124925; "
+      "cvt.rp.satfinite.ue8m0x2.f32 ue2, norm, norm; "
+      "cvt.u32.u16 s, ue2; "
+      "and.b32 s, s, 0xff; "
+      "sub.u32 inv_u32, 254, s; "
+      "cvt.u16.u32 inv_u16, inv_u32; "
+      "cvt.rn.bf16x2.ue8m0x2 bf2, inv_u16; "
+      "shl.b32 inv_bits, bf2, 16; "
+      "mov.u32 %0, s; "
+      "mov.b32 %1, inv_bits; }"
+      : "=r"(sf), "=f"(inv_scale)
+      : "f"(amax));
+}
+
+// Non-FTZ FP32 scaling + native cvt.rn.satfinite.e4m3x2.f32 (low 8 bits = E4M3FN(y * inv_scale)).
+__device__ __forceinline__ uint32_t scale_cvt_e4m3x1(float y, float inv_scale) {
+  uint32_t out;
+  asm("{ .reg .f32 q; .reg .b16 h; "
+      "mul.rn.f32 q, %1, %2; "
+      "cvt.rn.satfinite.e4m3x2.f32 h, q, q; "
+      "cvt.u32.u16 %0, h; }"
+      : "=r"(out)
+      : "f"(y), "f"(inv_scale));
+  return out;
+}
+
+__device__ __forceinline__ uint64_t swizzle_d128_head_offset(uint32_t row, uint32_t head, uint32_t H) {
+  const uint32_t tile_idx = (row >> 7) * H + head;
+  const uint32_t in_tile = ((row & 31u) << 4) | ((row & 96u) >> 3);
+  return (static_cast<uint64_t>(tile_idx) << 9) | static_cast<uint64_t>(in_tile);
+}
+
+__device__ __forceinline__ void store_d128_head_scale4(
+    const KdaDecodeParams& p, uint32_t packed4, uint32_t row, uint32_t head) {
+  if (p.swizzled != 0u) {
+    st_global_na_u32(p.out_sf + swizzle_d128_head_offset(row, head, p.H), packed4);
+  } else {
+    uint8_t* sp = p.out_sf + ((static_cast<uint64_t>(row) * p.H + head) << 2);
+    if ((reinterpret_cast<uintptr_t>(p.out_sf) & 3u) == 0u) {
+      st_global_na_u32(sp, packed4);
+    } else {
+      st_global_na_u8(sp + 0, packed4 & 0xffu);
+      st_global_na_u8(sp + 1, (packed4 >> 8) & 0xffu);
+      st_global_na_u8(sp + 2, (packed4 >> 16) & 0xffu);
+      st_global_na_u8(sp + 3, (packed4 >> 24) & 0xffu);
+    }
+  }
+}
+
+__device__ __forceinline__ void zero_d128_head_mxfp8(
+    const KdaDecodeParams& p, int64_t row, uint32_t head, uint32_t tid128) {
+  if (tid128 < 8u) {
+    uint8_t* qp = p.out_q + ((row * int64_t(p.H) + int64_t(head)) << 7) + (tid128 << 4);
+    st_global_na_u32x4(qp, 0u, 0u, 0u, 0u);
+  }
+  if (tid128 == 0u) {
+    store_d128_head_scale4(p, 0u, static_cast<uint32_t>(row), head);
+  }
+}
+
+__device__ __forceinline__ void zero_swizzled_pad_head(
+    uint8_t* __restrict__ s_base,
+    uint32_t head,
+    uint32_t r0,
+    uint32_t H,
+    uint32_t rb_last,
+    uint32_t m_rem) {
+  const int64_t tile_idx = int64_t(rb_last) * int64_t(H) + int64_t(head);
+  uint8_t* dst = s_base + (tile_idx << 9) + (int64_t(r0) << 4);
+  if (r0 >= m_rem) {
+    st_global_na_u32x4(dst, 0u, 0u, 0u, 0u);
+  } else if (r0 + 32u >= m_rem) {
+    st_global_na_u32(dst + 4, 0u);
+    st_global_na_u32x2(dst + 8, 0u, 0u);
+  } else if (r0 + 64u >= m_rem) {
+    st_global_na_u32x2(dst + 8, 0u, 0u);
+  } else if (r0 + 96u >= m_rem) {
+    st_global_na_u32(dst + 12, 0u);
+  }
+}
+
+__device__ __forceinline__ void maybe_zero_swizzled_pad_single_head(
+    const KdaDecodeParams& p, uint32_t head, uint32_t tid) {
+  if (p.swizzled != 0u && (p.B & 127u) != 0u && tid < 32u) {
+    zero_swizzled_pad_head(p.out_sf, head, tid, p.H, p.B >> 7, p.B & 127u);
+  }
+}
+
+template <uint32_t kBarId>
+__device__ __forceinline__ void store_head_mxfp8_128(
+    const KdaDecodeParams& p, uint8_t* s_sf4, float y, int64_t row, uint32_t head, uint32_t tid128) {
+  const uint32_t w = tid128 >> 5;
+  const uint32_t ln = tid128 & 31u;
+  const float amax = warp_reduce_amax_32(y);
+  uint32_t sf = 0u;
+  float inv_scale = 0.0f;
+  compute_mxfp8_scale(amax, sf, inv_scale);
+  uint8_t* q_ptr = p.out_q + ((row * int64_t(p.H) + int64_t(head)) << 7) + tid128;
+  st_global_na_u8(q_ptr, scale_cvt_e4m3x1(y, inv_scale));
+  if (ln == 0u) {
+    s_sf4[w] = static_cast<uint8_t>(sf);
+  }
+  named_bar_sync<kBarId, 128>();
+  if (tid128 == 0u) {
+    const uint32_t packed4 = *reinterpret_cast<const uint32_t*>(s_sf4);
+    store_d128_head_scale4(p, packed4, static_cast<uint32_t>(row), head);
+  }
+}
+#endif  // LAOYAO_KDA_OUT_MXFP8
+
 __device__ __forceinline__ void load_conv_taps(
     const KdaDecodeParams& p, int32_t in_slot, int64_t ch, bool use_init,
     float& h0, float& h1, float& h2) {
@@ -838,6 +1009,9 @@ void kda_decode_cluster_kernel(const __grid_constant__ KdaDecodeParams p) {
     alignas(16) __nv_bfloat16 s_fa[kFuseFb ? kDim : 1];
     float s_red[8];
     float s_beta;
+#if LAOYAO_KDA_OUT_MXFP8
+    alignas(4) uint8_t s_sf[4];
+#endif
     alignas(8) uint64_t out_mbar;
     alignas(8) uint64_t decay_mbar;
   };
@@ -909,7 +1083,14 @@ void kda_decode_cluster_kernel(const __grid_constant__ KdaDecodeParams p) {
   const uint8_t has_init_byte = p.use_has_init ? p.has_initial_state[b] : 1u;
   if (out_slot <= 0) {
     if (partition == 0u && tid < 128u) {
+#if LAOYAO_KDA_OUT_MXFP8
+      zero_d128_head_mxfp8(p, int64_t(b), h, tid);
+      if (b == 0u) {
+        maybe_zero_swizzled_pad_single_head(p, h, tid);
+      }
+#else
       p.out[int64_t(b) * p.out_row_stride + int64_t(h) * p.out_head_stride + tid] = __float2bfloat16(0.0f);
+#endif
     }
     if (tid == 0u) {
       pdl_launch_dependents();
@@ -1293,16 +1474,30 @@ void kda_decode_cluster_kernel(const __grid_constant__ KdaDecodeParams p) {
   }
 
   if (partition == 0u) {
+#if LAOYAO_KDA_OUT_MXFP8
+    // Commit Q/K conv_state taps before mbar_wait_cluster (already past cluster_wait):
+    // hides wait latency and frees 6 live registers before MXFP8 epilogue (0 spills!).
+    const int64_t q_ch = int64_t(h) * kDim + tid;
+    store_conv_taps(p, out_slot, q_ch, q_h1, q_h2, *reinterpret_cast<const __nv_bfloat16*>(&xq_raw));
+    store_conv_taps(p, out_slot, d_proj + q_ch, k_h1, k_h2, *reinterpret_cast<const __nv_bfloat16*>(&xk_raw));
+#endif
     mbar_wait_cluster(&sm.out_mbar, 0u);
     const float sumsq = compute_sumsq_128_nobar(sm.s_o, lane);
     const float rstd = rsqrt_fast(sumsq * (1.0f / 128.0f) + p.norm_eps);
     const float nw = p.nw_is_fp32 ? nw_f_raw : bf16_bits_to_f32(nw_bf_raw);
     const float og_sig = sigmoid_fast(bf16_bits_to_f32(og_raw));
     const float y = sm.s_o[tid] * rstd * nw * og_sig;
+#if LAOYAO_KDA_OUT_MXFP8
+    store_head_mxfp8_128<1>(p, sm.s_sf, y, int64_t(b), h, tid);
+    if (b == 0u) {
+      maybe_zero_swizzled_pad_single_head(p, h, tid);
+    }
+#else
     p.out[int64_t(b) * p.out_row_stride + int64_t(h) * p.out_head_stride + tid] = __float2bfloat16(y);
     const int64_t q_ch = int64_t(h) * kDim + tid;
     store_conv_taps(p, out_slot, q_ch, q_h1, q_h2, *reinterpret_cast<const __nv_bfloat16*>(&xq_raw));
     store_conv_taps(p, out_slot, d_proj + q_ch, k_h1, k_h2, *reinterpret_cast<const __nv_bfloat16*>(&xk_raw));
+#endif
   }
 }
 
@@ -1325,6 +1520,9 @@ struct alignas(128) Cluster2SmemT {
   alignas(16) __nv_bfloat16 s_fa[kFuseFb ? kDim : 1u];
   float s_red[8];
   float s_beta;
+#if LAOYAO_KDA_OUT_MXFP8
+  alignas(4) uint8_t s_sf[4];
+#endif
   alignas(8) uint64_t state_mbar;
   alignas(8) uint64_t out_mbar;
   alignas(8) uint64_t decay_mbar;
@@ -1410,7 +1608,14 @@ void kda_decode_cluster2_kernel(const __grid_constant__ KdaDecodeParams p) {
       }
     }
     if (partition == 0u && tid < 128u) {
+#if LAOYAO_KDA_OUT_MXFP8
+      zero_d128_head_mxfp8(p, int64_t(b), h, tid);
+      if (b == 0u) {
+        maybe_zero_swizzled_pad_single_head(p, h, tid);
+      }
+#else
       p.out[int64_t(b) * p.out_row_stride + int64_t(h) * p.out_head_stride + tid] = __float2bfloat16(0.0f);
+#endif
     }
     if (tid == 0u) {
       pdl_launch_dependents();
@@ -1732,16 +1937,30 @@ void kda_decode_cluster2_kernel(const __grid_constant__ KdaDecodeParams p) {
   }
 
   if (partition == 0u) {
+#if LAOYAO_KDA_OUT_MXFP8
+    // Commit Q/K conv_state taps before mbar_wait_cluster (already past cluster_wait):
+    // hides wait latency and frees 6 live registers before MXFP8 epilogue (0 spills!).
+    const int64_t q_ch = int64_t(h) * kDim + tid;
+    store_conv_taps(p, out_slot, q_ch, q_h1, q_h2, *reinterpret_cast<const __nv_bfloat16*>(&xq_raw));
+    store_conv_taps(p, out_slot, d_proj + q_ch, k_h1, k_h2, *reinterpret_cast<const __nv_bfloat16*>(&xk_raw));
+#endif
     mbar_wait_cluster(&sm.out_mbar, 0u);
     const float sumsq = compute_sumsq_128_nobar(sm.s_o, lane);
     const float rstd = rsqrt_fast(sumsq * (1.0f / 128.0f) + p.norm_eps);
     const float nw = p.nw_is_fp32 ? nw_f_raw : bf16_bits_to_f32(nw_bf_raw);
     const float og_sig = sigmoid_fast(bf16_bits_to_f32(og_raw));
     const float y = sm.s_o[tid] * rstd * nw * og_sig;
+#if LAOYAO_KDA_OUT_MXFP8
+    store_head_mxfp8_128<1>(p, sm.s_sf, y, int64_t(b), h, tid);
+    if (b == 0u) {
+      maybe_zero_swizzled_pad_single_head(p, h, tid);
+    }
+#else
     p.out[int64_t(b) * p.out_row_stride + int64_t(h) * p.out_head_stride + tid] = __float2bfloat16(y);
     const int64_t q_ch = int64_t(h) * kDim + tid;
     store_conv_taps(p, out_slot, q_ch, q_h1, q_h2, *reinterpret_cast<const __nv_bfloat16*>(&xq_raw));
     store_conv_taps(p, out_slot, d_proj + q_ch, k_h1, k_h2, *reinterpret_cast<const __nv_bfloat16*>(&xk_raw));
+#endif
   }
 }
 
@@ -1777,6 +1996,9 @@ void kda_decode_wide_kernel(const __grid_constant__ KdaDecodeParams p) {
     alignas(16) __nv_bfloat16 s_fa[kFuseFb ? kDim : 1];
     float s_red[8];
     float s_beta;
+#if LAOYAO_KDA_OUT_MXFP8
+    alignas(4) uint8_t s_sf[4];
+#endif
     alignas(8) uint64_t chunk_mbar[2];
   };
   __shared__ ChunkWideSmem sm;
@@ -1822,7 +2044,14 @@ void kda_decode_wide_kernel(const __grid_constant__ KdaDecodeParams p) {
   const int32_t out_slot = p.out_state_indices[b];
   if (out_slot <= 0) {
     if (tid < 128u) {
+#if LAOYAO_KDA_OUT_MXFP8
+      zero_d128_head_mxfp8(p, int64_t(b), h, tid);
+      if (b == 0u) {
+        maybe_zero_swizzled_pad_single_head(p, h, tid);
+      }
+#else
       p.out[int64_t(b) * p.out_row_stride + int64_t(h) * p.out_head_stride + tid] = __float2bfloat16(0.0f);
+#endif
     }
     if (tid == 0u) {
       pdl_launch_dependents();
@@ -2016,7 +2245,14 @@ void kda_decode_wide_kernel(const __grid_constant__ KdaDecodeParams p) {
     const float nw = p.nw_is_fp32 ? nw_f_raw : bf16_bits_to_f32(nw_bf_raw);
     const float og_sig = sigmoid_fast(bf16_bits_to_f32(og_raw));
     const float y = sm.s_o[ch] * rstd * nw * og_sig;
+#if LAOYAO_KDA_OUT_MXFP8
+    store_head_mxfp8_128<1>(p, sm.s_sf, y, int64_t(b), h, ch);
+    if (b == 0u) {
+      maybe_zero_swizzled_pad_single_head(p, h, ch);
+    }
+#else
     p.out[int64_t(b) * p.out_row_stride + int64_t(h) * p.out_head_stride + ch] = __float2bfloat16(y);
+#endif
   }
 }
 
@@ -2050,6 +2286,9 @@ struct alignas(16) WsOpsBlockT {
   alignas(16) __nv_bfloat16 fa_buf[kFuseFb ? kDim : 1];
   float prep_sums[8];
   float beta;
+#if LAOYAO_KDA_OUT_MXFP8
+  alignas(4) uint8_t s_sf[4];
+#endif
 };
 
 template <bool kFuseFb>
@@ -2281,12 +2520,25 @@ void kda_decode_ws_kernel(const __grid_constant__ KdaDecodeParams p) {
           const float rstd = rsqrt_fast(sumsq * (1.0f / 128.0f) + p.norm_eps);
           const float og_sig = sigmoid_fast(__bfloat162float(op.o_gate[tid]));
           const float y = op.o[tid] * rstd * nw * og_sig;
+#if LAOYAO_KDA_OUT_MXFP8
+          store_head_mxfp8_128<4>(p, op.s_sf, y, int64_t(b), h, tid);
+#else
           p.out[int64_t(b) * p.out_row_stride + int64_t(h) * p.out_head_stride + tid] = __float2bfloat16(y);
+#endif
         }
       }
 
       mbar_arrive(&sm.ops_done[w][oslot]);
     }
+#if LAOYAO_KDA_OUT_MXFP8
+    if (p.swizzled != 0u && (p.B & 127u) != 0u && tid < 32u) {
+      const uint32_t rb_last = p.B >> 7;
+      const uint32_t m_rem = p.B & 127u;
+      for (uint32_t h_pad = cta; h_pad < p.H; h_pad += num_ctas) {
+        zero_swizzled_pad_head(p.out_sf, h_pad, tid, p.H, rb_last, m_rem);
+      }
+    }
+#endif
   } else {
     // --- 2 Prep Warpgroups (128 threads each, alternating every item!) ---
     const uint32_t w = (tid - 256u) >> 7;
@@ -2313,7 +2565,11 @@ void kda_decode_ws_kernel(const __grid_constant__ KdaDecodeParams p) {
 
       WsOpsBlockT<kFuseFb>& op = sm.ops[w][oslot];
       if (out_slot <= 0) {
+#if LAOYAO_KDA_OUT_MXFP8
+        zero_d128_head_mxfp8(p, int64_t(b), h, pt);
+#else
         p.out[int64_t(b) * p.out_row_stride + int64_t(h) * p.out_head_stride + pt] = __float2bfloat16(0.0f);
+#endif
         mbar_arrive(&sm.ops_full[w][oslot]);
         continue;
       }
@@ -2629,6 +2885,13 @@ inline bool is_u8_or_bool(const tvm::ffi::TensorView& t) {
   return (dt.code == kDLUInt || dt.code == kDLBool) && dt.bits == 8 && dt.lanes == 1;
 }
 
+#if LAOYAO_KDA_OUT_MXFP8
+inline bool is_u8(const tvm::ffi::TensorView& t) {
+  const DLDataType dt = t.dtype();
+  return dt.code == kDLUInt && dt.bits == 8 && dt.lanes == 1;
+}
+#endif
+
 void RunKdaFusedDecode(
     tvm::ffi::TensorView qkv,
     tvm::ffi::TensorView raw_g_or_fa,
@@ -2644,17 +2907,31 @@ void RunKdaFusedDecode(
     tvm::ffi::TensorView in_state_indices,
     tvm::ffi::TensorView out_state_indices,
     tvm::ffi::TensorView has_initial_state,
+#if LAOYAO_KDA_OUT_MXFP8
+    tvm::ffi::TensorView out_q,
+    tvm::ffi::TensorView out_sf,
+#else
     tvm::ffi::TensorView out,
+#endif
     double scale,
     double lower_bound,
     double norm_eps,
     int32_t use_lower_bound,
     int32_t fuse_fb,
-    int32_t use_has_init) {
+    int32_t use_has_init
+#if LAOYAO_KDA_OUT_MXFP8
+    , int32_t swizzled
+#endif
+    ) {
   TVM_FFI_ICHECK_EQ(qkv.device().device_type, kDLCUDA);
   const int dev_id = qkv.device().device_id;
 
+#if LAOYAO_KDA_OUT_MXFP8
+  TVM_FFI_ICHECK(is_bf16(qkv) && is_bf16(raw_g_or_fa) && is_bf16(raw_beta) && is_bf16(o_gate));
+  TVM_FFI_ICHECK(is_u8(out_q) && is_u8(out_sf));
+#else
   TVM_FFI_ICHECK(is_bf16(qkv) && is_bf16(raw_g_or_fa) && is_bf16(raw_beta) && is_bf16(o_gate) && is_bf16(out));
+#endif
   TVM_FFI_ICHECK(is_fp32(conv_weight) && is_fp32(a_log) && is_fp32(dt_bias));
   TVM_FFI_ICHECK(is_bf16(norm_weight) || is_fp32(norm_weight));
   TVM_FFI_ICHECK(is_bf16(conv_state) || is_fp32(conv_state));
@@ -2773,6 +3050,30 @@ void RunKdaFusedDecode(
     TVM_FFI_ICHECK_EQ(has_initial_state.size(0), B64);
   }
 
+#if LAOYAO_KDA_OUT_MXFP8
+  TVM_FFI_ICHECK_EQ(out_q.ndim(), 2);
+  TVM_FFI_ICHECK(out_q.IsContiguous());
+  TVM_FFI_ICHECK_EQ(out_q.size(0), B64);
+  TVM_FFI_ICHECK_EQ(out_q.size(1), D64);
+  TVM_FFI_ICHECK(out_sf.IsContiguous());
+  if (swizzled != 0) {
+    const int64_t padded_B = ((B64 + 127) / 128) * 128;
+    TVM_FFI_ICHECK_EQ(out_sf.numel(), padded_B * H64 * 4);
+  } else {
+    TVM_FFI_ICHECK_EQ(out_sf.ndim(), 2);
+    TVM_FFI_ICHECK_EQ(out_sf.size(0), B64);
+    TVM_FFI_ICHECK_EQ(out_sf.size(1), H64 * 4);
+  }
+
+  if (B64 == 0) {
+    return;
+  }
+
+  TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(out_q.data_ptr()) & 15u, 0u);
+  if (swizzled != 0) {
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(out_sf.data_ptr()) & 15u, 0u);
+  }
+#else
   TVM_FFI_ICHECK_EQ(out.ndim(), 3);
   TVM_FFI_ICHECK_EQ(out.size(0), B64);
   TVM_FFI_ICHECK_EQ(out.size(1), H64);
@@ -2782,6 +3083,7 @@ void RunKdaFusedDecode(
   if (B64 == 0) {
     return;
   }
+#endif
 
   TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(conv_weight.data_ptr()) & 15u, 0u);
   TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(ssm_state.data_ptr()) & 15u, 0u);
@@ -2809,7 +3111,12 @@ void RunKdaFusedDecode(
   params.out_state_indices = static_cast<const int32_t*>(out_state_indices.data_ptr());
   params.has_initial_state =
       (use_has_init != 0) ? static_cast<const uint8_t*>(has_initial_state.data_ptr()) : nullptr;
+#if LAOYAO_KDA_OUT_MXFP8
+  params.out_q = static_cast<uint8_t*>(out_q.data_ptr());
+  params.out_sf = static_cast<uint8_t*>(out_sf.data_ptr());
+#else
   params.out = static_cast<__nv_bfloat16*>(out.data_ptr());
+#endif
 
   params.qkv_row_stride = qkv.stride(0);
   params.g_row_stride = g_row_stride;
@@ -2817,8 +3124,10 @@ void RunKdaFusedDecode(
   params.beta_row_stride = raw_beta.stride(0);
   params.og_row_stride = og_row_stride;
   params.og_head_stride = og_head_stride;
+#if !LAOYAO_KDA_OUT_MXFP8
   params.out_row_stride = out.stride(0);
   params.out_head_stride = out.stride(1);
+#endif
   params.conv_slot_stride = conv_state.stride(0);
   params.conv_ch_stride = conv_state.stride(1);
   params.conv_tap_stride = conv_state.stride(2);
@@ -2838,6 +3147,9 @@ void RunKdaFusedDecode(
        ((static_cast<uint64_t>(g_row_stride) & 7ull) == 0ull))
           ? 1u
           : 0u;
+#if LAOYAO_KDA_OUT_MXFP8
+  params.swizzled = (swizzled != 0) ? 1u : 0u;
+#endif
 
   if (fuse_fb != 0) {
     dispatch_kda_decode<true>(dev_id, params, stream);
