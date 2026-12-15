@@ -44,6 +44,7 @@ from laoyao_ops.api.comm import (
     lamport_reduce_scatter,
 )
 from laoyao_ops.api.dsa import (
+    dsa_fused_mqa_topk_paged,
     dsa_fused_mqa_topk_prefill,
     dsa_fused_prologue,
     dsa_indexer_k_gather,
@@ -130,6 +131,7 @@ __all__ = [
     "create_mxfp4_mega_moe_buffer",
     "deepgemm_packed_scale_shape",
     "dense_mla_fwd",
+    "dsa_fused_mqa_topk_paged",
     "dsa_fused_mqa_topk_prefill",
     "dsa_fused_prologue",
     "dsa_indexer_k_gather",

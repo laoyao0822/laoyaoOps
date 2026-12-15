@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from laoyao_ops.api._dsa_mqa_paged import dsa_indexer_mqa_logits_paged
 from laoyao_ops.api._dsa_mqa_prefill import dsa_indexer_mqa_logits_prefill
+from laoyao_ops.api._dsa_mqa_topk_paged import dsa_fused_mqa_topk_paged
 from laoyao_ops.api._dsa_prologue import (
     dsa_fused_prologue,
     dsa_indexer_k_gather,
@@ -17,6 +18,7 @@ from laoyao_ops.api._dsa_topk import (
 )
 
 __all__ = [
+    "dsa_fused_mqa_topk_paged",
     "dsa_fused_mqa_topk_prefill",
     "dsa_fused_prologue",
     "dsa_indexer_k_gather",

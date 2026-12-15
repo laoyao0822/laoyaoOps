@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from laoyao_ops.kernels.sm100.mla_dsa.indexer.fused_mqa_topk_paged import (
+    dsa_fused_mqa_topk_paged_workspace_bytes,
+    get_dsa_fused_mqa_topk_paged_aot_specs,
+)
 from laoyao_ops.kernels.sm100.mla_dsa.indexer.fused_mqa_topk_prefill import (
     dsa_fused_mqa_topk_prefill_workspace_bytes,
     get_dsa_fused_mqa_topk_prefill_aot_specs,
@@ -20,7 +24,9 @@ from laoyao_ops.kernels.sm100.mla_dsa.indexer.topk_select import (
 )
 
 __all__ = [
+    "dsa_fused_mqa_topk_paged_workspace_bytes",
     "dsa_fused_mqa_topk_prefill_workspace_bytes",
+    "get_dsa_fused_mqa_topk_paged_aot_specs",
     "get_dsa_fused_mqa_topk_prefill_aot_specs",
     "get_dsa_mqa_logits_paged_aot_specs",
     "get_dsa_mqa_logits_prefill_aot_specs",

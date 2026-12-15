@@ -65,6 +65,9 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     from laoyao_ops.kernels.sm100.kimi_k3.attn_res import get_attn_res_aot_specs
     from laoyao_ops.kernels.sm100.mla_dsa.cache.mla_kv_cache import get_mla_kv_cache_aot_specs
     from laoyao_ops.kernels.sm100.mla_dsa.cache.mla_q_value import get_mla_q_value_aot_specs
+    from laoyao_ops.kernels.sm100.mla_dsa.indexer.fused_mqa_topk_paged import (
+        get_dsa_fused_mqa_topk_paged_aot_specs,
+    )
     from laoyao_ops.kernels.sm100.mla_dsa.indexer.fused_mqa_topk_prefill import (
         get_dsa_fused_mqa_topk_prefill_aot_specs,
     )
@@ -164,6 +167,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_dsa_mqa_logits_paged_aot_specs())
     specs.extend(get_dsa_topk_select_aot_specs())
     specs.extend(get_dsa_fused_mqa_topk_prefill_aot_specs())
+    specs.extend(get_dsa_fused_mqa_topk_paged_aot_specs())
     specs.extend(get_sparse_mla_index_remap_aot_specs())
     specs.extend(get_sparse_mla_fp8_aot_specs())
     specs.extend(get_sparse_mla_bf16_aot_specs())
