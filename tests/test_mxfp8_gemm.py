@@ -30,6 +30,8 @@ from laoyao_ops.kernels.ref.basic import _swizzle_ue8m0_32_4_4_ref
 TARGET_SHAPES: tuple[tuple[str, int, int, bool], ...] = (
     ("routed_down", 7168, 3584, False),
     ("routed_up", 3584, 7168, True),
+    ("kda_in_proj", 7168, 6288, False),
+    ("se_gate_up", 7168, 1536, False),
     ("g_proj", 7168, 12288, False),
     ("q_b_proj", 8192, 7168, False),
     ("o_proj", 12288, 7168, True),
@@ -39,6 +41,11 @@ TARGET_MS: tuple[int, ...] = (6, 48, 96, 192, 288)
 LARGE_BENCH_MS: tuple[int, ...] = (768, 1536, 2304)
 PREFILL_BENCH_CASES: tuple[tuple[str, int, int, int], ...] = (
     ("routed_up_pf", 4096, 3584, 7168),
+    ("routed_dn_pf", 4096, 7168, 3584),
+    ("dsa_g_pf", 4096, 7168, 12288),
+    ("dsa_o_pf", 4096, 12288, 7168),
+    ("kda_in_pf", 32768, 7168, 6288),
+    ("se_gu_pf", 32768, 7168, 1536),
 )
 
 
@@ -164,16 +171,25 @@ def test_exact_power_of_two() -> None:
         (128, 384, 512),    # Split-K kM=128
         (129, 512, 512),    # M-tiled m_tiles=2, tail m_len=1
         (192, 512, 512),    # M-tiled m_tiles=2, tile_m=128 + Split-K
-        (192, 12288, 256),  # Wide-N m_tiles=1, kM=192
+        (192, 3584, 512),   # Family 1C 1-wave 2-SM 256x64 (even & odd SF shift)
+        (192, 7168, 256),   # Family 2A 1-wave 2-SM 256x128 9-stage
+        (192, 12288, 256),  # Family 1B Swapped 2-SM 256_N x 192_M
         (256, 384, 512),    # M-tiled m_tiles=2, tile_m=128
-        (256, 12288, 256),  # Wide-N m_tiles=1, kM=256
+        (256, 12288, 256),  # Family 2A 1-wave 2-SM 256x256
         (257, 384, 512),    # M-tiled m_tiles=3, tail m_len=1
         (288, 384, 512),    # M-tiled m_tiles=3, tile_m=128
-        (288, 7168, 256),   # M-tiled m_tiles=2, tile_m=160
-        (288, 12288, 256),  # Wide-N m_tiles=1, kM=256+32 / 256_N
-        (300, 384, 512),    # Family 2A 1-SM 128x128
-        (512, 512, 512),    # Family 2A 2-SM 256x128
-        (768, 3584, 256),   # Family 2B 2-SM 256x256 (one_wave_win)
+        (288, 3584, 256),   # Family 2A 1-wave 2-SM 256x128 (m_cl=2)
+        (288, 7168, 256),   # Family 2A 1-wave 2-SM 256x256 (m_cl=2)
+        (288, 12288, 256),  # Family 1B Swapped 2-SM 256_N x (128+160)_M
+        (300, 384, 512),    # Family 2C 1-SM 128x128
+        (512, 16, 128),     # Family 2 2-SM minimum N=16 (TMA Store clipping)
+        (512, 512, 512),    # Family 2 2-SM 256x128
+        (768, 3584, 256),   # Family 2 2-SM 1-wave / persistent
+        (1536, 1536, 256),  # Family 2A 1-wave 2-SM 256x128
+        (1536, 6288, 256),  # Family 2B 2-SM 256x192 (non-192-mult N tail + SF shift)
+        (2304, 6288, 256),  # Family 2B 2-SM 256x224 (non-224-mult N tail + SF shift)
+        (4096, 12288, 256), # Family 2B 2-SM 256x224 + CLC (waves >= 10)
+        (8192, 6288, 256),  # Family 2B 2-SM 256x256 overlapped TMEM + CLC + N tail
     ]
     for m, n, k in cases:
         a_q = val_choices[torch.randint(0, len(val_choices), (m, k), device=dev)].to(
@@ -248,9 +264,17 @@ def test_target_and_edge_shapes() -> None:
         (512, 3584, 1024),  # Family 2 2-SM
         (513, 144, 96),     # Family 2 2-SM with tail M & non-128-mult K, N
         (768, 7168, 8192),  # Family 2A 2-SM medium decode
-        (769, 3584, 96),    # Family 2B 2-SM 256x256 tail M=1 & non-128-mult K
-        (1024, 7168, 512),  # Family 2A 2-SM
-        (4096, 7168, 3584), # Family 2B 2-SM 256x256 92L Prefill routed_expert_up_proj
+        (769, 3584, 96),    # Family 2 2-SM tail M=1 & non-128-mult K
+        (1024, 7168, 512),  # Family 2 2-SM
+        (1536, 1536, 7168), # SE gate_up Decode M=1536
+        (2304, 1536, 7168), # SE gate_up Decode M=2304 (256x192)
+        (1536, 6288, 7168), # KDA in_proj Decode M=1536 (256x192, N%192!=0)
+        (2304, 6288, 7168), # KDA in_proj Decode M=2304 (256x224, N%224!=0)
+        (4096, 3584, 7168), # routed_down Prefill M=4096 (256x224)
+        (4096, 6288, 512),  # 256x224 + N%224=16 tail (TMA Store valid_chunks regression test!)
+        (4096, 7168, 3584), # routed_up Prefill M=4096 (256x224)
+        (4096, 12288, 7168),# DSA g_proj Prefill M=4096 (256x224 + CLC)
+        (4096, 7168, 12288),# DSA o_proj Prefill M=4096 (256x224)
     ]
     for m, n, k in edge_cases:
         a_bf = torch.randn((m, k), dtype=torch.bfloat16, device=dev)
@@ -259,15 +283,30 @@ def test_target_and_edge_shapes() -> None:
         b_q, b_sf = mxfp8_quant(b_bf, swizzled=True)
         res = torch.randn((m, n), dtype=torch.bfloat16, device=dev)
 
-        _assert_close(
-            mxfp8_gemm(a_q, a_sf, b_q, b_sf),
-            mxfp8_gemm_ref(a_q, a_sf, b_q, b_sf),
-            label=f"edge {(m, n, k)} no_res",
-        )
+        got = mxfp8_gemm(a_q, a_sf, b_q, b_sf)
+        _assert_close(got, mxfp8_gemm_ref(a_q, a_sf, b_q, b_sf), label=f"edge {(m, n, k)} no_res")
+        if m >= 1536:
+            _assert_close(got, _scaled_mm_ref(a_q, a_sf, b_q, b_sf), label=f"edge {(m, n, k)} vs mm")
         _assert_close(
             mxfp8_gemm(a_q, a_sf, b_q, b_sf, residual=res),
             mxfp8_gemm_ref(a_q, a_sf, b_q, b_sf, residual=res),
             label=f"edge {(m, n, k)} res",
+        )
+
+    # 3. Large Prefill M=32768 parity (exercises 256x256 overlapped TMEM + CLC & 256x192 + CLC)
+    for m, n, k in [(32768, 6288, 7168), (32768, 1536, 7168)]:
+        a_q, a_sf = mxfp8_quant(torch.randn((m, k), dtype=torch.bfloat16, device=dev), swizzled=True)
+        b_q, b_sf = mxfp8_quant(
+            (torch.randn((n, k), dtype=torch.float32, device=dev) * (k**-0.5)).to(torch.bfloat16),
+            swizzled=True,
+        )
+        got = mxfp8_gemm(a_q, a_sf, b_q, b_sf)
+        _assert_close(got, _scaled_mm_ref(a_q, a_sf, b_q, b_sf), label=f"prefill {(m, n, k)} vs mm")
+        _assert_close(got, mxfp8_gemm_ref(a_q, a_sf, b_q, b_sf), label=f"prefill {(m, n, k)} vs fp32")
+        res = torch.randn((m, n), dtype=torch.bfloat16, device=dev)
+        got_r = mxfp8_gemm(a_q, a_sf, b_q, b_sf, residual=res)
+        _assert_close(
+            got_r, _scaled_mm_ref(a_q, a_sf, b_q, b_sf, residual=res), label=f"prefill {(m, n, k)} res"
         )
 
     print(
@@ -320,9 +359,13 @@ def test_inplace_strided_sf_formats_and_empty() -> None:
         (6, 256, 512, 16, 24),
         (48, 384, 512, 5, 7),
         (288, 256, 512, 3, 11),
+        (192, 3584, 256, 5, 9),    # 256x64 non-16B-aligned row-strided
+        (192, 12288, 256, 5, 9),   # Swapped 2-SM 192M non-16B-aligned row-strided
+        (288, 12288, 256, 5, 9),   # Swapped 2-SM 288M non-16B-aligned row-strided
         (512, 256, 512, 5, 9),
-        (768, 3584, 256, 5, 9),   # Family 2B 256x256 non-16B-aligned row-strided
-        (768, 3584, 256, 8, 16),  # Family 2B 256x256 16B-aligned row-strided
+        (1536, 6288, 256, 5, 9),   # Family 2B 256x192 non-16B-aligned row-strided (non-TMA store)
+        (2304, 6288, 256, 8, 16),  # Family 2B 256x224 16B-aligned row-strided
+        (8192, 6288, 256, 5, 9),   # Family 2B 256x256 overlapped + CLC non-16B-aligned row-strided
     ]:
         a_q, a_sf = mxfp8_quant(torch.randn((m, k), dtype=torch.bfloat16, device=dev), swizzled=True)
         b_q, b_sf = mxfp8_quant(
@@ -333,6 +376,11 @@ def test_inplace_strided_sf_formats_and_empty() -> None:
         out_full = torch.empty((m, n + out_pad), dtype=torch.bfloat16, device=dev)
         res_v = res_full[:, :n]
         out_v = out_full[:, :n]
+        ret = mxfp8_gemm(a_q, a_sf, b_q, b_sf, out=out_v)
+        assert ret.data_ptr() == out_v.data_ptr()
+        _assert_close(
+            out_v, mxfp8_gemm_ref(a_q, a_sf, b_q, b_sf), label=f"strided no_res {(m, n, k)}"
+        )
         ret = mxfp8_gemm(a_q, a_sf, b_q, b_sf, residual=res_v, out=out_v)
         assert ret.data_ptr() == out_v.data_ptr()
         _assert_close(
@@ -371,11 +419,15 @@ def test_cuda_graph_capture_replay() -> None:
 
     cases = [
         (6, 3584, 7168, False),
-        (48, 7168, 3584, True),   # in-place residual
-        (192, 12288, 7168, False),
-        (288, 7168, 12288, True), # in-place residual
-        (512, 512, 512, True),    # Family 2A 2-SM 256x128
-        (768, 3584, 256, True),   # Family 2B 2-SM 256x256 in-place residual
+        (48, 7168, 3584, True),    # in-place residual
+        (192, 3584, 7168, False),  # 256x64
+        (192, 12288, 7168, False), # Swapped 2-SM 192M
+        (288, 12288, 7168, False), # Swapped 2-SM 288M
+        (288, 7168, 12288, True),  # 1-wave 256x256 in-place residual
+        (1536, 6288, 512, False),  # Family 2B 256x192 TMA store
+        (4096, 12288, 256, False), # Family 2B 256x224 + CLC TMA store
+        (4096, 7168, 256, True),   # Family 2B 256x224 in-place residual
+        (8192, 6288, 256, False),  # Family 2B 256x256 overlapped + CLC TMA store
     ]
     slots = []
     for m, n, k, inplace in cases:
