@@ -6,12 +6,15 @@
 //       Supports arbitrary strided views (e.g. `(H, T, kv_dim).transpose(0, 1)` from bmm) with
 //       zero intermediate copy.
 //   - P2-10b (`LAOYAO_MLA_QV_OP == 1`): `mla_value_gate`
-//       Fused `out[t, h, :] = bf16(bf16(latent_out[t, h, :] @ W_UV[h]) * bf16(sigmoid(gate[t, h, :])))`
-//       (or pure W_UV BMM when gate is omitted) for ALL T >= 1.
+//       Fused `latent_out[t, h, :] @ W_UV[h]` + optional `sigmoid(gate[t, h, :])` for ALL T >= 1:
+//         * `LAOYAO_MLA_VG_MXFP8 == 0`: BF16 `[T, H, V]` output.
+//         * `LAOYAO_MLA_VG_MXFP8 == 1`: direct OCP MXFP8 (`float8_e4m3fn` `[T, H*V]` + UE8M0
+//           RCEIL `SWIZZLE_32_4_4` or linear scales with in-kernel padding zeroing), eliminating
+//           the BF16 HBM round-trip and separate quantization launch before MXFP8 `o_proj`.
 //       Zero shape-specific T==1/2/3 kernels: pure geometric Blackwell 5th-gen
 //       `tcgen05.mma.cta_group::1.kind::f16` + 3D TMA across dynamic (T, H, K, V),
 //       natively supporting both K-contiguous (a/b_major=0) and V-contiguous (a/b_major=1)
-//       layouts, coalesced 128-bit SMEM-staged sigmoid epilogue, and optional PDL Split-K
+//       layouts, coalesced SMEM-staged sigmoid/MXFP8 epilogue, and optional PDL Split-K
 //       ONLY when the base CTA grid < SM count.
 //
 // 100% standalone AOT (zero libtorch, zero cutlass runtime), TVM-FFI env stream, PDL-enabled,
@@ -43,6 +46,10 @@
 #ifndef LAOYAO_MLA_Q_FP8
 #error "LAOYAO_MLA_Q_FP8 must be defined (0=bf16, 1=fp8_e4m3)"
 #endif
+#elif LAOYAO_MLA_QV_OP == 1
+#ifndef LAOYAO_MLA_VG_MXFP8
+#define LAOYAO_MLA_VG_MXFP8 0
+#endif
 #endif
 
 #ifndef LAOYAO_EXPORT_SYMBOL
@@ -67,6 +74,20 @@ inline bool is_bf16(const tvm::ffi::TensorView& t) {
   const DLDataType dt = t.dtype();
   return dt.code == kDLBfloat && dt.bits == 16 && dt.lanes == 1;
 }
+
+#if (LAOYAO_MLA_QV_OP == 0 && LAOYAO_MLA_Q_FP8) || (LAOYAO_MLA_QV_OP == 1 && LAOYAO_MLA_VG_MXFP8)
+inline bool is_u8(const tvm::ffi::TensorView& t) {
+  const DLDataType dt = t.dtype();
+  return dt.code == kDLUInt && dt.bits == 8 && dt.lanes == 1;
+}
+#endif
+
+#if (LAOYAO_MLA_QV_OP == 0 && LAOYAO_MLA_Q_FP8) || (LAOYAO_MLA_QV_OP == 1)
+inline bool is_fp32(const tvm::ffi::TensorView& t) {
+  const DLDataType dt = t.dtype();
+  return dt.code == kDLFloat && dt.bits == 32 && dt.lanes == 1;
+}
+#endif
 
 template <typename KernelFn, typename ParamsT>
 inline void launch_pdl(
@@ -157,16 +178,6 @@ __device__ __forceinline__ void st32_cs(void* ptr, uint32_t v) {
 }
 
 #else
-
-inline bool is_u8(const tvm::ffi::TensorView& t) {
-  const DLDataType dt = t.dtype();
-  return dt.code == kDLUInt && dt.bits == 8 && dt.lanes == 1;
-}
-
-inline bool is_fp32(const tvm::ffi::TensorView& t) {
-  const DLDataType dt = t.dtype();
-  return dt.code == kDLFloat && dt.bits == 32 && dt.lanes == 1;
-}
 
 __device__ __forceinline__ void st64_cs(void* ptr, uint2 v) {
   asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" :: "l"(ptr), "r"(v.x), "r"(v.y) : "memory");
@@ -487,16 +498,16 @@ constexpr uint32_t kMaxSplitK = 8u;
 std::atomic<int> g_sm_count_cache[kMaxCachedDevices];
 std::atomic<uint64_t> g_smem_configured_mask[kMaxCachedDevices];
 
-inline bool is_fp32(const tvm::ffi::TensorView& t) {
-  const DLDataType dt = t.dtype();
-  return dt.code == kDLFloat && dt.bits == 32 && dt.lanes == 1;
-}
-
 struct MlaValueGateParams {
   const __nv_bfloat16* latent;
   const __nv_bfloat16* w_uv;
   const __nv_bfloat16* gate;  // nullptr when has_gate == 0
+#if !LAOYAO_MLA_VG_MXFP8
   __nv_bfloat16* out;
+#else
+  uint8_t* out_q;   // [T, H * V] contiguous E4M3FN (16B aligned)
+  uint8_t* out_sf;  // SWIZZLE_32_4_4 or linear [T, (H*V)/32] UE8M0
+#endif
   float* workspace;  // [split_k, T, H, V] FP32 contiguous when split_k > 1
 
   int64_t latent_t_stride;
@@ -506,14 +517,24 @@ struct MlaValueGateParams {
   int64_t w_v_stride;
   int64_t gate_t_stride;
   int64_t gate_h_stride;
+#if !LAOYAO_MLA_VG_MXFP8
   int64_t out_t_stride;
   int64_t out_h_stride;
+#endif
 
   uint32_t T;
   uint32_t H;
   uint32_t K;
   uint32_t V;
   uint32_t split_k;
+#if LAOYAO_MLA_VG_MXFP8
+  uint32_t swizzled;
+  uint32_t G_total;       // (H * V) / 32
+  uint32_t n_col_blocks;  // ceil(G_total / 4)
+  uint32_t pad_g;         // n_col_blocks * 4 - G_total (0..3)
+  uint32_t quant_ctas;    // used by splitk_reduce and generic kernels
+  uint32_t gate_tma_ok;   // 1 when gate has valid 3D TMA descriptor (16B aligned)
+#endif
 };
 
 __host__ __device__ __forceinline__ uint32_t div_ceil_u32(uint32_t a, uint32_t b) {
@@ -673,6 +694,17 @@ __device__ __forceinline__ void tc_ld_32x32b_x32(uint32_t taddr, float (&r)[32])
       : "r"(taddr) : "memory");
 }
 
+struct alignas(32) U32x8 {
+  uint32_t u[8];
+};
+
+__device__ __forceinline__ uint32_t pack_bf16x2(__nv_bfloat16 lo, __nv_bfloat16 hi) {
+  return static_cast<uint32_t>(__bfloat16_as_ushort(lo)) |
+         (static_cast<uint32_t>(__bfloat16_as_ushort(hi)) << 16);
+}
+
+#if !LAOYAO_MLA_VG_MXFP8
+
 __device__ __forceinline__ void st128_cs(void* ptr, uint4 v) {
   asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
                :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
@@ -686,10 +718,6 @@ __device__ __forceinline__ uint4 ld128_cs(const void* ptr) {
                : "l"(ptr));
   return v;
 }
-
-struct alignas(32) U32x8 {
-  uint32_t u[8];
-};
 
 __device__ __forceinline__ U32x8 ld256_cs(const void* ptr) {
   U32x8 v;
@@ -727,11 +755,6 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
     v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
   }
   return v;
-}
-
-__device__ __forceinline__ uint32_t pack_bf16x2(__nv_bfloat16 lo, __nv_bfloat16 hi) {
-  return static_cast<uint32_t>(__bfloat16_as_ushort(lo)) |
-         (static_cast<uint32_t>(__bfloat16_as_ushort(hi)) << 16);
 }
 
 // Fast native SM103 SFU sigmoid gate:
@@ -806,6 +829,271 @@ __device__ __forceinline__ uint4 pack_8f32_to_bf16_u4(const float* v) {
       *reinterpret_cast<const uint32_t*>(&p2),
       *reinterpret_cast<const uint32_t*>(&p3));
 }
+
+#else  // LAOYAO_MLA_VG_MXFP8 == 1
+
+// ---------------------------------------------------------------------------
+// OCP MXFP8 (E4M3FN + UE8M0 RCEIL) + SWIZZLE_32_4_4 Epilogue Primitives
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ uint4 ld128_evict(const void* ptr) {
+  uint4 v;
+  asm volatile(
+      "{ .reg .b64 pol; "
+      "createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+      "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.b32 "
+      "{%0, %1, %2, %3}, [%4], pol; }"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "l"(ptr));
+  return v;
+}
+
+__device__ __forceinline__ uint4 ld_bf16x8_scalar(const __nv_bfloat16* ptr) {
+  return make_uint4(
+      pack_bf16x2(__ldg(ptr + 0), __ldg(ptr + 1)),
+      pack_bf16x2(__ldg(ptr + 2), __ldg(ptr + 3)),
+      pack_bf16x2(__ldg(ptr + 4), __ldg(ptr + 5)),
+      pack_bf16x2(__ldg(ptr + 6), __ldg(ptr + 7)));
+}
+
+__device__ __forceinline__ void st_u8(void* ptr, uint32_t val) {
+  asm volatile("st.global.u8 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_u16(void* ptr, uint16_t val) {
+  asm volatile("st.global.u16 [%0], %1;" :: "l"(ptr), "h"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_u32(void* ptr, uint32_t val) {
+  asm volatile("st.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_u32x2(void* ptr, uint32_t v0, uint32_t v1) {
+  asm volatile("st.global.v2.u32 [%0], {%1, %2};" :: "l"(ptr), "r"(v0), "r"(v1) : "memory");
+}
+
+__device__ __forceinline__ void st128_cs(void* ptr, uint4 v) {
+  asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+               :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
+
+__device__ __forceinline__ void st_u32x4(void* ptr, uint4 v) {
+  asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};"
+               :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
+
+__device__ __forceinline__ float max_f32(float a, float b) {
+  float r;
+  asm("max.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+  return r;
+}
+
+__device__ __forceinline__ float absmax8_f32(const float y[8]) {
+  float out;
+  asm("{ .reg .f32 a<8>, m<6>; "
+      "abs.f32 a0, %1; abs.f32 a1, %2; abs.f32 a2, %3; abs.f32 a3, %4; "
+      "abs.f32 a4, %5; abs.f32 a5, %6; abs.f32 a6, %7; abs.f32 a7, %8; "
+      "max.f32 m0, a0, a1; max.f32 m1, a2, a3; "
+      "max.f32 m2, a4, a5; max.f32 m3, a6, a7; "
+      "max.f32 m4, m0, m1; max.f32 m5, m2, m3; "
+      "max.f32 %0, m4, m5; }"
+      : "=f"(out)
+      : "f"(y[0]), "f"(y[1]), "f"(y[2]), "f"(y[3]),
+        "f"(y[4]), "f"(y[5]), "f"(y[6]), "f"(y[7]));
+  return out;
+}
+
+__device__ __forceinline__ float absmax32_f32(const float y[32]) {
+  const float m0 = max_f32(absmax8_f32(y), absmax8_f32(y + 8));
+  const float m1 = max_f32(absmax8_f32(y + 16), absmax8_f32(y + 24));
+  return max_f32(m0, m1);
+}
+
+template <int kWidth>
+__device__ __forceinline__ float warp_reduce_max(float v) {
+  static_assert(kWidth == 4 || kWidth == 32);
+#pragma unroll
+  for (int off = kWidth >> 1; off >= 1; off >>= 1) {
+    v = max_f32(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+  }
+  return v;
+}
+
+// Exact bit-level OCP MXFP8 UE8M0 RCEIL scale byte sf in [0, 254] & inv_scale = 2^(127 - sf).
+__device__ __forceinline__ void compute_mxfp8_scale(float amax, uint32_t& sf, float& inv_scale) {
+  asm("{ .reg .f32 norm; "
+      ".reg .u32 bits, exp, mant, bump, s, inv_bits; "
+      ".reg .pred p_pos, p_m_nz, p_exp_nz, p_m_gt, p_ok, p_bump, p_sf254; "
+      "mul.rn.f32 norm, %2, 0f3b124925; "
+      "setp.gt.f32 p_pos, norm, 0f00000000; "
+      "mov.b32 bits, norm; "
+      "bfe.u32 exp, bits, 23, 8; "
+      "and.b32 mant, bits, 0x007fffff; "
+      "setp.ne.u32 p_m_nz, mant, 0; "
+      "setp.ne.u32 p_exp_nz, exp, 0; "
+      "setp.gt.u32 p_m_gt, mant, 0x00400000; "
+      "or.pred p_ok, p_exp_nz, p_m_gt; "
+      "and.pred p_bump, p_m_nz, p_ok; "
+      "selp.u32 bump, 1, 0, p_bump; "
+      "add.u32 s, exp, bump; "
+      "min.u32 s, s, 254; "
+      "selp.u32 s, s, 0, p_pos; "
+      "setp.eq.u32 p_sf254, s, 254; "
+      "sub.u32 inv_bits, 254, s; "
+      "shl.b32 inv_bits, inv_bits, 23; "
+      "selp.u32 inv_bits, 0x00400000, inv_bits, p_sf254; "
+      "mov.u32 %0, s; "
+      "mov.b32 %1, inv_bits; }"
+      : "=r"(sf), "=f"(inv_scale)
+      : "f"(amax));
+}
+
+// Compute x_i *= sigmoid(g_i) in FP32x2 using single native SM90+/SM103 tanh.approx.bf16x2
+// (2 elements per MUFU op; 7-bit BF16 sigmoid precision >> 3-bit E4M3FN output, full FP32 acc).
+__device__ __forceinline__ void sigmoid_gate_f32x2(float& x0, float& x1, uint32_t gw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const uint32_t half2 = 0x3F003F00u;  // {0.5bf16, 0.5bf16}
+  asm("{ .reg .b32 gh, th, s2, slo, shi; "
+      ".reg .b64 x2, sf2, y2; "
+      "mul.rn.bf16x2 gh, %2, %3; "
+      "tanh.approx.bf16x2 th, gh; "
+      "fma.rn.bf16x2 s2, th, %3, %3; "
+      "shl.b32 slo, s2, 16; and.b32 shi, s2, 0xffff0000; "
+      "mov.b64 x2, {%0, %1}; mov.b64 sf2, {slo, shi}; "
+      "mul.rn.f32x2 y2, x2, sf2; "
+      "mov.b64 {%0, %1}, y2; }"
+      : "+f"(x0), "+f"(x1)
+      : "r"(gw), "r"(half2));
+#else
+  asm("{ .reg .b32 glo, ghi; "
+      ".reg .f32 h0, h1, t0, t1; "
+      ".reg .b64 x2, g2, half2, h2, t2, y2; "
+      "shl.b32 glo, %2, 16; and.b32 ghi, %2, 0xffff0000; "
+      "mov.b64 x2, {%0, %1}; mov.b64 g2, {glo, ghi}; "
+      "mov.b64 half2, 0x3f0000003f000000; "
+      "mul.rn.f32x2 h2, g2, half2; mov.b64 {h0, h1}, h2; "
+      "tanh.approx.f32 t0, h0; tanh.approx.f32 t1, h1; "
+      "mov.b64 t2, {t0, t1}; fma.rn.f32x2 t2, t2, half2, half2; "
+      "mul.rn.f32x2 y2, x2, t2; mov.b64 {%0, %1}, y2; }"
+      : "+f"(x0), "+f"(x1)
+      : "r"(gw));
+#endif
+}
+
+__device__ __forceinline__ void sigmoid_gate_f32x8(float y[8], uint4 gu) {
+  sigmoid_gate_f32x2(y[0], y[1], gu.x);
+  sigmoid_gate_f32x2(y[2], y[3], gu.y);
+  sigmoid_gate_f32x2(y[4], y[5], gu.z);
+  sigmoid_gate_f32x2(y[6], y[7], gu.w);
+}
+
+__device__ __forceinline__ float sigmoid_gate_f32_scalar(float x, __nv_bfloat16 g_bf) {
+  const float gf = __bfloat162float(g_bf);
+  float th;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(th) : "f"(0.5f * gf));
+  return x * fmaf(0.5f, th, 0.5f);
+}
+
+// Non-FTZ packed FP32x2 scaling + native cvt.rn.satfinite.e4m3x2.f32 -> 16 FP8 bytes in uint4.
+__device__ __forceinline__ uint4 scale_quant_pack_e4m3x16(const float y[16], float inv_scale) {
+  uint4 out;
+  asm("{ .reg .b64 y2, s2, q2; .reg .f32 q0, q1; .reg .b16 h<8>; "
+      "mov.b64 s2, {%20, %20}; "
+      "mov.b64 y2, {%4,  %5};  mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h0, q1, q0; "
+      "mov.b64 y2, {%6,  %7};  mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h1, q1, q0; "
+      "mov.b64 y2, {%8,  %9};  mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h2, q1, q0; "
+      "mov.b64 y2, {%10, %11}; mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h3, q1, q0; "
+      "mov.b64 y2, {%12, %13}; mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h4, q1, q0; "
+      "mov.b64 y2, {%14, %15}; mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h5, q1, q0; "
+      "mov.b64 y2, {%16, %17}; mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h6, q1, q0; "
+      "mov.b64 y2, {%18, %19}; mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h7, q1, q0; "
+      "mov.b32 %0, {h0, h1}; mov.b32 %1, {h2, h3}; "
+      "mov.b32 %2, {h4, h5}; mov.b32 %3, {h6, h7}; }"
+      : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+      : "f"(y[0]),  "f"(y[1]),  "f"(y[2]),  "f"(y[3]),
+        "f"(y[4]),  "f"(y[5]),  "f"(y[6]),  "f"(y[7]),
+        "f"(y[8]),  "f"(y[9]),  "f"(y[10]), "f"(y[11]),
+        "f"(y[12]), "f"(y[13]), "f"(y[14]), "f"(y[15]),
+        "f"(inv_scale));
+  return out;
+}
+
+// Non-FTZ packed FP32x2 scaling + native cvt.rn.satfinite.e4m3x2.f32 + 64-bit coalesced store.
+__device__ __forceinline__ void scale_quant_store_e4m3x8(
+    void* ptr, const float y[8], float inv_scale) {
+  asm volatile(
+      "{ .reg .b64 y2, s2, q2; .reg .f32 q0, q1; .reg .b16 h<4>; .reg .b32 w0, w1; "
+      "mov.b64 s2, {%9, %9}; "
+      "mov.b64 y2, {%1, %2}; mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h0, q1, q0; "
+      "mov.b64 y2, {%3, %4}; mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h1, q1, q0; "
+      "mov.b64 y2, {%5, %6}; mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h2, q1, q0; "
+      "mov.b64 y2, {%7, %8}; mul.rn.f32x2 q2, y2, s2; mov.b64 {q0, q1}, q2; cvt.rn.satfinite.e4m3x2.f32 h3, q1, q0; "
+      "mov.b32 w0, {h0, h1}; mov.b32 w1, {h2, h3}; "
+      "st.global.v2.b32 [%0], {w0, w1}; }"
+      :
+      : "l"(ptr),
+        "f"(y[0]), "f"(y[1]), "f"(y[2]), "f"(y[3]),
+        "f"(y[4]), "f"(y[5]), "f"(y[6]), "f"(y[7]),
+        "f"(inv_scale)
+      : "memory");
+}
+
+__device__ __forceinline__ uint8_t scale_quant_e4m3_scalar(float y, float inv_scale) {
+  uint16_t h;
+  asm("{ .reg .f32 q; "
+      "mul.rn.f32 q, %1, %2; "
+      "cvt.rn.satfinite.e4m3x2.f32 %0, 0f00000000, q; }"
+      : "=h"(h)
+      : "f"(y), "f"(inv_scale));
+  return static_cast<uint8_t>(h & 0xFFu);
+}
+
+// Blackwell tcgen05 / cuBLASLt SWIZZLE_32_4_4 byte offset for logical scale (row, g).
+__device__ __forceinline__ int64_t swizzle_32_4_4_offset(
+    int64_t row, int64_t g, uint32_t n_col_blocks) {
+  const int64_t tile_idx = (row >> 7) * static_cast<int64_t>(n_col_blocks) + (g >> 2);
+  const int64_t in_tile = ((row & 31) << 4) + (((row & 127) >> 5) << 2) + (g & 3);
+  return (tile_idx << 9) + in_tile;
+}
+
+// Coalesced 128-bit SWIZZLE_32_4_4 row-padding zeroing for r in [T, padded_T).
+__device__ __forceinline__ void zero_swizzled_pad_rows(
+    uint8_t* __restrict__ s_base,
+    uint32_t pad_tid,
+    uint32_t n_col_blocks,
+    uint32_t rb_last,
+    uint32_t m_rem) {
+  const uint32_t gb = pad_tid >> 5;
+  if (gb >= n_col_blocks) return;
+  const uint32_t r0 = pad_tid & 31u;
+  const uint64_t tile_idx =
+      static_cast<uint64_t>(rb_last) * static_cast<uint64_t>(n_col_blocks) + gb;
+  uint8_t* p = s_base + (tile_idx << 9) + (static_cast<uint64_t>(r0) << 4);
+  if (r0 >= m_rem) {
+    st_u32x4(p, make_uint4(0u, 0u, 0u, 0u));
+  } else if (r0 + 32u >= m_rem) {
+    st_u32(p + 4, 0u);
+    st_u32x2(p + 8, 0u, 0u);
+  } else if (r0 + 64u >= m_rem) {
+    st_u32x2(p + 8, 0u, 0u);
+  } else if (r0 + 96u >= m_rem) {
+    st_u32(p + 12, 0u);
+  }
+}
+
+// Bank-conflict-free 16B-chunk XOR swizzle index for tc_128t MXFP8 s_q SMEM staging.
+template <uint32_t kBV>
+__device__ __forceinline__ uint32_t q_smem_chunk_idx(uint32_t r, uint32_t c) {
+  if constexpr (kBV == 128u) {
+    return r * 8u + (c ^ (r & 7u));
+  } else {
+    return r * 4u + (c ^ ((r >> 1) & 3u));
+  }
+}
+
+#endif  // LAOYAO_MLA_VG_MXFP8
 
 // ---------------------------------------------------------------------------
 // Kernel A: Small-to-Medium T (T <= 64, or small H) — `tcgen05` 64_V x {16,32,64}_T
@@ -941,6 +1229,47 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_64v_kernel(
       tc_commit_1cta(mma_done_mbar);
     }
   } else {
+#if LAOYAO_MLA_VG_MXFP8
+    // Overlap gate GMEM prefetch in idle epilogue warps W0..3 while W4/W5 run MMA K-loop!
+    constexpr uint32_t kItersPre = kBT / 16u;
+    uint4 gu_pre[kItersPre];
+    const uint32_t v_valid_pre = min_u32(kBV, p.V - v_base);
+    const __nv_bfloat16* gate_h_pre =
+        (!kSplitK && p.gate != nullptr)
+            ? (p.gate + static_cast<int64_t>(h) * p.gate_h_stride + v_base)
+            : nullptr;
+    if constexpr (!kSplitK) {
+      if (gate_h_pre != nullptr) {
+        pdl_wait();
+        const uint32_t row_w_p = tid >> 3;
+        const uint32_t v_col_p = (tid & 7u) * 8u;
+        if (v_col_p < v_valid_pre) {
+          const bool gate_vec128_ok =
+              ((reinterpret_cast<uintptr_t>(gate_h_pre) & 15u) == 0u) &&
+              (p.T <= 1u || ((p.gate_t_stride & 7) == 0));
+          if (gate_vec128_ok) {
+#pragma unroll
+            for (uint32_t it = 0u; it < kItersPre; ++it) {
+              const uint32_t tg = t_base + row_w_p + it * 16u;
+              if (tg < p.T) {
+                gu_pre[it] = ld128_evict(
+                    gate_h_pre + static_cast<int64_t>(tg) * p.gate_t_stride + v_col_p);
+              }
+            }
+          } else {
+#pragma unroll
+            for (uint32_t it = 0u; it < kItersPre; ++it) {
+              const uint32_t tg = t_base + row_w_p + it * 16u;
+              if (tg < p.T) {
+                gu_pre[it] = ld_bf16x8_scalar(
+                    gate_h_pre + static_cast<int64_t>(tg) * p.gate_t_stride + v_col_p);
+              }
+            }
+          }
+        }
+      }
+    }
+#endif
     mbar_wait_cta(mma_done_mbar, 0u);
     tc_fence_after();
     if constexpr (!kSplitK) pdl_launch_dependents();
@@ -1005,6 +1334,7 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_64v_kernel(
       }
       pdl_launch_dependents();
     } else {
+#if !LAOYAO_MLA_VG_MXFP8
       const __nv_bfloat16* gate_h =
           (p.gate != nullptr) ? (p.gate + static_cast<int64_t>(h) * p.gate_h_stride + v_base) : nullptr;
       __nv_bfloat16* out_h = p.out + static_cast<int64_t>(h) * p.out_h_stride + v_base;
@@ -1058,6 +1388,119 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_64v_kernel(
           }
         }
       }
+#else  // LAOYAO_MLA_VG_MXFP8 == 1
+      // 128 threads -> 16 rows in parallel x 8 threads/row (4 threads/MXFP8 group, 8 elems/thread).
+      const uint32_t v_valid = v_valid_pre;
+      const uint32_t n_valid_groups = v_valid >> 5;  // 1 or 2 (exact since V % 32 == 0)
+      const uint32_t g_base = (h * p.V + v_base) >> 5;
+      const int64_t out_q_t_stride = static_cast<int64_t>(p.H) * static_cast<int64_t>(p.V);
+      uint8_t* out_q_h = p.out_q + static_cast<int64_t>(h) * static_cast<int64_t>(p.V) + v_base;
+
+      const uint32_t row_w = tid >> 3;          // 0..15
+      const uint32_t lane_in_row = tid & 7u;    // 0..7
+      const uint32_t grp_local = lane_in_row >> 2;  // 0..1
+      const uint32_t lane_in_grp = lane_in_row & 3u;
+      const uint32_t v_col = lane_in_row * 8u;  // 0, 8, ..., 56
+      const bool col_valid = (v_col < v_valid);
+      constexpr uint32_t kIters = kBT / 16u;
+
+#pragma unroll
+      for (uint32_t it = 0u; it < kIters; ++it) {
+        const uint32_t r = row_w + it * 16u;
+        const uint32_t tg = t_base + r;
+        const bool in_row = (tg < p.T);
+        const bool in_elem = in_row && col_valid;
+
+        float y[8];
+        float local_max = 0.0f;
+        if (in_elem) {
+          const float* src = s_epi + r * kEpiStride + v_col;
+          const float4 f0 = *reinterpret_cast<const float4*>(src);
+          const float4 f1 = *reinterpret_cast<const float4*>(src + 4u);
+          y[0] = f0.x; y[1] = f0.y; y[2] = f0.z; y[3] = f0.w;
+          y[4] = f1.x; y[5] = f1.y; y[6] = f1.z; y[7] = f1.w;
+          if (gate_h_pre != nullptr) {
+            sigmoid_gate_f32x8(y, gu_pre[it]);
+          }
+          local_max = absmax8_f32(y);
+        }
+
+        const float amax = warp_reduce_max<4>(local_max);
+        uint32_t sf = 0u;
+        float inv_scale = 0.0f;
+        compute_mxfp8_scale(amax, sf, inv_scale);
+
+        if (in_elem) {
+          scale_quant_store_e4m3x8(
+              out_q_h + static_cast<int64_t>(tg) * out_q_t_stride + v_col, y, inv_scale);
+        }
+
+        const uint32_t sf1 = __shfl_xor_sync(0xFFFFFFFFu, sf, 4);
+        if (in_row) {
+          if (p.swizzled != 0u) {
+            if (n_valid_groups == 2u && (g_base & 1u) == 0u) {
+              if (lane_in_row == 0u) {
+                uint8_t* sp = p.out_sf + swizzle_32_4_4_offset(
+                    static_cast<int64_t>(tg), static_cast<int64_t>(g_base), p.n_col_blocks);
+                st_u16(sp, static_cast<uint16_t>(sf | (sf1 << 8)));
+                if (p.pad_g == 2u && g_base + 2u == p.G_total) {
+                  st_u16(sp + 2u, static_cast<uint16_t>(0u));
+                }
+              }
+            } else if (lane_in_grp == 0u && grp_local < n_valid_groups) {
+              const uint32_t g = g_base + grp_local;
+              uint8_t* sp = p.out_sf + swizzle_32_4_4_offset(
+                  static_cast<int64_t>(tg), static_cast<int64_t>(g), p.n_col_blocks);
+              st_u8(sp, sf);
+              if (p.pad_g > 0u && g == p.G_total - 1u) {
+                st_u8(sp + 1u, 0u);
+                if (p.pad_g >= 2u) st_u8(sp + 2u, 0u);
+                if (p.pad_g >= 3u) st_u8(sp + 3u, 0u);
+              }
+            }
+          } else {
+            uint8_t* sp0 = p.out_sf +
+                static_cast<uint64_t>(tg) * static_cast<uint64_t>(p.G_total) + g_base;
+            if (n_valid_groups == 2u && ((reinterpret_cast<uintptr_t>(sp0) & 1u) == 0u)) {
+              if (lane_in_row == 0u) {
+                st_u16(sp0, static_cast<uint16_t>(sf | (sf1 << 8)));
+              }
+            } else if (lane_in_grp == 0u && grp_local < n_valid_groups) {
+              st_u8(sp0 + grp_local, sf);
+            }
+          }
+        }
+      }
+
+      // In-kernel SWIZZLE_32_4_4 row-padding zeroing for r in [T, padded_T).
+      // Last t_tile CTA per (v_tile, h) owns its disjoint group slice across all 128 threads.
+      if (p.swizzled != 0u && blockIdx.x == gridDim.x - 1u) {
+        const uint32_t pad_rows = ((p.T + 127u) & ~127u) - p.T;
+        if (tid < pad_rows) {
+          const int64_t r_pad = static_cast<int64_t>(p.T + tid);
+          if (n_valid_groups == 2u && (g_base & 1u) == 0u) {
+            uint8_t* sp = p.out_sf + swizzle_32_4_4_offset(
+                r_pad, static_cast<int64_t>(g_base), p.n_col_blocks);
+            st_u16(sp, static_cast<uint16_t>(0u));
+            if (p.pad_g == 2u && g_base + 2u == p.G_total) {
+              st_u16(sp + 2u, static_cast<uint16_t>(0u));
+            }
+          } else {
+            for (uint32_t gl = 0u; gl < n_valid_groups; ++gl) {
+              const uint32_t g = g_base + gl;
+              uint8_t* sp = p.out_sf + swizzle_32_4_4_offset(
+                  r_pad, static_cast<int64_t>(g), p.n_col_blocks);
+              st_u8(sp, 0u);
+              if (p.pad_g > 0u && g == p.G_total - 1u) {
+                st_u8(sp + 1u, 0u);
+                if (p.pad_g >= 2u) st_u8(sp + 2u, 0u);
+                if (p.pad_g >= 3u) st_u8(sp + 3u, 0u);
+              }
+            }
+          }
+        }
+      }
+#endif  // LAOYAO_MLA_VG_MXFP8
     }
   }
 
@@ -1074,16 +1517,29 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_64v_kernel(
 template <uint32_t kBV, uint32_t kStages>
 constexpr size_t smem_tc_128t() {
   constexpr size_t kPipe = size_t(kStages) * size_t(128u + kBV) * size_t(kBK) * 2u;
+#if !LAOYAO_MLA_VG_MXFP8
   constexpr size_t kEpi = size_t(128u) * size_t((kBV == 128u) ? 144u : 72u) * sizeof(uint16_t);
+#else
+  // s_q (128*kBV B) + s_sf (512 B) <= 16,896 B << 98,304 B kPipe
+  constexpr size_t kEpi = size_t(128u) * size_t(kBV) + 512u;
+#endif
   constexpr size_t kData = kPipe > kEpi ? kPipe : kEpi;
   return 1024u + ((kData + 1023u) & ~size_t(1023u));
 }
 
 template <uint32_t kBV, uint32_t kStages, bool kKContig>
+#if LAOYAO_MLA_VG_MXFP8
+__global__ __launch_bounds__(192, 3) void mla_value_gate_tc_128t_kernel(
+    const __grid_constant__ CUtensorMap tma_lat,
+    const __grid_constant__ CUtensorMap tma_w,
+    const __grid_constant__ CUtensorMap tma_gate,
+    MlaValueGateParams p) {
+#else
 __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
     const __grid_constant__ CUtensorMap tma_lat,
     const __grid_constant__ CUtensorMap tma_w,
     MlaValueGateParams p) {
+#endif
   constexpr uint32_t kBT = 128u;
   constexpr uint32_t kTmemCols = kBV;  // 64 or 128
   constexpr uint32_t kLatBytes = kBT * kBK * 2u;  // 16384 B
@@ -1099,7 +1555,12 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
   uint64_t* full_mbar = reinterpret_cast<uint64_t*>(smem_raw);
   uint64_t* empty_mbar = full_mbar + kStages;
   uint64_t* mma_done_mbar = empty_mbar + kStages;
+#if LAOYAO_MLA_VG_MXFP8
+  uint64_t* gate_done_mbar = mma_done_mbar + 1u;
+  uint32_t* tmem_base_smem = reinterpret_cast<uint32_t*>(gate_done_mbar + 1u);
+#else
   uint32_t* tmem_base_smem = reinterpret_cast<uint32_t*>(mma_done_mbar + 1u);
+#endif
   uint8_t* pipe_base = smem_raw + 1024u;
 
   const uint32_t tid = threadIdx.x;
@@ -1120,6 +1581,9 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
       mbar_init(&empty_mbar[s], 1u);
     }
     mbar_init(mma_done_mbar, 1u);
+#if LAOYAO_MLA_VG_MXFP8
+    mbar_init(gate_done_mbar, 1u);
+#endif
     fence_barrier_init();
   }
   __syncthreads();
@@ -1175,6 +1639,24 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
         }
         if (++stage == kStages) { stage = 0u; empty_parity ^= 1u; }
       }
+#if LAOYAO_MLA_VG_MXFP8
+      // Overlap hardware 3D TMA gate load (SWIZZLE_128B, L2::evict_first) into the free
+      // pipeline stage slot while W5 finishes the final K-tile MMA!
+      if (p.gate_tma_ok != 0u) {
+        if (num_tiles >= kStages) mbar_wait_cta(&empty_mbar[stage], empty_parity);
+        uint8_t* s_gate = pipe_base + stage * kStageStride;
+        const bool load_slab1 = (kBV == 128u) && (v_base + 64u < p.V);
+        mbar_expect_tx_cta(gate_done_mbar, load_slab1 ? 32768u : 16384u);
+        tma_3d_1cta_evict(
+            s_gate, &tma_gate, static_cast<int32_t>(v_base), static_cast<int32_t>(t_base), static_cast<int32_t>(h), gate_done_mbar);
+        if constexpr (kBV == 128u) {
+          if (load_slab1) {
+            tma_3d_1cta_evict(
+                s_gate + 16384u, &tma_gate, static_cast<int32_t>(v_base + 64u), static_cast<int32_t>(t_base), static_cast<int32_t>(h), gate_done_mbar);
+          }
+        }
+      }
+#endif
     }
   } else if (wid == 5u) {
     if (elect_one()) {
@@ -1206,6 +1688,7 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
       tc_commit_1cta(mma_done_mbar);
     }
   } else {
+#if !LAOYAO_MLA_VG_MXFP8
     mbar_wait_cta(mma_done_mbar, 0u);
     tc_fence_after();
     pdl_launch_dependents();
@@ -1347,6 +1830,160 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
         }
       }
     }
+#else  // LAOYAO_MLA_VG_MXFP8 == 1
+    // Direct per-thread TMEM -> FP32 sigmoid (tanh.approx.bf16x2) -> OCP MXFP8:
+    //   - Hardware 3D TMA (W4) overlaps SWIZZLE_128B gate load into `gate_stage` slot
+    //     while W5 finishes the last K-tile MMA -> 0 gate registers, 0 LSU replays, 3 CTAs/SM!
+    //   - `s_q` + `s_sf` live in the disjoint `last_stage` slot -> ONLY 1 epilogue barrier!
+    constexpr uint32_t kGroups = kBV / 32u;  // 2 or 4
+    const uint32_t v_valid = min_u32(kBV, p.V - v_base);
+    const uint32_t n_valid_groups = v_valid >> 5;  // 1..4 (exact since V % 32 == 0)
+    const uint32_t g_base = (h * p.V + v_base) >> 5;
+    const uint32_t tg = t_base + tid;
+    const bool in_row = (tg < p.T);
+
+    mbar_wait_cta(mma_done_mbar, 0u);
+    tc_fence_after();
+    if (p.gate_tma_ok != 0u) {
+      mbar_wait_cta(gate_done_mbar, 0u);
+    }
+    pdl_launch_dependents();
+
+    const uint32_t gate_stage = num_tiles % kStages;
+    const uint32_t last_stage = (num_tiles - 1u) % kStages;
+    const uint8_t* s_gate_base = pipe_base + gate_stage * kStageStride;
+    uint8_t* s_epi_base = pipe_base + last_stage * kStageStride;
+    uint4* s_q_u4 = reinterpret_cast<uint4*>(s_epi_base);
+    uint32_t* s_sf_u32 = reinterpret_cast<uint32_t*>(s_epi_base + 128u * kBV);
+
+    const __nv_bfloat16* gate_row = (p.gate != nullptr && p.gate_tma_ok == 0u && in_row)
+        ? (p.gate + static_cast<int64_t>(h) * p.gate_h_stride +
+           static_cast<int64_t>(tg) * p.gate_t_stride + v_base)
+        : nullptr;
+
+    // Step 1: Per-thread (tid = row 0..127) TMEM -> FP32 sigmoid -> MXFP8 quant -> s_q + out_sf.
+    uint32_t sf[kGroups];
+#pragma unroll
+    for (uint32_t g = 0u; g < kGroups; ++g) {
+      sf[g] = 0u;
+      if (g < n_valid_groups) {
+        float acc[32];
+        tc_ld_32x32b_x32(tmem_base + g * 32u, acc);
+        if (in_row) {
+          if (p.gate_tma_ok != 0u) {
+            const uint4* slab_u4 =
+                reinterpret_cast<const uint4*>(s_gate_base + (g >> 1) * 16384u);
+            const uint32_t c_base = (g & 1u) * 4u;
+#pragma unroll
+            for (uint32_t sub = 0u; sub < 4u; ++sub) {
+              const uint4 gv = slab_u4[tid * 8u + ((c_base + sub) ^ (tid & 7u))];
+              sigmoid_gate_f32x8(&acc[sub * 8u], gv);
+            }
+          } else if (gate_row != nullptr) {
+#pragma unroll
+            for (uint32_t sub = 0u; sub < 4u; ++sub) {
+              const uint4 gv = ld_bf16x8_scalar(gate_row + g * 32u + sub * 8u);
+              sigmoid_gate_f32x8(&acc[sub * 8u], gv);
+            }
+          }
+          const float amax = absmax32_f32(acc);
+          float inv_scale = 0.0f;
+          compute_mxfp8_scale(amax, sf[g], inv_scale);
+          s_q_u4[q_smem_chunk_idx<kBV>(tid, g * 2u + 0u)] =
+              scale_quant_pack_e4m3x16(&acc[0], inv_scale);
+          s_q_u4[q_smem_chunk_idx<kBV>(tid, g * 2u + 1u)] =
+              scale_quant_pack_e4m3x16(&acc[16], inv_scale);
+        }
+      }
+    }
+
+    bool fast_swiz4 = false;
+    if constexpr (kBV == 128u) {
+      fast_swiz4 = (p.swizzled != 0u) && (n_valid_groups == 4u) && ((g_base & 3u) == 0u);
+      if (fast_swiz4) {
+        const uint32_t packed4 =
+            in_row ? (sf[0] | (sf[1] << 8) | (sf[2] << 16) | (sf[3] << 24)) : 0u;
+        s_sf_u32[(tid & 31u) * 4u + (tid >> 5)] = packed4;
+      }
+    }
+    if (!fast_swiz4) {
+      if (p.swizzled != 0u) {
+        if (n_valid_groups == 2u && (g_base & 1u) == 0u) {
+          const uint16_t packed2 =
+              in_row ? static_cast<uint16_t>(sf[0] | (sf[1] << 8)) : static_cast<uint16_t>(0u);
+          uint8_t* sp = p.out_sf + swizzle_32_4_4_offset(
+              static_cast<int64_t>(tg), static_cast<int64_t>(g_base), p.n_col_blocks);
+          st_u16(sp, packed2);
+          if (p.pad_g == 2u && g_base + 2u == p.G_total) {
+            st_u16(sp + 2u, static_cast<uint16_t>(0u));
+          }
+        } else {
+          for (uint32_t gl = 0u; gl < n_valid_groups; ++gl) {
+            const uint32_t g = g_base + gl;
+            const uint32_t val = in_row ? sf[gl] : 0u;
+            uint8_t* sp = p.out_sf + swizzle_32_4_4_offset(
+                static_cast<int64_t>(tg), static_cast<int64_t>(g), p.n_col_blocks);
+            st_u8(sp, val);
+            if (p.pad_g > 0u && g == p.G_total - 1u) {
+              st_u8(sp + 1u, 0u);
+              if (p.pad_g >= 2u) st_u8(sp + 2u, 0u);
+              if (p.pad_g >= 3u) st_u8(sp + 3u, 0u);
+            }
+          }
+        }
+      } else if (in_row) {
+        uint8_t* sp = p.out_sf +
+            static_cast<uint64_t>(tg) * static_cast<uint64_t>(p.G_total) + g_base;
+        bool wrote_vec = false;
+        if constexpr (kBV == 128u) {
+          if (n_valid_groups == 4u && ((reinterpret_cast<uintptr_t>(sp) & 3u) == 0u)) {
+            st_u32(sp, sf[0] | (sf[1] << 8) | (sf[2] << 16) | (sf[3] << 24));
+            wrote_vec = true;
+          }
+        }
+        if (!wrote_vec) {
+          if (n_valid_groups == 2u && ((reinterpret_cast<uintptr_t>(sp) & 1u) == 0u)) {
+            st_u16(sp, static_cast<uint16_t>(sf[0] | (sf[1] << 8)));
+          } else {
+            for (uint32_t gl = 0u; gl < n_valid_groups; ++gl) {
+              st_u8(sp + gl, sf[gl]);
+            }
+          }
+        }
+      }
+    }
+    bar_sync_epilogue();
+
+    // Step 2: Coalesced 128-bit out_q store (100% 16B aligned since V % 32 == 0) + 512B out_sf tile.
+    const int64_t out_q_t_stride = static_cast<int64_t>(p.H) * static_cast<int64_t>(p.V);
+    uint8_t* out_q_h = p.out_q + static_cast<int64_t>(h) * static_cast<int64_t>(p.V) + v_base;
+    constexpr uint32_t kQChunks = kBV / 16u;       // 8 or 4
+    constexpr uint32_t kQRowsPerStep = 128u / kQChunks;  // 16 or 32
+    constexpr uint32_t kQSteps = kBT / kQRowsPerStep;    // 8 or 4
+    const uint32_t q_row_w = tid / kQChunks;
+    const uint32_t q_c = tid & (kQChunks - 1u);
+    const uint32_t q_v_col = q_c * 16u;
+    if (q_v_col < v_valid) {
+#pragma unroll
+      for (uint32_t st = 0u; st < kQSteps; ++st) {
+        const uint32_t r_q = q_row_w + st * kQRowsPerStep;
+        const uint32_t tg_q = t_base + r_q;
+        if (tg_q < p.T) {
+          const uint4 qv = s_q_u4[q_smem_chunk_idx<kBV>(r_q, q_c)];
+          st128_cs(out_q_h + static_cast<int64_t>(tg_q) * out_q_t_stride + q_v_col, qv);
+        }
+      }
+    }
+    if constexpr (kBV == 128u) {
+      if (fast_swiz4 && tid < 32u) {
+        const uint64_t tile_idx =
+            static_cast<uint64_t>(t_base >> 7) * static_cast<uint64_t>(p.n_col_blocks) +
+            static_cast<uint64_t>(g_base >> 2);
+        const uint4 sv = reinterpret_cast<const uint4*>(s_sf_u32)[tid];
+        st128_cs(p.out_sf + (tile_idx << 9) + static_cast<uint64_t>(tid) * 16ull, sv);
+      }
+    }
+#endif  // LAOYAO_MLA_VG_MXFP8
   }
 
   __syncthreads();
@@ -1356,6 +1993,8 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
 // ---------------------------------------------------------------------------
 // PDL-Pipelined Vectorized Split-K Reduction + Fused Sigmoid Gate Epilogue
 // ---------------------------------------------------------------------------
+#if !LAOYAO_MLA_VG_MXFP8
+
 __global__ __launch_bounds__(256) void mla_value_gate_splitk_reduce_kernel(MlaValueGateParams p) {
   const uint64_t total_elems =
       static_cast<uint64_t>(p.T) * static_cast<uint64_t>(p.H) * static_cast<uint64_t>(p.V);
@@ -1469,6 +2108,182 @@ __global__ __launch_bounds__(128) void mla_value_gate_generic_kernel(MlaValueGat
     p.out[out_off] = eval_mla_gate_scalar(total, gate_ptr);
   }
 }
+
+#else  // LAOYAO_MLA_VG_MXFP8 == 1
+
+__global__ __launch_bounds__(256) void mla_value_gate_splitk_reduce_mxfp8_kernel(
+    MlaValueGateParams p) {
+  const uint32_t bx = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+
+  if (p.swizzled != 0u && bx >= p.quant_ctas) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const uint32_t pad_tid = (bx - p.quant_ctas) * 256u + tid;
+    zero_swizzled_pad_rows(p.out_sf, pad_tid, p.n_col_blocks, p.T >> 7, p.T & 127u);
+    return;
+  }
+
+  const uint64_t total_groups = static_cast<uint64_t>(p.T) * static_cast<uint64_t>(p.G_total);
+  const uint32_t g_per_head = p.V >> 5;
+  const uint32_t lane_in_grp = tid & 3u;
+  const uint32_t grp_in_cta = tid >> 2;  // 0..63
+  const uint64_t step_groups = static_cast<uint64_t>(p.quant_ctas) * 64ull;
+  const float4* ws4_base = reinterpret_cast<const float4*>(p.workspace);
+  const uint64_t split_v4_stride = total_groups * 8ull;  // 32 floats = 8 float4 per group
+
+  pdl_wait();
+
+  for (uint64_t g_base = static_cast<uint64_t>(bx) * 64ull;
+       g_base < total_groups;
+       g_base += step_groups) {
+    const uint64_t gid = g_base + grp_in_cta;
+    const bool in_bounds = (gid < total_groups);
+
+    uint64_t t = 0ull;
+    uint32_t g = 0u;
+    float y[8];
+    float local_max = 0.0f;
+    if (in_bounds) {
+      t = gid / p.G_total;
+      g = static_cast<uint32_t>(gid - t * p.G_total);
+      const uint64_t v4_off = gid * 8ull + static_cast<uint64_t>(lane_in_grp) * 2ull;
+      float4 a0 = ws4_base[v4_off];
+      float4 a1 = ws4_base[v4_off + 1ull];
+      for (uint32_t s = 1u; s < p.split_k; ++s) {
+        const float4 b0 = ws4_base[static_cast<uint64_t>(s) * split_v4_stride + v4_off];
+        const float4 b1 = ws4_base[static_cast<uint64_t>(s) * split_v4_stride + v4_off + 1ull];
+        a0.x += b0.x; a0.y += b0.y; a0.z += b0.z; a0.w += b0.w;
+        a1.x += b1.x; a1.y += b1.y; a1.z += b1.z; a1.w += b1.w;
+      }
+      y[0] = a0.x; y[1] = a0.y; y[2] = a0.z; y[3] = a0.w;
+      y[4] = a1.x; y[5] = a1.y; y[6] = a1.z; y[7] = a1.w;
+      if (p.gate != nullptr) {
+        const uint32_t h = g / g_per_head;
+        const uint32_t g_in_head = g - h * g_per_head;
+        const uint32_t v_off = (g_in_head << 5) + (lane_in_grp << 3);
+        const __nv_bfloat16* gp = p.gate +
+            static_cast<int64_t>(t) * p.gate_t_stride +
+            static_cast<int64_t>(h) * p.gate_h_stride + v_off;
+        const uint4 gu = ((reinterpret_cast<uintptr_t>(gp) & 15u) == 0u)
+            ? ld128_evict(gp)
+            : ld_bf16x8_scalar(gp);
+        sigmoid_gate_f32x8(y, gu);
+      }
+      local_max = absmax8_f32(y);
+    }
+
+    const float amax = warp_reduce_max<4>(local_max);
+    uint32_t sf = 0u;
+    float inv_scale = 0.0f;
+    compute_mxfp8_scale(amax, sf, inv_scale);
+
+    if (in_bounds) {
+      scale_quant_store_e4m3x8(
+          p.out_q + gid * 32ull + static_cast<uint64_t>(lane_in_grp) * 8ull, y, inv_scale);
+      if (lane_in_grp == 0u) {
+        if (p.swizzled != 0u) {
+          uint8_t* sp = p.out_sf + swizzle_32_4_4_offset(
+              static_cast<int64_t>(t), static_cast<int64_t>(g), p.n_col_blocks);
+          st_u8(sp, sf);
+          if (p.pad_g > 0u && g == p.G_total - 1u) {
+            st_u8(sp + 1u, 0u);
+            if (p.pad_g >= 2u) st_u8(sp + 2u, 0u);
+            if (p.pad_g >= 3u) st_u8(sp + 3u, 0u);
+          }
+        } else {
+          st_u8(p.out_sf + gid, sf);
+        }
+      }
+    }
+  }
+
+  pdl_launch_dependents();
+}
+
+// ---------------------------------------------------------------------------
+// General Unaligned / Non-Div-8 K Fallback Kernel (MXFP8: 1 warp = 1 group of 32)
+// ---------------------------------------------------------------------------
+__global__ __launch_bounds__(128) void mla_value_gate_generic_mxfp8_kernel(MlaValueGateParams p) {
+  const uint32_t bx = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+
+  if (p.swizzled != 0u && bx >= p.quant_ctas) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const uint32_t pad_tid = (bx - p.quant_ctas) * 128u + tid;
+    zero_swizzled_pad_rows(p.out_sf, pad_tid, p.n_col_blocks, p.T >> 7, p.T & 127u);
+    return;
+  }
+
+  const uint32_t wid = tid >> 5;
+  const uint32_t lane = tid & 31u;
+  const uint64_t total_groups = static_cast<uint64_t>(p.T) * static_cast<uint64_t>(p.G_total);
+  const uint32_t g_per_head = p.V >> 5;
+  const uint64_t step_groups = static_cast<uint64_t>(p.quant_ctas) * 4ull;
+
+  pdl_wait();
+
+  for (uint64_t g_base = static_cast<uint64_t>(bx) * 4ull;
+       g_base < total_groups;
+       g_base += step_groups) {
+    const uint64_t gid = g_base + wid;
+    if (gid < total_groups) {
+      const uint64_t t = gid / p.G_total;
+      const uint32_t g = static_cast<uint32_t>(gid - t * p.G_total);
+      const uint32_t h = g / g_per_head;
+      const uint32_t g_in_head = g - h * g_per_head;
+      const uint32_t v = (g_in_head << 5) + lane;
+
+      const __nv_bfloat16* latent_row =
+          p.latent + static_cast<int64_t>(t) * p.latent_t_stride +
+          static_cast<int64_t>(h) * p.latent_h_stride;
+      const __nv_bfloat16* w_hv =
+          p.w_uv + static_cast<int64_t>(h) * p.w_head_stride +
+          static_cast<int64_t>(v) * p.w_v_stride;
+
+      float acc = 0.0f;
+      for (uint32_t k = 0u; k < p.K; ++k) {
+        const float lv = __bfloat162float(__ldg(latent_row + k));
+        const float wv = __bfloat162float(__ldg(w_hv + static_cast<int64_t>(k) * p.w_k_stride));
+        acc = fmaf(lv, wv, acc);
+      }
+      if (p.gate != nullptr) {
+        const __nv_bfloat16 gv = __ldg(
+            p.gate + static_cast<int64_t>(t) * p.gate_t_stride +
+            static_cast<int64_t>(h) * p.gate_h_stride + v);
+        acc = sigmoid_gate_f32_scalar(acc, gv);
+      }
+
+      float abs_a;
+      asm("abs.f32 %0, %1;" : "=f"(abs_a) : "f"(acc));
+      const float amax = warp_reduce_max<32>(abs_a);
+      uint32_t sf = 0u;
+      float inv_scale = 0.0f;
+      compute_mxfp8_scale(amax, sf, inv_scale);
+
+      p.out_q[gid * 32ull + lane] = scale_quant_e4m3_scalar(acc, inv_scale);
+      if (lane == 0u) {
+        if (p.swizzled != 0u) {
+          uint8_t* sp = p.out_sf + swizzle_32_4_4_offset(
+              static_cast<int64_t>(t), static_cast<int64_t>(g), p.n_col_blocks);
+          st_u8(sp, sf);
+          if (p.pad_g > 0u && g == p.G_total - 1u) {
+            st_u8(sp + 1u, 0u);
+            if (p.pad_g >= 2u) st_u8(sp + 2u, 0u);
+            if (p.pad_g >= 3u) st_u8(sp + 3u, 0u);
+          }
+        } else {
+          st_u8(p.out_sf + gid, sf);
+        }
+      }
+    }
+  }
+
+  pdl_launch_dependents();
+}
+
+#endif  // LAOYAO_MLA_VG_MXFP8
 
 // ---------------------------------------------------------------------------
 // Host Helpers: 3D TMA Encoding, SMEM Opt-In, Pure Geometric Dispatch
@@ -1588,6 +2403,9 @@ inline void launch_tc_128t(
     dim3 grid,
     const CUtensorMap& tma_lat,
     const CUtensorMap& tma_w,
+#if LAOYAO_MLA_VG_MXFP8
+    const CUtensorMap& tma_gate,
+#endif
     const MlaValueGateParams& p,
     cudaStream_t stream) {
   constexpr size_t kSmemBytes = smem_tc_128t<kBV, kStages>();
@@ -1604,7 +2422,11 @@ inline void launch_tc_128t(
   attr.val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = &attr;
   cfg.numAttrs = 1;
+#if LAOYAO_MLA_VG_MXFP8
+  TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&cfg, kfn, tma_lat, tma_w, tma_gate, p));
+#else
   TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&cfg, kfn, tma_lat, tma_w, p));
+#endif
 }
 
 // Pure geometric Split-K factor matching Python `mla_value_gate_split_k`.
@@ -1622,6 +2444,7 @@ inline uint32_t compute_split_k(uint32_t T, uint32_t H, uint32_t K, uint32_t V, 
   return min_u32(kMaxSplitK, min_u32(num_k_tiles, sk));
 }
 
+#if !LAOYAO_MLA_VG_MXFP8
 void RunMlaValueGate(
     tvm::ffi::TensorView latent_out,
     tvm::ffi::TensorView w_uv,
@@ -1630,20 +2453,29 @@ void RunMlaValueGate(
     tvm::ffi::TensorView workspace,
     int32_t w_uv_transposed,
     int32_t has_gate) {
+#else
+void RunMlaValueGate(
+    tvm::ffi::TensorView latent_out,
+    tvm::ffi::TensorView w_uv,
+    tvm::ffi::TensorView gate,
+    tvm::ffi::TensorView out_q,
+    tvm::ffi::TensorView out_sf,
+    tvm::ffi::TensorView workspace,
+    int32_t w_uv_transposed,
+    int32_t has_gate,
+    int32_t swizzled) {
+#endif
   TVM_FFI_ICHECK_EQ(latent_out.device().device_type, kDLCUDA);
   const int dev_id = latent_out.device().device_id;
   TVM_FFI_ICHECK_EQ(w_uv.device().device_type, kDLCUDA);
   TVM_FFI_ICHECK_EQ(w_uv.device().device_id, dev_id);
-  TVM_FFI_ICHECK_EQ(out.device().device_type, kDLCUDA);
-  TVM_FFI_ICHECK_EQ(out.device().device_id, dev_id);
   TVM_FFI_ICHECK_EQ(workspace.device().device_type, kDLCUDA);
   TVM_FFI_ICHECK_EQ(workspace.device().device_id, dev_id);
   TVM_FFI_ICHECK(is_fp32(workspace) && workspace.IsContiguous());
 
-  TVM_FFI_ICHECK(is_bf16(latent_out) && is_bf16(w_uv) && is_bf16(out));
+  TVM_FFI_ICHECK(is_bf16(latent_out) && is_bf16(w_uv));
   TVM_FFI_ICHECK_EQ(latent_out.ndim(), 3);
   TVM_FFI_ICHECK_EQ(w_uv.ndim(), 3);
-  TVM_FFI_ICHECK_EQ(out.ndim(), 3);
 
   const int64_t T64 = latent_out.size(0);
   const int64_t H64 = latent_out.size(1);
@@ -1675,10 +2507,46 @@ void RunMlaValueGate(
   TVM_FFI_ICHECK_LE(V64, static_cast<int64_t>(INT32_MAX));
   TVM_FFI_ICHECK(w_k_stride == 1 || w_v_stride == 1);
 
+#if !LAOYAO_MLA_VG_MXFP8
+  TVM_FFI_ICHECK_EQ(out.device().device_type, kDLCUDA);
+  TVM_FFI_ICHECK_EQ(out.device().device_id, dev_id);
+  TVM_FFI_ICHECK(is_bf16(out));
+  TVM_FFI_ICHECK_EQ(out.ndim(), 3);
   TVM_FFI_ICHECK_EQ(out.size(0), T64);
   TVM_FFI_ICHECK_EQ(out.size(1), H64);
   TVM_FFI_ICHECK_EQ(out.size(2), V64);
   TVM_FFI_ICHECK_EQ(out.stride(2), 1);
+#else
+  TVM_FFI_ICHECK_EQ(V64 & 31, 0);
+  const int64_t K_out64 = H64 * V64;
+  TVM_FFI_ICHECK_LE(K_out64, static_cast<int64_t>(INT32_MAX));
+  const int64_t G_total64 = K_out64 >> 5;
+  const int64_t n_col_blocks64 = (G_total64 + 3) >> 2;
+  const int64_t padded_T64 = ((T64 + 127) / 128) * 128;
+  const int64_t padded_G64 = n_col_blocks64 << 2;
+
+  TVM_FFI_ICHECK_EQ(out_q.device().device_type, kDLCUDA);
+  TVM_FFI_ICHECK_EQ(out_q.device().device_id, dev_id);
+  TVM_FFI_ICHECK(is_u8(out_q) && out_q.IsContiguous());
+  TVM_FFI_ICHECK_EQ(out_q.ndim(), 2);
+  TVM_FFI_ICHECK_EQ(out_q.size(0), T64);
+  TVM_FFI_ICHECK_EQ(out_q.size(1), K_out64);
+
+  TVM_FFI_ICHECK_EQ(out_sf.device().device_type, kDLCUDA);
+  TVM_FFI_ICHECK_EQ(out_sf.device().device_id, dev_id);
+  TVM_FFI_ICHECK(is_u8(out_sf) && out_sf.IsContiguous());
+  if (swizzled != 0) {
+    TVM_FFI_ICHECK_EQ(out_sf.numel(), padded_T64 * padded_G64);
+  } else {
+    TVM_FFI_ICHECK_EQ(out_sf.numel(), T64 * G_total64);
+  }
+  if (T64 > 0) {
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(out_q.data_ptr()) & 15u, 0u);
+    if (swizzled != 0) {
+      TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(out_sf.data_ptr()) & 15u, 0u);
+    }
+  }
+#endif
 
   int64_t gate_t_stride = 0;
   int64_t gate_h_stride = 0;
@@ -1711,7 +2579,12 @@ void RunMlaValueGate(
   p.latent = static_cast<const __nv_bfloat16*>(latent_out.data_ptr());
   p.w_uv = static_cast<const __nv_bfloat16*>(w_uv.data_ptr());
   p.gate = (has_gate != 0) ? static_cast<const __nv_bfloat16*>(gate.data_ptr()) : nullptr;
+#if !LAOYAO_MLA_VG_MXFP8
   p.out = static_cast<__nv_bfloat16*>(out.data_ptr());
+#else
+  p.out_q = static_cast<uint8_t*>(out_q.data_ptr());
+  p.out_sf = static_cast<uint8_t*>(out_sf.data_ptr());
+#endif
   p.workspace = static_cast<float*>(workspace.data_ptr());
   p.latent_t_stride = latent_out.stride(0);
   p.latent_h_stride = latent_out.stride(1);
@@ -1720,13 +2593,29 @@ void RunMlaValueGate(
   p.w_v_stride = w_v_stride;
   p.gate_t_stride = gate_t_stride;
   p.gate_h_stride = gate_h_stride;
+#if !LAOYAO_MLA_VG_MXFP8
   p.out_t_stride = out.stride(0);
   p.out_h_stride = out.stride(1);
+#endif
   p.T = static_cast<uint32_t>(T64);
   p.H = static_cast<uint32_t>(H64);
   p.K = static_cast<uint32_t>(K64);
   p.V = static_cast<uint32_t>(V64);
   p.split_k = 1u;
+#if LAOYAO_MLA_VG_MXFP8
+  p.swizzled = (swizzled != 0) ? 1u : 0u;
+  p.G_total = static_cast<uint32_t>(G_total64);
+  p.n_col_blocks = static_cast<uint32_t>(n_col_blocks64);
+  p.pad_g = static_cast<uint32_t>(padded_G64 - G_total64);
+  p.quant_ctas = 0u;
+  p.gate_tma_ok =
+      ((p.gate != nullptr) &&
+       ((reinterpret_cast<uintptr_t>(p.gate) & 15u) == 0u) &&
+       (p.T <= 1u || (p.gate_t_stride > 0 && (static_cast<uint64_t>(p.gate_t_stride) & 7ull) == 0ull)) &&
+       (p.H <= 1u || (p.gate_h_stride > 0 && (static_cast<uint64_t>(p.gate_h_stride) & 7ull) == 0ull)))
+          ? 1u
+          : 0u;
+#endif
 
   const bool k_contig = (w_k_stride == 1);
   const bool latent_tma_ok =
@@ -1755,41 +2644,75 @@ void RunMlaValueGate(
   if (latent_tma_ok && (w_kcontig_tma_ok || w_vcontig_tma_ok)) {
     const uint64_t sm64 = static_cast<uint64_t>(sm_count);
 
-    // 1. Large T (> 64) & V > 64: 128_T x 128_V (3 stages, 98 KiB -> 2 CTAs/SM)
+    // 1. Large T (> 64) & V > 64: 128_T x 128_V
+    //    BF16: 3 stages (97 KiB -> 2 CTAs/SM); MXFP8: 2 stages (65 KiB -> 3 CTAs/SM!)
     const uint32_t gt128 = div_ceil_u32(p.T, 128u);
     const uint32_t gv128 = div_ceil_u32(p.V, 128u);
     if (p.T > 64u && p.V > 64u && gv128 <= kGridMaxYZ &&
         static_cast<uint64_t>(gt128) * gv128 * p.H >= sm64) {
+      constexpr uint32_t kStages128 = LAOYAO_MLA_VG_MXFP8 ? 2u : 3u;
       const CUtensorMap tma_lat = make_bf16_tma_3d(
           p.latent, p.K, p.T, p.H, p.latent_t_stride, p.latent_h_stride, kBK, 128u);
+#if LAOYAO_MLA_VG_MXFP8
+      CUtensorMap tma_gate{};
+      if (p.gate_tma_ok != 0u) {
+        tma_gate = make_bf16_tma_3d(
+            p.gate, p.V, p.T, p.H, p.gate_t_stride, p.gate_h_stride, 64u, 128u);
+      }
+#endif
       const dim3 grid(gt128, gv128, p.H);
       if (k_contig) {
         const CUtensorMap tma_w = make_bf16_tma_3d(
             p.w_uv, p.K, p.V, p.H, p.w_v_stride, p.w_head_stride, kBK, 128u);
-        launch_tc_128t<128u, 3u, true, 0u>(dev_id, grid, tma_lat, tma_w, p, stream);
+#if LAOYAO_MLA_VG_MXFP8
+        launch_tc_128t<128u, kStages128, true, 0u>(dev_id, grid, tma_lat, tma_w, tma_gate, p, stream);
+#else
+        launch_tc_128t<128u, kStages128, true, 0u>(dev_id, grid, tma_lat, tma_w, p, stream);
+#endif
       } else {
         const CUtensorMap tma_w = make_bf16_tma_3d(
             p.w_uv, p.V, p.K, p.H, p.w_k_stride, p.w_head_stride, 64u, kBK);
-        launch_tc_128t<128u, 3u, false, 1u>(dev_id, grid, tma_lat, tma_w, p, stream);
+#if LAOYAO_MLA_VG_MXFP8
+        launch_tc_128t<128u, kStages128, false, 1u>(dev_id, grid, tma_lat, tma_w, tma_gate, p, stream);
+#else
+        launch_tc_128t<128u, kStages128, false, 1u>(dev_id, grid, tma_lat, tma_w, p, stream);
+#endif
       }
       return;
     }
 
-    // 2. Large T (> 64): 128_T x 64_V (4 stages, 98 KiB -> 2 CTAs/SM)
+    // 2. Large T (> 64): 128_T x 64_V
+    //    BF16: 4 stages (97 KiB -> 2 CTAs/SM); MXFP8: 3 stages (73 KiB -> 3 CTAs/SM!)
     const uint32_t gv64 = div_ceil_u32(p.V, 64u);
     if (p.T > 64u && gv64 <= kGridMaxYZ &&
         static_cast<uint64_t>(gt128) * gv64 * p.H >= sm64) {
+      constexpr uint32_t kStages64 = LAOYAO_MLA_VG_MXFP8 ? 3u : 4u;
       const CUtensorMap tma_lat = make_bf16_tma_3d(
           p.latent, p.K, p.T, p.H, p.latent_t_stride, p.latent_h_stride, kBK, 128u);
+#if LAOYAO_MLA_VG_MXFP8
+      CUtensorMap tma_gate{};
+      if (p.gate_tma_ok != 0u) {
+        tma_gate = make_bf16_tma_3d(
+            p.gate, p.V, p.T, p.H, p.gate_t_stride, p.gate_h_stride, 64u, 128u);
+      }
+#endif
       const dim3 grid(gt128, gv64, p.H);
       if (k_contig) {
         const CUtensorMap tma_w = make_bf16_tma_3d(
             p.w_uv, p.K, p.V, p.H, p.w_v_stride, p.w_head_stride, kBK, 64u);
-        launch_tc_128t<64u, 4u, true, 2u>(dev_id, grid, tma_lat, tma_w, p, stream);
+#if LAOYAO_MLA_VG_MXFP8
+        launch_tc_128t<64u, kStages64, true, 2u>(dev_id, grid, tma_lat, tma_w, tma_gate, p, stream);
+#else
+        launch_tc_128t<64u, kStages64, true, 2u>(dev_id, grid, tma_lat, tma_w, p, stream);
+#endif
       } else {
         const CUtensorMap tma_w = make_bf16_tma_3d(
             p.w_uv, p.V, p.K, p.H, p.w_k_stride, p.w_head_stride, 64u, kBK);
-        launch_tc_128t<64u, 4u, false, 3u>(dev_id, grid, tma_lat, tma_w, p, stream);
+#if LAOYAO_MLA_VG_MXFP8
+        launch_tc_128t<64u, kStages64, false, 3u>(dev_id, grid, tma_lat, tma_w, tma_gate, p, stream);
+#else
+        launch_tc_128t<64u, kStages64, false, 3u>(dev_id, grid, tma_lat, tma_w, p, stream);
+#endif
       }
       return;
     }
@@ -1845,6 +2768,7 @@ void RunMlaValueGate(
           launch_tc_64v<16u, 8u, false, true, 9u>(dev_id, grid, tma_w, tma_lat, p, stream);
         }
 
+#if !LAOYAO_MLA_VG_MXFP8
         const uint64_t total_elems =
             static_cast<uint64_t>(p.T) * static_cast<uint64_t>(p.H) * static_cast<uint64_t>(p.V);
         const uint64_t work_items = ((p.V & 3u) == 0u) ? (total_elems >> 2) : total_elems;
@@ -1856,6 +2780,24 @@ void RunMlaValueGate(
             dim3(256u),
             p,
             stream);
+#else
+        const uint64_t total_groups =
+            static_cast<uint64_t>(p.T) * static_cast<uint64_t>(p.G_total);
+        const uint64_t qctas64 = (total_groups + 63ull) >> 6;
+        const uint64_t cap64 = 4ull * static_cast<uint64_t>(sm_count);
+        const uint32_t qctas = static_cast<uint32_t>(qctas64 < cap64 ? qctas64 : cap64);
+        p.quant_ctas = qctas > 0u ? qctas : 1u;
+        const uint32_t pad_ctas =
+            (p.swizzled != 0u && (p.T & 127u) != 0u)
+                ? div_ceil_u32(p.n_col_blocks * 32u, 256u)
+                : 0u;
+        launch_pdl(
+            mla_value_gate_splitk_reduce_mxfp8_kernel,
+            dim3(p.quant_ctas + pad_ctas, 1u, 1u),
+            dim3(256u),
+            p,
+            stream);
+#endif
         return;
       }
 
@@ -1870,9 +2812,29 @@ void RunMlaValueGate(
   }
 
   // Generic alignment-free fallback (supports any K > 0, V > 0, unaligned strides)
+#if !LAOYAO_MLA_VG_MXFP8
   const uint32_t grid_v = div_ceil_u32(p.V, 4u);
   TVM_FFI_ICHECK_LE(grid_v, kGridMaxYZ);
   launch_pdl(mla_value_gate_generic_kernel, dim3(p.T, grid_v, p.H), dim3(128u), p, stream);
+#else
+  const uint64_t total_groups =
+      static_cast<uint64_t>(p.T) * static_cast<uint64_t>(p.G_total);
+  const uint64_t qctas64 = (total_groups + 3ull) >> 2;
+  constexpr uint64_t kMaxGenericCtas = 65535ull * 256ull;
+  const uint32_t qctas =
+      static_cast<uint32_t>(qctas64 < kMaxGenericCtas ? qctas64 : kMaxGenericCtas);
+  p.quant_ctas = qctas > 0u ? qctas : 1u;
+  const uint32_t pad_ctas =
+      (p.swizzled != 0u && (p.T & 127u) != 0u)
+          ? div_ceil_u32(p.n_col_blocks * 32u, 128u)
+          : 0u;
+  launch_pdl(
+      mla_value_gate_generic_mxfp8_kernel,
+      dim3(p.quant_ctas + pad_ctas, 1u, 1u),
+      dim3(128u),
+      p,
+      stream);
+#endif
 }
 
 #else

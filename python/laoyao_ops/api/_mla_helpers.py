@@ -11,9 +11,10 @@ zero `cutlass` runtime imports, and full CUDA Graph compatibility:
    (`BF16`, `FP8_E4M3`, `FP8_DS_MLA`) via O(1) `token_to_seq` lookup.
 3. `mla_q_concat_quant`: Single-pass 256b/128b vectorized `q_nope` + `q_pe` concatenation
    with optional static per-tensor FP8 E4M3FN quantization and zero-copy transposed inputs.
-4. `mla_value_gate`: Fused `bf16(bf16(latent @ W_UV) * bf16(sigmoid(gate)))`
-   (or pure `W_UV` BMM when `gate=None`) via unified Tensor Core MMA + optional Split-K,
-   supporting both K-contiguous and V-contiguous `W_UV`.
+4. `mla_value_gate`: Fused `latent @ W_UV` + optional `sigmoid(gate)` via unified Tensor Core
+   MMA + optional Split-K (both K-contiguous and V-contiguous `W_UV`), emitting either BF16
+   `[T, H, V]` (`out_mxfp8=False`) or direct OCP MXFP8 `(out_q, out_sf)` (`out_mxfp8=True`)
+   with in-kernel `SWIZZLE_32_4_4` or linear scales.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from laoyao_ops._core.dtypes import KVCacheFormat
 from laoyao_ops._core.loader import require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 from laoyao_ops._core.workspace import get_typed_workspace
+from laoyao_ops.api.quant import mxfp8_swizzled_scale_shape
 from laoyao_ops.kernels.sm100.mla_dsa.cache.mla_q_value import mla_value_gate_workspace_elems
 
 __all__ = [
@@ -55,7 +57,13 @@ _MLA_Q_CONCAT_KEYS: dict[bool, StaticKey] = {
     True: canonicalize_key(out_dtype="fp8_e4m3"),
 }
 
-_MLA_VALUE_GATE_KEY: StaticKey = canonicalize_key(dtype="bf16")
+_MLA_VALUE_GATE_KEYS: dict[bool, StaticKey] = {
+    False: canonicalize_key(dtype="bf16"),
+    True: canonicalize_key(dtype="bf16", out_dtype="mxfp8"),
+}
+_MXFP8_SF_DTYPES: tuple[torch.dtype, ...] = tuple(
+    dt for dt in (torch.uint8, getattr(torch, "float8_e8m0fnu", None)) if dt is not None
+)
 _SM_COUNT_CACHE: dict[int, int] = {}
 
 
@@ -575,17 +583,37 @@ def mla_value_gate(
     *,
     w_uv_transposed: bool = False,
     out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """Fused MLA value projection (`W_UV`) and optional sigmoid output gate.
+    out_mxfp8: bool = False,
+    swizzled: bool = True,
+    out_q: Optional[torch.Tensor] = None,
+    out_sf: Optional[torch.Tensor] = None,
+) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """Fused MLA value projection (`W_UV`), optional sigmoid output gate, and optional MXFP8 output.
 
     Computes via unified Blackwell SM103 Tensor Core MMA (with optional PDL Split-K when
     the base tile grid under-fills the GPU):
-      `out[t, h, :] = bf16(bf16(latent_out[t, h, :] @ W_UV[h]) * bf16(sigmoid(gate[t, h, :])))`
-    or `bf16(latent_out[t, h, :] @ W_UV[h])` when `gate is None`.
+      - `out_mxfp8=False`: returns BF16 `[T, H, V]` computing
+        `bf16(bf16(latent_out[t, h, :] @ W_UV[h]) * bf16(sigmoid(gate[t, h, :])))`
+        (or `bf16(latent_out[t, h, :] @ W_UV[h])` when `gate is None`).
+      - `out_mxfp8=True`: directly quantizes the FP32 MMA + optional sigmoid gate output into
+        OCP MXFP8 (`group_size=32`, E4M3FN + UE8M0 RCEIL) returning `(out_q, out_sf)` with
+        `out_q: [T, H*V]` (`float8_e4m3fn`) and `out_sf` in `SWIZZLE_32_4_4` (all padding bytes
+        zeroed in-kernel) or linear `[T, (H*V)//32]` layout.
     """
     op = "mla_value_gate"
     if not isinstance(w_uv_transposed, bool):
         raise ValueError(f"{op}: w_uv_transposed must be a bool, got {type(w_uv_transposed).__name__}")
+    if not isinstance(out_mxfp8, bool):
+        raise ValueError(f"{op}: out_mxfp8 must be a bool, got {type(out_mxfp8).__name__}")
+    if not out_mxfp8:
+        if out_q is not None or out_sf is not None:
+            raise ValueError(f"{op}: out_q and out_sf require out_mxfp8=True")
+    else:
+        if out is not None:
+            raise ValueError(f"{op}: out cannot be specified when out_mxfp8=True; use out_q and out_sf")
+        if not isinstance(swizzled, bool):
+            raise ValueError(f"{op}: swizzled must be a bool, got {type(swizzled).__name__}")
+
     if not isinstance(latent_out, torch.Tensor) or not latent_out.is_cuda:
         raise ValueError(f"{op}: latent_out must be a CUDA tensor")
     dev = latent_out.device
@@ -670,34 +698,130 @@ def mla_value_gate(
     else:
         gate_arg, has_gate = _dummy(torch.bfloat16, (1, 1, 1), dev), 0
 
-    out_shape = (num_tokens, num_heads, v_dim)
-    if out is None:
-        out_buf = torch.empty(out_shape, dtype=torch.bfloat16, device=dev)
+    inps = [latent_out, w_uv] if gate is None else [latent_out, w_uv, gate]
+
+    if not out_mxfp8:
+        out_shape = (num_tokens, num_heads, v_dim)
+        if out is None:
+            out_buf = torch.empty(out_shape, dtype=torch.bfloat16, device=dev)
+        else:
+            _check_same_cuda(op, dev, out)
+            if (
+                out.ndim != 3
+                or out.shape != out_shape
+                or out.dtype != torch.bfloat16
+                or out.stride(2) != 1
+                or out.stride(0) < 0
+                or out.stride(1) < 0
+            ):
+                raise ValueError(
+                    f"{op}: out must be bfloat16 {out_shape} with stride(2)==1, "
+                    f"got shape={tuple(out.shape)}, dtype={out.dtype}, stride={out.stride()}"
+                )
+            _check_non_overlapping(op, out, inps)
+            out_buf = out
+
+        fn = require_aot_kernel(op, _MLA_VALUE_GATE_KEYS[False], device_index=dev.index)
+        if num_tokens == 0:
+            return out_buf
+
+        ws_elems = mla_value_gate_workspace_elems(
+            num_tokens, num_heads, kv_dim, v_dim, _get_sm_count(dev)
+        )
+        workspace = get_typed_workspace("mla_value_gate_splitk", max(1, ws_elems), torch.float32, dev)
+        fn(latent_out, w_uv, gate_arg, out_buf, workspace, 1 if w_uv_transposed else 0, has_gate)
+        return out_buf
+
+    if (v_dim % 32) != 0:
+        raise ValueError(f"{op} (out_mxfp8=True): v_dim must be divisible by 32, got v_dim={v_dim}")
+    out_k = num_heads * v_dim
+    if out_k > _INT32_MAX:
+        raise ValueError(f"{op} (out_mxfp8=True): H * V = {out_k} exceeds {_INT32_MAX}")
+
+    q_shape = (num_tokens, out_k)
+    if out_q is None:
+        out_q_buf = torch.empty(q_shape, dtype=torch.float8_e4m3fn, device=dev)
     else:
-        _check_same_cuda(op, dev, out)
+        _check_same_cuda(op, dev, out_q)
         if (
-            out.ndim != 3
-            or out.shape != out_shape
-            or out.dtype != torch.bfloat16
-            or out.stride(2) != 1
-            or out.stride(0) < 0
-            or out.stride(1) < 0
+            out_q.ndim != 2
+            or out_q.shape != q_shape
+            or out_q.dtype != torch.float8_e4m3fn
+            or not out_q.is_contiguous()
         ):
             raise ValueError(
-                f"{op}: out must be bfloat16 {out_shape} with stride(2)==1, "
-                f"got shape={tuple(out.shape)}, dtype={out.dtype}, stride={out.stride()}"
+                f"{op} (out_mxfp8=True): out_q must be contiguous CUDA float8_e4m3fn of shape "
+                f"{q_shape} on {dev}, got shape={tuple(out_q.shape)}, dtype={out_q.dtype}"
             )
-        inps = [latent_out, w_uv] if gate is None else [latent_out, w_uv, gate]
-        _check_non_overlapping(op, out, inps)
-        out_buf = out
+        out_q_buf = out_q
 
-    fn = require_aot_kernel(op, _MLA_VALUE_GATE_KEY, device_index=dev.index)
+    if swizzled:
+        padded_t, padded_g = mxfp8_swizzled_scale_shape(num_tokens, out_k)
+        expected_sf_numel = padded_t * padded_g
+        if out_sf is None:
+            out_sf_buf = torch.empty((padded_t, padded_g), dtype=torch.uint8, device=dev)
+        else:
+            _check_same_cuda(op, dev, out_sf)
+            if (
+                out_sf.dtype not in _MXFP8_SF_DTYPES
+                or not out_sf.is_contiguous()
+                or tuple(out_sf.shape) not in ((padded_t, padded_g), (expected_sf_numel,))
+            ):
+                raise ValueError(
+                    f"{op} (out_mxfp8=True, swizzled=True): out_sf must be contiguous CUDA uint8 "
+                    f"or float8_e8m0fnu of shape ({padded_t}, {padded_g}) or ({expected_sf_numel},) "
+                    f"on {dev}, got shape={tuple(out_sf.shape)}, dtype={out_sf.dtype}"
+                )
+            out_sf_buf = out_sf
+        out_sf_arg = out_sf_buf.view(torch.uint8).view(-1)
+    else:
+        sf_shape = (num_tokens, out_k // 32)
+        if out_sf is None:
+            out_sf_buf = torch.empty(sf_shape, dtype=torch.uint8, device=dev)
+        else:
+            _check_same_cuda(op, dev, out_sf)
+            if (
+                out_sf.dtype not in _MXFP8_SF_DTYPES
+                or not out_sf.is_contiguous()
+                or tuple(out_sf.shape) != sf_shape
+            ):
+                raise ValueError(
+                    f"{op} (out_mxfp8=True, swizzled=False): out_sf must be contiguous CUDA uint8 "
+                    f"or float8_e8m0fnu of shape {sf_shape} on {dev}, "
+                    f"got shape={tuple(out_sf.shape)}, dtype={out_sf.dtype}"
+                )
+            out_sf_buf = out_sf
+        out_sf_arg = out_sf_buf.view(torch.uint8).view(sf_shape)
+
+    if _buffers_overlap(out_q_buf, out_sf_buf):
+        raise ValueError(f"{op} (out_mxfp8=True): out_q and out_sf must not alias or overlap")
+    _check_non_overlapping(op, out_q_buf, inps)
+    _check_non_overlapping(op, out_sf_buf, inps)
+
+    if num_tokens > 0:
+        if (out_q_buf.data_ptr() & 15) != 0:
+            raise ValueError(f"{op} (out_mxfp8=True): out_q must be 16-byte aligned")
+        if swizzled and (out_sf_buf.data_ptr() & 15) != 0:
+            raise ValueError(f"{op} (out_mxfp8=True, swizzled=True): out_sf must be 16-byte aligned")
+
+    fn = require_aot_kernel(op, _MLA_VALUE_GATE_KEYS[True], device_index=dev.index)
     if num_tokens == 0:
-        return out_buf
+        return out_q_buf, out_sf_buf
 
     ws_elems = mla_value_gate_workspace_elems(
         num_tokens, num_heads, kv_dim, v_dim, _get_sm_count(dev)
     )
     workspace = get_typed_workspace("mla_value_gate_splitk", max(1, ws_elems), torch.float32, dev)
-    fn(latent_out, w_uv, gate_arg, out_buf, workspace, 1 if w_uv_transposed else 0, has_gate)
-    return out_buf
+    out_q_arg = out_q_buf.view(torch.uint8).view(num_tokens, out_k)
+    fn(
+        latent_out,
+        w_uv,
+        gate_arg,
+        out_q_arg,
+        out_sf_arg,
+        workspace,
+        1 if w_uv_transposed else 0,
+        has_gate,
+        1 if swizzled else 0,
+    )
+    return out_q_buf, out_sf_buf

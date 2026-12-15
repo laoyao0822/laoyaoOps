@@ -1,8 +1,8 @@
 """Blackwell SM100/SM103 offline-compiled CUDA AOT specs for MLA Q concat/quant and Value+Gate.
 
-Provides `get_mla_q_value_aot_specs()` returning the 3 `CudaAotSpec` build units:
+Provides `get_mla_q_value_aot_specs()` returning the 4 `CudaAotSpec` build units:
 - `mla_q_concat_quant` x (`out_dtype="bf16"`, `out_dtype="fp8_e4m3"`)
-- `mla_value_gate` (`dtype="bf16"`)
+- `mla_value_gate` x (`dtype="bf16"`, `dtype="bf16", out_dtype="mxfp8"`)
 """
 
 from __future__ import annotations
@@ -77,10 +77,26 @@ def get_mla_q_value_aot_specs() -> list[CudaAotSpec]:
             op_name="mla_value_gate",
             static_key=canonicalize_key(dtype="bf16"),
             source_path=src,
-            extra_nvcc_flags=("-DLAOYAO_MLA_QV_OP=1",),
+            extra_nvcc_flags=(
+                "-DLAOYAO_MLA_QV_OP=1",
+                "-DLAOYAO_MLA_VG_MXFP8=0",
+            ),
             description=(
                 "Blackwell SM100/SM103 fused MLA value projection + sigmoid output gate "
                 "(5th-gen tcgen05.mma + 3D TMA with adaptive (BT,BV) tiling + optional Split-K)"
+            ),
+        ),
+        CudaAotSpec(
+            op_name="mla_value_gate",
+            static_key=canonicalize_key(dtype="bf16", out_dtype="mxfp8"),
+            source_path=src,
+            extra_nvcc_flags=(
+                "-DLAOYAO_MLA_QV_OP=1",
+                "-DLAOYAO_MLA_VG_MXFP8=1",
+            ),
+            description=(
+                "Blackwell SM100/SM103 fused MLA value projection + optional sigmoid gate + "
+                "OCP MXFP8 (E4M3FN + UE8M0 RCEIL SWIZZLE_32_4_4 / linear) direct epilogue"
             ),
         ),
     ]
