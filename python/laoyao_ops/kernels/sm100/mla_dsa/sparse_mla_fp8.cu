@@ -447,6 +447,45 @@ __device__ __forceinline__ void tc_ld_32x32b_x16(uint32_t taddr, float* r) {
       : "memory");
 }
 
+__device__ __forceinline__ void fma2_rn(
+    float& a0, float& a1, float b0, float b1, float c0, float c1) {
+  asm("{\n\t"
+      ".reg .b64 ra, rb, rc, rd;\n\t"
+      "mov.b64 ra, {%0, %1};\n\t"
+      "mov.b64 rb, {%2, %3};\n\t"
+      "mov.b64 rc, {%4, %5};\n\t"
+      "fma.rn.f32x2 rd, ra, rb, rc;\n\t"
+      "mov.b64 {%0, %1}, rd;\n\t"
+      "}"
+      : "+f"(a0), "+f"(a1)
+      : "f"(b0), "f"(b1), "f"(c0), "f"(c1));
+}
+
+__device__ __forceinline__ void add2_rn(float& a0, float& a1, float b0, float b1) {
+  asm("{\n\t"
+      ".reg .b64 ra, rb, rd;\n\t"
+      "mov.b64 ra, {%0, %1};\n\t"
+      "mov.b64 rb, {%2, %3};\n\t"
+      "add.rn.f32x2 rd, ra, rb;\n\t"
+      "mov.b64 {%0, %1}, rd;\n\t"
+      "}"
+      : "+f"(a0), "+f"(a1)
+      : "f"(b0), "f"(b1));
+}
+
+__device__ __forceinline__ void mul2_rn(
+    float a0, float a1, float b0, float b1, float& c0, float& c1) {
+  asm("{\n\t"
+      ".reg .b64 ra, rb, rd;\n\t"
+      "mov.b64 ra, {%2, %3};\n\t"
+      "mov.b64 rb, {%4, %5};\n\t"
+      "mul.rn.f32x2 rd, ra, rb;\n\t"
+      "mov.b64 {%0, %1}, rd;\n\t"
+      "}"
+      : "=f"(c0), "=f"(c1)
+      : "f"(a0), "f"(a1), "f"(b0), "f"(b1));
+}
+
 __device__ __forceinline__ void tc_st_32x32b_x16(uint32_t taddr, const float* r) {
   asm volatile(
       "tcgen05.st.sync.aligned.32x32b.x16.b32 [%16], "
@@ -529,14 +568,14 @@ __device__ __forceinline__ const uint8_t* kv_row_ptr(const SparseMlaFp8Params& p
 template <uint32_t kN>
 struct alignas(128) SparseMlaFp8Smem {
   alignas(128) uint8_t kv_v[2][4][kChunk][128]; // 131,072 B (continuous cross-token 2-stage KV_V ring!)
-  alignas(128) uint8_t kv_pe[2][kChunk][64];    //  16,384 B
-  alignas(128) uint8_t pt[kChunk][128];         //  16,384 B (SW128 P^T[128, 128], cols 0..kN-1 active)
+  alignas(128) uint8_t kv_pe[kChunk][64];       //   8,192 B (1-stage SW64 KV_PE: released right after 2 PE MMAs!)
+  alignas(128) uint8_t pt[2][kChunk][128];      //  32,768 B (2-stage SW128 P^T[128, 128] -> 0 PV wait in Softmax!)
   alignas(128) uint8_t q_v[4][kN][128];         //  49,152 B (kN=96)
   alignas(128) uint8_t q_pe[kN][64];            //   6,144 B (kN=96)
   alignas(16) uint16_t key_valid_u16[2][8];     //      32 B (per-stage 128-key validity bitmask from 8 Prod warps!)
-  alignas(16) float m_warp[2][4][kN];           //   3,072 B (double-buffered across even/odd chunks -> 1 barrier/chunk!)
+  alignas(16) float m_warp[4][kN];              //   1,536 B (reused for final l_acc reduction)
   alignas(16) float bias_wg[kFp8SoftWGs<kN>][kN / kFp8SoftWGs<kN>];    // 384 B (WG broadcast LDS.128 -> 0 SHFL.IDX!)
-  alignas(16) float thresh_wg[kFp8SoftWGs<kN>][kN / kFp8SoftWGs<kN>];  // 384 B (raw lazy-max threshold -> skip CREDUX!)
+  alignas(16) float delta_wg[kFp8SoftWGs<kN>][kN / kFp8SoftWGs<kN>];   // 384 B (slow-path bias delta broadcast)
   alignas(16) float m_run[kN];                  //     384 B (written once before epilogue)
   alignas(16) float l_run[kN];                  //     384 B (written once before epilogue)
   alignas(16) float alpha[kN];                  //     384 B (epilogue inv_l = k_scale / l_val)
@@ -544,14 +583,14 @@ struct alignas(128) SparseMlaFp8Smem {
   alignas(8) uint64_t mbar_kv_full_p1[2];       // kv_v[st][2..3] ready
   alignas(8) uint64_t mbar_kv_empty_p0[2];      // PV finished d=0..1 of stage st
   alignas(8) uint64_t mbar_kv_empty_p1[2];      // PV finished d=2..3 of stage st
-  alignas(8) uint64_t mbar_pe_full[2];          // kv_pe[st] ready (from Control-WG Warps 2-3!)
-  alignas(8) uint64_t mbar_pe_empty[2];         // QK finished reading kv_pe[st] (released BEFORE PV!)
+  alignas(8) uint64_t mbar_pe_full;             // kv_pe ready (from Control-WG Warps 2-3!)
+  alignas(8) uint64_t mbar_pe_empty;            // QK finished 2 PE MMAs on kv_pe
   alignas(8) uint64_t mbar_q_ready;
   alignas(8) uint64_t mbar_q_empty;
   alignas(8) uint64_t mbar_qk_done;
   alignas(8) uint64_t mbar_s_free;
   alignas(8) uint64_t mbar_p_ready;
-  alignas(8) uint64_t mbar_pv_step_done;
+  alignas(8) uint64_t mbar_pv_done[2];
   alignas(4) uint32_t tmem_base;
   alignas(4) uint32_t tail_t_idx;
   alignas(4) uint32_t tail_h_base;
@@ -706,16 +745,15 @@ sparse_mla_fp8_kernel(
     mbar_init(&smem_init.mbar_kv_empty_p0[1], 1u);
     mbar_init(&smem_init.mbar_kv_empty_p1[0], 1u);
     mbar_init(&smem_init.mbar_kv_empty_p1[1], 1u);
-    mbar_init(&smem_init.mbar_pe_full[0], kPeThreads);
-    mbar_init(&smem_init.mbar_pe_full[1], kPeThreads);
-    mbar_init(&smem_init.mbar_pe_empty[0], 1u);
-    mbar_init(&smem_init.mbar_pe_empty[1], 1u);
+    mbar_init(&smem_init.mbar_pe_full, kPeThreads);
+    mbar_init(&smem_init.mbar_pe_empty, 1u);
     mbar_init(&smem_init.mbar_q_ready, 1u);
     mbar_init(&smem_init.mbar_q_empty, 1u);
     mbar_init(&smem_init.mbar_qk_done, 1u);
     mbar_init(&smem_init.mbar_s_free, kSoftThreads);
     mbar_init(&smem_init.mbar_p_ready, kSoftThreads);
-    mbar_init(&smem_init.mbar_pv_step_done, 1u);
+    mbar_init(&smem_init.mbar_pv_done[0], 1u);
+    mbar_init(&smem_init.mbar_pv_done[1], 1u);
     fence_barrier_init();
   }
   if ((threadIdx.x >> 5) == kMmaWarp) {
@@ -796,8 +834,10 @@ sparse_mla_fp8_kernel(
         }
       }
 
+      constexpr float kXThresh = kLog2PScale + kLazyMargin - 1e-3f;
       float m_run_0 = -INFINITY;
       float m_run_1 = -INFINITY;
+      uint32_t need_init = 1u;
       float l_acc[kWgHTiles][kTileH];
 #pragma unroll
       for (uint32_t ht = 0u; ht < kWgHTiles; ++ht) {
@@ -839,31 +879,62 @@ sparse_mla_fp8_kernel(
           }
         }
 
-        // Fast-path lazy-max check (c >= 1): 12x broadcast LDS.128 + FSETP.GT.OR + 1-instr bar.red.or.pred!
-        // With 4-bit FP8 E4M3FN headroom (kLazyMargin=4.0), ~98%+ of chunks skip all 48 CREDUX + m_warp + m_run!
-        uint32_t need_slow = (c == 0u) ? 1u : 0u;
-        if (c > 0u) {
-          uint32_t over = 0u;
-          if (key_valid) {
+        auto emit_pass2 = [&]() {
 #pragma unroll
-            for (uint32_t ht = 0u; ht < kWgHTiles; ++ht) {
+          for (uint32_t ht = 0u; ht < kWgHTiles; ++ht) {
+            uint32_t packed[4];
 #pragma unroll
-              for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
-                const uint32_t j0 = 4u * q4;
-                const float4 tv = *reinterpret_cast<const float4*>(&smem.thresh_wg[wg][ht * kTileH + j0]);
-                over |= static_cast<uint32_t>(s_all[ht][j0 + 0u] > tv.x);
-                over |= static_cast<uint32_t>(s_all[ht][j0 + 1u] > tv.y);
-                over |= static_cast<uint32_t>(s_all[ht][j0 + 2u] > tv.z);
-                over |= static_cast<uint32_t>(s_all[ht][j0 + 3u] > tv.w);
-              }
+            for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
+              const uint32_t j0 = 4u * q4;
+              const float p0 = fast_exp2(s_all[ht][j0 + 0u]);
+              const float p1 = fast_exp2(s_all[ht][j0 + 1u]);
+              const float p2 = fast_exp2(s_all[ht][j0 + 2u]);
+              const float p3 = fast_exp2(s_all[ht][j0 + 3u]);
+              packed[q4] = pack_f32x4_to_e4m3x4(p0, p1, p2, p3);
+              add2_rn(l_acc[ht][j0 + 0u], l_acc[ht][j0 + 1u], p0, p1);
+              add2_rn(l_acc[ht][j0 + 2u], l_acc[ht][j0 + 3u], p2, p3);
+            }
+            reinterpret_cast<uint4*>(smem.pt[qk_par][tid_loc])[(wg_ht_start + ht) ^ pt_row_sw] =
+                make_uint4(packed[0], packed[1], packed[2], packed[3]);
+          }
+          fence_proxy_async_shared();
+          mbar_arrive(&smem.mbar_p_ready);
+          ++qk_seq;
+        };
+
+        // Half-LDS fused fast-path (c >= 1): 4-wide preloaded LDS.128 neg-bias + FFMA2 + 4-way FMNMX tree + bar.red.or!
+        const bool transformed = (c > 0u) && (need_init == 0u);
+        if (transformed) {
+          float ms0 = -INFINITY, ms1 = -INFINITY, ms2 = -INFINITY, ms3 = -INFINITY;
+#pragma unroll
+          for (uint32_t ht = 0u; ht < kWgHTiles; ++ht) {
+            float4 bv[4];
+#pragma unroll
+            for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
+              bv[q4] = *reinterpret_cast<const float4*>(&smem.bias_wg[wg][ht * kTileH + 4u * q4]);
+            }
+#pragma unroll
+            for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
+              const uint32_t j0 = 4u * q4;
+              fma2_rn(s_all[ht][j0 + 0u], s_all[ht][j0 + 1u], softmax_scale_log2, softmax_scale_log2, bv[q4].x, bv[q4].y);
+              fma2_rn(s_all[ht][j0 + 2u], s_all[ht][j0 + 3u], softmax_scale_log2, softmax_scale_log2, bv[q4].z, bv[q4].w);
+              const float qmax = fmaxf(fmaxf(s_all[ht][j0 + 0u], s_all[ht][j0 + 1u]),
+                                       fmaxf(s_all[ht][j0 + 2u], s_all[ht][j0 + 3u]));
+              if (q4 == 0u)      ms0 = fmaxf(ms0, qmax);
+              else if (q4 == 1u) ms1 = fmaxf(ms1, qmax);
+              else if (q4 == 2u) ms2 = fmaxf(ms2, qmax);
+              else               ms3 = fmaxf(ms3, qmax);
             }
           }
-          need_slow = bar_red_or_wg(wg, over);
+          const float max_s = fmaxf(fmaxf(ms0, ms1), fmaxf(ms2, ms3));
+          if (bar_red_or_wg(wg, static_cast<uint32_t>(max_s > kXThresh)) == 0u) {
+            emit_pass2();
+            continue;
+          }
         }
 
-        bool waited_pv = false;
-        if (need_slow != 0u) {
-          // Slow path (c == 0 or rare >4-bit max jump): exact CREDUX + m_run/bias/thresh update + TMEM rescale
+        {
+          // Slow path (c == 0 or rare >4-bit max jump): exact CREDUX + m_run/bias/delta update + TMEM rescale
 #pragma unroll
           for (uint32_t ht = 0u; ht < kWgHTiles; ++ht) {
             const uint32_t h_off = wg_h_start + ht * kTileH;
@@ -875,33 +946,35 @@ sparse_mla_fp8_kernel(
               const float wm2 = redux_max_f32(s_all[ht][j0 + 2u]);
               const float wm3 = redux_max_f32(s_all[ht][j0 + 3u]);
               if (lane == 0u) {
-                *reinterpret_cast<float4*>(&smem.m_warp[qk_par][w_loc][h_off + j0]) =
+                *reinterpret_cast<float4*>(&smem.m_warp[w_loc][h_off + j0]) =
                     make_float4(wm0, wm1, wm2, wm3);
               }
             }
           }
           bar_sync_wg(wg);
 
-          const float inv_scale_log2 = (softmax_scale_log2 > 0.0f) ? (1.0f / softmax_scale_log2) : 0.0f;
           auto update_m_run = [&](uint32_t lane_lim, uint32_t h_off_loc, float& m_run_ref, float& al_out) -> uint32_t {
             al_out = 1.0f;
             if (lane < lane_lim) {
               const uint32_t h = wg_h_start + h_off_loc + lane;
               const float cm_raw = fmaxf(
-                  fmaxf(smem.m_warp[qk_par][0][h], smem.m_warp[qk_par][1][h]),
-                  fmaxf(smem.m_warp[qk_par][2][h], smem.m_warp[qk_par][3][h]));
-              const float cm = cm_raw * softmax_scale_log2;
+                  fmaxf(smem.m_warp[0][h], smem.m_warp[1][h]),
+                  fmaxf(smem.m_warp[2][h], smem.m_warp[3][h]));
+              const float cm = (cm_raw > -INFINITY)
+                                   ? (transformed ? (cm_raw + (m_run_ref - kLog2PScale))
+                                                  : (cm_raw * softmax_scale_log2))
+                                   : -INFINITY;
+              float delta_b = 0.0f;
               if (m_run_ref == -INFINITY) {
                 m_run_ref = cm;
               } else if (cm > m_run_ref + kLazyMargin) {
-                al_out = fast_exp2(m_run_ref - cm);
+                delta_b = m_run_ref - cm;
+                al_out = fast_exp2(delta_b);
                 m_run_ref = cm;
               }
               if (w_loc == 0u) {
-                smem.bias_wg[wg][h_off_loc + lane] = (m_run_ref > -INFINITY) ? (m_run_ref - kLog2PScale) : 0.0f;
-                smem.thresh_wg[wg][h_off_loc + lane] = (m_run_ref > -INFINITY && inv_scale_log2 > 0.0f)
-                                                           ? ((m_run_ref + kLazyMargin - 1e-3f) * inv_scale_log2)
-                                                           : -INFINITY;
+                smem.bias_wg[wg][h_off_loc + lane] = (m_run_ref > -INFINITY) ? (kLog2PScale - m_run_ref) : 0.0f;
+                smem.delta_wg[wg][h_off_loc + lane] = delta_b;
               }
             }
             return (c > 0u) ? __ballot_sync(0xFFFFFFFFu, (lane < lane_lim) && (al_out != 1.0f)) : 0u;
@@ -913,13 +986,18 @@ sparse_mla_fp8_kernel(
           if constexpr (kWgHTiles > 2u) {
             rmask1 = update_m_run(16u, 32u, m_run_1, my_al_1);
           }
+          uint32_t my_uninit = ((lane < kWgHeads) && (m_run_0 == -INFINITY)) ? 1u : 0u;
+          if constexpr (kWgHTiles > 2u) {
+            my_uninit |= ((lane < 16u) && (m_run_1 == -INFINITY)) ? 1u : 0u;
+          }
+          need_init = (__ballot_sync(0xFFFFFFFFu, my_uninit != 0u) != 0u) ? 1u : 0u;
           bar_sync_wg(wg);
 
           if ((rmask0 | rmask1) != 0u) {
             if ((c & 1u) != 0u) {
-              mbar_wait_cta(&smem.mbar_pv_step_done, (qk_seq - 1u) & 1u);
+              const uint32_t g_prev = qk_seq - 1u;
+              mbar_wait_cta(&smem.mbar_pv_done[g_prev & 1u], (g_prev >> 1) & 1u);
               tc_fence_after();
-              waited_pv = true;
             }
 #pragma unroll
             for (uint32_t ht = 0u; ht < kWgHTiles; ++ht) {
@@ -949,43 +1027,27 @@ sparse_mla_fp8_kernel(
                 tc_wait_st();
               }
             }
+            tc_fence_before();
+          }
+
+#pragma unroll
+          for (uint32_t ht = 0u; ht < kWgHTiles; ++ht) {
+#pragma unroll
+            for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
+              const uint32_t j0 = 4u * q4;
+              if (transformed) {
+                const float4 dv = *reinterpret_cast<const float4*>(&smem.delta_wg[wg][ht * kTileH + j0]);
+                add2_rn(s_all[ht][j0 + 0u], s_all[ht][j0 + 1u], dv.x, dv.y);
+                add2_rn(s_all[ht][j0 + 2u], s_all[ht][j0 + 3u], dv.z, dv.w);
+              } else {
+                const float4 bv = *reinterpret_cast<const float4*>(&smem.bias_wg[wg][ht * kTileH + j0]);
+                fma2_rn(s_all[ht][j0 + 0u], s_all[ht][j0 + 1u], softmax_scale_log2, softmax_scale_log2, bv.x, bv.y);
+                fma2_rn(s_all[ht][j0 + 2u], s_all[ht][j0 + 3u], softmax_scale_log2, softmax_scale_log2, bv.z, bv.w);
+              }
+            }
           }
         }
-
-        // Pass 2: 12x broadcast LDS.128 + reg-buffered pt_reg -> 100% overlapped with PV(2k) on odd chunks!
-        uint4 pt_reg[kWgHTiles];
-#pragma unroll
-        for (uint32_t ht = 0u; ht < kWgHTiles; ++ht) {
-          uint32_t packed[4];
-#pragma unroll
-          for (uint32_t q4 = 0u; q4 < 4u; ++q4) {
-            const uint32_t j0 = 4u * q4;
-            const float4 bv = *reinterpret_cast<const float4*>(&smem.bias_wg[wg][ht * kTileH + j0]);
-            const float p0 = fast_exp2(__fmaf_rn(s_all[ht][j0 + 0u], softmax_scale_log2, -bv.x));
-            const float p1 = fast_exp2(__fmaf_rn(s_all[ht][j0 + 1u], softmax_scale_log2, -bv.y));
-            const float p2 = fast_exp2(__fmaf_rn(s_all[ht][j0 + 2u], softmax_scale_log2, -bv.z));
-            const float p3 = fast_exp2(__fmaf_rn(s_all[ht][j0 + 3u], softmax_scale_log2, -bv.w));
-            packed[q4] = pack_f32x4_to_e4m3x4(p0, p1, p2, p3);
-            l_acc[ht][j0 + 0u] += p0;
-            l_acc[ht][j0 + 1u] += p1;
-            l_acc[ht][j0 + 2u] += p2;
-            l_acc[ht][j0 + 3u] += p3;
-          }
-          pt_reg[ht] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
-        }
-
-        if ((c & 1u) != 0u && !waited_pv) {
-          mbar_wait_cta(&smem.mbar_pv_step_done, (qk_seq - 1u) & 1u);
-        }
-#pragma unroll
-        for (uint32_t ht = 0u; ht < kWgHTiles; ++ht) {
-          reinterpret_cast<uint4*>(smem.pt[tid_loc])[(wg_ht_start + ht) ^ pt_row_sw] = pt_reg[ht];
-        }
-
-        fence_proxy_async_shared();
-        tc_fence_before();
-        mbar_arrive(&smem.mbar_p_ready);
-        ++qk_seq;
+        emit_pass2();
       }
 
       // Reduce-scatter exact FP32 l_acc across 128 threads/WG ONCE (5x fewer SHFL.BFLY: 16/tile vs 80!)
@@ -1021,7 +1083,7 @@ sparse_mla_fp8_kernel(
         float a1 = (hi2 ? a2[1] : a2[0]) + __shfl_xor_sync(0xFFFFFFFFu, hi2 ? a2[0] : a2[1], 2);
         a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, 1);
         if (odd_lane == 0u) {
-          smem.m_warp[0][w_loc][h_off + (lane >> 1)] = a1;
+          smem.m_warp[w_loc][h_off + (lane >> 1)] = a1;
         }
       }
       bar_sync_wg(wg);
@@ -1029,8 +1091,8 @@ sparse_mla_fp8_kernel(
         const float k_scale = (p.use_k_scale_tensor != 0u) ? p.k_scale_ptr[0] : p.k_scale_val;
         auto finalize_head = [&](uint32_t h, float m_val) {
           const float l_val =
-              (smem.m_warp[0][0][h] + smem.m_warp[0][1][h]) +
-              (smem.m_warp[0][2][h] + smem.m_warp[0][3][h]);
+              (smem.m_warp[0][h] + smem.m_warp[1][h]) +
+              (smem.m_warp[2][h] + smem.m_warp[3][h]);
           smem.m_run[h] = m_val;
           smem.l_run[h] = l_val;
           smem.alpha[h] = (l_val > 0.0f) ? (k_scale / l_val) : 0.0f;
@@ -1044,7 +1106,8 @@ sparse_mla_fp8_kernel(
       // ---- Zero-SMEM, Zero-Barrier Direct Register-to-GMEM STG.32.CS Epilogue ----
       // Each warp's 16 even/odd lane pairs write 64B (2 full 32B sectors) to 2 adjacent heads -> 100% coalesced!
       // Zero SMEM staging, zero epilogue WG barriers, zero bar.sync 4, fire-and-forget async L2-streaming stores!
-      mbar_wait_cta(&smem.mbar_pv_step_done, (qk_seq - 1u) & 1u);
+      const uint32_t g_last_pv = qk_seq - 1u;
+      mbar_wait_cta(&smem.mbar_pv_done[g_last_pv & 1u], (g_last_pv >> 1) & 1u);
       tc_fence_after();
       bar_sync_wg(wg);
 
@@ -1075,8 +1138,8 @@ sparse_mla_fp8_kernel(
         const uint32_t col2 = d * 128u + (tid_loc & ~1u);
 #pragma unroll
         for (uint32_t j2 = 0u; j2 < 8u; ++j2) {
-          const float a0 = r[2u * j2 + 0u] * inv_l[2u * j2 + 0u];
-          const float a1 = r[2u * j2 + 1u] * inv_l[2u * j2 + 1u];
+          float a0, a1;
+          mul2_rn(r[2u * j2 + 0u], r[2u * j2 + 1u], inv_l[2u * j2 + 0u], inv_l[2u * j2 + 1u], a0, a1);
           const float peer = __shfl_xor_sync(0xFFFFFFFFu, odd_lane ? a0 : a1, 1);
           const uint32_t packed = pack_f32x2_to_bf16x2(odd_lane ? peer : a0, odd_lane ? a1 : peer);
           const uint32_t h_loc = h_off + 2u * j2 + odd_lane;
@@ -1247,11 +1310,11 @@ sparse_mla_fp8_kernel(
           mbar_wait_cta(&smem.mbar_kv_empty_p1[st], kv_par ^ 1u);
         }
         issue_part1(st, pr);
+        cp_async_wait_group<1>();
+        mbar_arrive(&smem.mbar_kv_full_p0[st]);
         if (c + 1u < num_chunks) {
           pr = prefetch_chunk(topk_row, split_start, split_end, c + 1u);
         }
-        cp_async_wait_group<1>();
-        mbar_arrive(&smem.mbar_kv_full_p0[st]);
         cp_async_wait_group<0>();
         mbar_arrive(&smem.mbar_kv_full_p1[st]);
         ++kv_seq;
@@ -1275,15 +1338,13 @@ sparse_mla_fp8_kernel(
       const uint32_t pe_lane_r = lane >> 2;   // 0..7
       const uint32_t pe_c = lane & 3u;        // 0..3
       const uint32_t g_pe_off = 512u + pe_c * 16u;
-      uint32_t kv_seq = 0u;
+      uint32_t pe_seq = 0u;
       for (uint32_t task = loop_start; task < loop_end; task += loop_step) {
         uint32_t t_idx, h_base, split_start, split_end;
         const uint32_t num_chunks = load_seg_fp8<kN, kSplitKV>(p, smem, task, t_idx, h_base, split_start, split_end);
         if (num_chunks == 0u) continue;
         const int32_t* const topk_row = p.physical_topk + int64_t(t_idx) * p.topk_stride_t;
         for (uint32_t c = 0u; c < num_chunks; ++c) {
-          const uint32_t st = kv_seq & 1u;
-          const uint32_t kv_par = (kv_seq >> 1) & 1u;
           const uint32_t j0 = split_start + c * kChunk + row_base + lane;
           const uint32_t j1 = j0 + 32u;
           const int32_t idx0 = (j0 < split_end) ? topk_row[j0] : -1;
@@ -1294,28 +1355,34 @@ sparse_mla_fp8_kernel(
           const uintptr_t g1 = reinterpret_cast<uintptr_t>((idx1 >= 0) ? kv_row_ptr(p, idx1) : p.kv_base);
           const uint32_t g0_lo = static_cast<uint32_t>(g0), g0_hi = static_cast<uint32_t>(g0 >> 32);
           const uint32_t g1_lo = static_cast<uint32_t>(g1), g1_hi = static_cast<uint32_t>(g1 >> 32);
-          if (kv_seq >= 2u) {
-            mbar_wait_cta(&smem.mbar_pe_empty[st], kv_par ^ 1u);
-          }
-          auto issue_pe_32 = [&](uint32_t r_off, uint32_t g_lo, uint32_t g_hi, uint32_t vm) {
+          const uint8_t* g0_row[4];
+          const uint8_t* g1_row[4];
 #pragma unroll
-            for (uint32_t g8 = 0u; g8 < 4u; ++g8) {
-              const uint32_t ri = g8 * 8u + pe_lane_r;
-              const uint32_t r = r_off + ri;
-              const uint32_t lo = __shfl_sync(0xFFFFFFFFu, g_lo, static_cast<int>(ri));
-              const uint32_t hi = __shfl_sync(0xFFFFFFFFu, g_hi, static_cast<int>(ri));
-              const uint8_t* const g = reinterpret_cast<const uint8_t*>((uint64_t(hi) << 32) | uint64_t(lo));
-              const uint32_t src_bytes = ((vm >> ri) & 1u) ? 16u : 0u;
-              const uint32_t sw4 = pe_c ^ ((r >> 1) & 3u);
-              cp_async_cg_16_no_l2(&smem.kv_pe[st][r][sw4 * 16u], g + g_pe_off, src_bytes);
-            }
-          };
-          issue_pe_32(row_base, g0_lo, g0_hi, vm0);
-          issue_pe_32(row_base + 32u, g1_lo, g1_hi, vm1);
+          for (uint32_t g8 = 0u; g8 < 4u; ++g8) {
+            const int src_l = static_cast<int>(g8 * 8u + pe_lane_r);
+            const uint32_t lo0 = __shfl_sync(0xFFFFFFFFu, g0_lo, src_l);
+            const uint32_t hi0 = __shfl_sync(0xFFFFFFFFu, g0_hi, src_l);
+            const uint32_t lo1 = __shfl_sync(0xFFFFFFFFu, g1_lo, src_l);
+            const uint32_t hi1 = __shfl_sync(0xFFFFFFFFu, g1_hi, src_l);
+            g0_row[g8] = reinterpret_cast<const uint8_t*>((uint64_t(hi0) << 32) | uint64_t(lo0)) + g_pe_off;
+            g1_row[g8] = reinterpret_cast<const uint8_t*>((uint64_t(hi1) << 32) | uint64_t(lo1)) + g_pe_off;
+          }
+          if (pe_seq > 0u) {
+            mbar_wait_cta(&smem.mbar_pe_empty, (pe_seq - 1u) & 1u);
+          }
+#pragma unroll
+          for (uint32_t g8 = 0u; g8 < 4u; ++g8) {
+            const uint32_t ri = g8 * 8u + pe_lane_r;
+            const uint32_t r0 = row_base + ri;
+            const uint32_t r1 = r0 + 32u;
+            const uint32_t sw4 = pe_c ^ ((r0 >> 1) & 3u);
+            cp_async_cg_16_no_l2(&smem.kv_pe[r0][sw4 * 16u], g0_row[g8], ((vm0 >> ri) & 1u) ? 16u : 0u);
+            cp_async_cg_16_no_l2(&smem.kv_pe[r1][sw4 * 16u], g1_row[g8], ((vm1 >> ri) & 1u) ? 16u : 0u);
+          }
           cp_async_commit();
           cp_async_wait_group<0>();
-          mbar_arrive(&smem.mbar_pe_full[st]);
-          ++kv_seq;
+          mbar_arrive(&smem.mbar_pe_full);
+          ++pe_seq;
         }
       }
     } else if (warp == kTmaWarp) {
@@ -1343,52 +1410,49 @@ sparse_mla_fp8_kernel(
       const uint32_t tmem_base = smem.tmem_base;
       const uint32_t tmem_s = tmem_base + 4u * kN;
 
-      const uint32_t q_v_addr[4] = {
-          to_shared(smem.q_v[0]),
-          to_shared(smem.q_v[1]),
-          to_shared(smem.q_v[2]),
-          to_shared(smem.q_v[3]),
-      };
-      const uint32_t q_pe_addr = to_shared(smem.q_pe);
-      const uint32_t pt_addr = to_shared(smem.pt);
+      const uint64_t q_v_desc0 = make_mma_desc(to_shared(smem.q_v[0]), 0u, 1024u, 2u);
+      const uint64_t q_pe_desc = make_mma_desc(to_shared(smem.q_pe), 0u, 512u, 4u);
+      const uint64_t kv_pe_desc = make_mma_desc(to_shared(smem.kv_pe), 0u, 512u, 4u);
+      const uint64_t kv_v_qk_desc0 = make_mma_desc(to_shared(smem.kv_v[0][0]), 0u, 1024u, 2u);
+      const uint64_t kv_v_pv_desc0 = make_mma_desc(to_shared(smem.kv_v[0][0]), 16384u, 1024u, 2u);
+      const uint64_t pt_desc0 = make_mma_desc(to_shared(smem.pt[0]), 16384u, 1024u, 2u);
+      constexpr uint64_t kQvDescStep = uint64_t(kN * 128u) >> 4;
+      constexpr uint64_t kKvSliceDescStep = uint64_t(kChunk * 128u) >> 4;
+      constexpr uint64_t kKvStageDescStep = 4ull * kKvSliceDescStep;
+      constexpr uint64_t kPtStageDescStep = uint64_t(kChunk * 128u) >> 4;
 
       auto issue_qk_2part = [&](uint32_t st, uint32_t kv_par, bool release_q) {
-        // PE runs FIRST (prefetched ~2000 cyc ahead by Control-WG Warps 2-3 -> extra +110 cyc hiding for KV_V Part 0!)
-        mbar_wait_cta(&smem.mbar_pe_full[st], kv_par);
+        // PE runs FIRST (1-stage kv_pe released immediately after 2 PE MMAs!)
+        mbar_wait_cta(&smem.mbar_pe_full, st);
         tc_fence_after();
-        const uint32_t kv_pe_st = to_shared(smem.kv_pe[st]);
 #pragma unroll
         for (uint32_t k32 = 0u; k32 < 2u; ++k32) {
-          const uint64_t da = make_mma_desc(kv_pe_st + k32 * 32u, 0u, 512u, 4u);
-          const uint64_t db = make_mma_desc(q_pe_addr + k32 * 32u, 0u, 512u, 4u);
-          tc_mma_fp8(tmem_s, da, db, idesc_qk, (k32 == 0u) ? 0u : 1u);
+          tc_mma_fp8(tmem_s, kv_pe_desc + uint64_t(k32 * 2u), q_pe_desc + uint64_t(k32 * 2u),
+                     idesc_qk, (k32 == 0u) ? 0u : 1u);
         }
-        tc_commit(&smem.mbar_pe_empty[st]);
+        tc_commit(&smem.mbar_pe_empty);
 
+        const uint64_t kv_st_desc = kv_v_qk_desc0 + uint64_t(st) * kKvStageDescStep;
         mbar_wait_cta(&smem.mbar_kv_full_p0[st], kv_par);
         tc_fence_after();
 #pragma unroll
         for (uint32_t d = 0u; d < 2u; ++d) {
-          const uint32_t kv_d = to_shared(smem.kv_v[st][d]);
-          const uint32_t q_d = q_v_addr[d];
+          const uint64_t da_base = kv_st_desc + uint64_t(d) * kKvSliceDescStep;
+          const uint64_t db_base = q_v_desc0 + uint64_t(d) * kQvDescStep;
 #pragma unroll
           for (uint32_t k32 = 0u; k32 < 4u; ++k32) {
-            const uint64_t da = make_mma_desc(kv_d + k32 * 32u, 0u, 1024u, 2u);
-            const uint64_t db = make_mma_desc(q_d + k32 * 32u, 0u, 1024u, 2u);
-            tc_mma_fp8(tmem_s, da, db, idesc_qk, 1u);
+            tc_mma_fp8(tmem_s, da_base + uint64_t(k32 * 2u), db_base + uint64_t(k32 * 2u), idesc_qk, 1u);
           }
         }
         mbar_wait_cta(&smem.mbar_kv_full_p1[st], kv_par);
         tc_fence_after();
 #pragma unroll
         for (uint32_t d = 2u; d < 4u; ++d) {
-          const uint32_t kv_d = to_shared(smem.kv_v[st][d]);
-          const uint32_t q_d = q_v_addr[d];
+          const uint64_t da_base = kv_st_desc + uint64_t(d) * kKvSliceDescStep;
+          const uint64_t db_base = q_v_desc0 + uint64_t(d) * kQvDescStep;
 #pragma unroll
           for (uint32_t k32 = 0u; k32 < 4u; ++k32) {
-            const uint64_t da = make_mma_desc(kv_d + k32 * 32u, 0u, 1024u, 2u);
-            const uint64_t db = make_mma_desc(q_d + k32 * 32u, 0u, 1024u, 2u);
-            tc_mma_fp8(tmem_s, da, db, idesc_qk, 1u);
+            tc_mma_fp8(tmem_s, da_base + uint64_t(k32 * 2u), db_base + uint64_t(k32 * 2u), idesc_qk, 1u);
           }
         }
         tc_commit(&smem.mbar_qk_done);
@@ -1429,31 +1493,31 @@ sparse_mla_fp8_kernel(
           ++p_seq;
           tc_fence_after();
 
+          const uint64_t kv_st_pv = kv_v_pv_desc0 + uint64_t(st_c) * kKvStageDescStep;
+          const uint64_t pt_st = pt_desc0 + uint64_t(st_c) * kPtStageDescStep;
 #pragma unroll
           for (uint32_t d = 0u; d < 2u; ++d) {
-            const uint32_t kv_d = to_shared(smem.kv_v[st_c][d]);
+            const uint64_t da_base = kv_st_pv + uint64_t(d) * kKvSliceDescStep;
             const uint32_t tmem_o = tmem_base + d * kN;
 #pragma unroll
             for (uint32_t k32 = 0u; k32 < 4u; ++k32) {
-              const uint64_t da = make_mma_desc(kv_d + k32 * 4096u, 16384u, 1024u, 2u);
-              const uint64_t db = make_mma_desc(pt_addr + k32 * 4096u, 16384u, 1024u, 2u);
-              tc_mma_fp8(tmem_o, da, db, idesc_pv, (c == 0u && k32 == 0u) ? 0u : 1u);
+              tc_mma_fp8(tmem_o, da_base + uint64_t(k32 * 256u), pt_st + uint64_t(k32 * 256u),
+                         idesc_pv, (c == 0u && k32 == 0u) ? 0u : 1u);
             }
           }
           tc_commit(&smem.mbar_kv_empty_p0[st_c]);
 #pragma unroll
           for (uint32_t d = 2u; d < 4u; ++d) {
-            const uint32_t kv_d = to_shared(smem.kv_v[st_c][d]);
+            const uint64_t da_base = kv_st_pv + uint64_t(d) * kKvSliceDescStep;
             const uint32_t tmem_o = tmem_base + d * kN;
 #pragma unroll
             for (uint32_t k32 = 0u; k32 < 4u; ++k32) {
-              const uint64_t da = make_mma_desc(kv_d + k32 * 4096u, 16384u, 1024u, 2u);
-              const uint64_t db = make_mma_desc(pt_addr + k32 * 4096u, 16384u, 1024u, 2u);
-              tc_mma_fp8(tmem_o, da, db, idesc_pv, (c == 0u && k32 == 0u) ? 0u : 1u);
+              tc_mma_fp8(tmem_o, da_base + uint64_t(k32 * 256u), pt_st + uint64_t(k32 * 256u),
+                         idesc_pv, (c == 0u && k32 == 0u) ? 0u : 1u);
             }
           }
           tc_commit(&smem.mbar_kv_empty_p1[st_c]);
-          tc_commit(&smem.mbar_pv_step_done);
+          tc_commit(&smem.mbar_pv_done[st_c]);
         }
 
         kv_seq += num_chunks;

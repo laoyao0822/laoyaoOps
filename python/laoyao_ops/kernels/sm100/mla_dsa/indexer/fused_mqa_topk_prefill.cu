@@ -175,6 +175,7 @@ struct alignas(1024) UnifiedSmem {
   uint64_t drain_bar;
   uint32_t tmem_base;
   uint32_t need_exact[kQStages];
+  uint32_t wg_mc[2u][kNumEpiWgs];
 };
 
 static_assert(sizeof(UnifiedSmem) + 1024u <= kSmemBudget, "UnifiedSmem exceeds 227 KiB budget");
@@ -214,9 +215,13 @@ __device__ __forceinline__ uint32_t f32_to_ordered(float x) {
   return f32_bits_to_ordered(bits);
 }
 
+__device__ __forceinline__ uint32_t ordered_to_f32_bits(uint32_t key) {
+  if (key == 0u) return 0xFF800000u;
+  return (key & 0x80000000u) ? (key & 0x7FFFFFFFu) : ~key;
+}
+
 __device__ __forceinline__ float ordered_to_f32(uint32_t key) {
-  const uint32_t bits = (key & 0x80000000u) ? (key & 0x7FFFFFFFu) : ~key;
-  return __uint_as_float(bits);
+  return __uint_as_float(ordered_to_f32_bits(key));
 }
 
 __device__ __forceinline__ uint32_t warp_inclusive_sum(uint32_t lane, uint32_t v) {
@@ -326,11 +331,9 @@ __device__ __forceinline__ uint32_t samp_tile_idx(uint32_t u, uint32_t T) {
 }
 
 template <bool kShort>
-__device__ __forceinline__ uint32_t samp_tile_weight(uint32_t u, uint32_t T) {
+__device__ __forceinline__ uint32_t samp_tile_weight_pre(uint32_t u, uint32_t T, uint32_t body_len, uint32_t near_len) {
   using L = SampleLayout<kShort>;
   if (T <= L::kS || u == 0u || u >= L::kS - L::kTailN) return 1u;
-  uint32_t body_len, near_len;
-  L::compute_lens(T, body_len, near_len);
   if (u <= L::kBodyN) {
     return (body_len >> L::kBodyShift) + (((u - 1u) < (body_len & (L::kBodyN - 1u))) ? 1u : 0u);
   }
@@ -1129,8 +1132,8 @@ __device__ __forceinline__ KeyStats reduce_key_stats_128(
 // Shared stratified weighted-quantile estimator + cluster-variance safety check.
 // Preserves `s.hist[1024..2047]` and `s.tie_buf[0..127]` (live for Row 1 in Short-N).
 template <bool kShort>
-__device__ __forceinline__ float estimate_stratified_tau_128(
-    const uint32_t (&r_raw)[SampleLayout<kShort>::kS],
+__device__ __forceinline__ uint32_t estimate_stratified_tau_128(
+    const uint32_t (&r_ok)[SampleLayout<kShort>::kS],
     uint32_t vmask,
     uint32_t T,
     uint32_t S_tiles,
@@ -1144,7 +1147,6 @@ __device__ __forceinline__ float estimate_stratified_tau_128(
   using L = SampleLayout<kShort>;
   const uint32_t lane = tid_wg & 31u;
   const uint32_t w = tid_wg >> 5;
-  const float neg_inf = __uint_as_float(0xFF800000u);
 
   uint32_t w_min = 0xFFFFFFFFu;
   uint32_t w_max = 0u;
@@ -1156,22 +1158,26 @@ __device__ __forceinline__ float estimate_stratified_tau_128(
   float my_w2sum = 0.0f;
   uint32_t my_vtile = 0u;
 
+  {
+    uint32_t body_len = 0u, near_len = 0u;
+    if (T > L::kS) L::compute_lens(T, body_len, near_len);
 #pragma unroll
-  for (uint32_t u = 0u; u < L::kS; ++u) {
-    if (u < S_tiles && ((vmask >> u) & 1u) != 0u) {
-      const uint32_t wt = samp_tile_weight<kShort>(u, T);
-      const uint32_t ok = f32_bits_to_ordered(r_raw[u]);
-      ++my_scnt;
-      my_wsum += wt;
-      my_w2sum += static_cast<float>(wt) * static_cast<float>(wt);
-      my_vtile |= (1u << u);
-      if (ok < w_min) w_min = ok;
-      if (ok > w_max) w_max = ok;
-      if (ok >= 0x80000000u) {
-        my_ge0_w += wt;
-        if (ok > 0x80000000u) {
-          my_spos_w += wt;
-          if (ok < w_min_spos) w_min_spos = ok;
+    for (uint32_t u = 0u; u < L::kS; ++u) {
+      if (u < S_tiles && ((vmask >> u) & 1u) != 0u) {
+        const uint32_t wt = samp_tile_weight_pre<kShort>(u, T, body_len, near_len);
+        const uint32_t ok = r_ok[u];
+        ++my_scnt;
+        my_wsum += wt;
+        my_w2sum += static_cast<float>(wt) * static_cast<float>(wt);
+        my_vtile |= (1u << u);
+        if (ok < w_min) w_min = ok;
+        if (ok > w_max) w_max = ok;
+        if (ok >= 0x80000000u) {
+          my_ge0_w += wt;
+          if (ok > 0x80000000u) {
+            my_spos_w += wt;
+            if (ok < w_min_spos) w_min_spos = ok;
+          }
         }
       }
     }
@@ -1223,29 +1229,39 @@ __device__ __forceinline__ float estimate_stratified_tau_128(
 
   cap_plateau_rel = false;
   keep_all = (T <= L::kS) || (row_len <= top_k) || (scnt < L::kMinSamples) || (W_total <= top_k);
-  if (keep_all) return neg_inf;
+  if (keep_all) {
+    if constexpr (!kShort) {
+      if (tid_wg == 0u && row_len > kRowCandCap) s.meta[9] = 1u;
+    }
+    return 0u;
+  }
   if (g_min >= g_max) {
     // Constant finite plateau: cap tie admission at first `top_k` valid keys.
     if (g_min >= 0x00800000u) {
       cap_plateau_rel = true;
-      return ordered_to_f32(g_min);
+      return g_min;
     }
     keep_all = true;
-    return neg_inf;
+    if constexpr (!kShort) {
+      if (tid_wg == 0u && row_len > kRowCandCap) s.meta[9] = 1u;
+    }
+    return 0u;
   }
 
   const float p_sel = static_cast<float>(top_k) / static_cast<float>(row_len);
   const float mu_w = fmaxf(static_cast<float>(top_k), static_cast<float>(W_total) * p_sel);
   const float sd_w = sqrtf(g_w2sum * p_sel * (1.0f - p_sel));
-  const uint32_t w_target = static_cast<uint32_t>(mu_w + 4.75f * sd_w) + 32u;
+  uint32_t w_target = static_cast<uint32_t>(mu_w + 4.25f * sd_w) + 32u;
   if (w_target + 512u >= W_total) {
     keep_all = true;
-    return neg_inf;
+    if constexpr (!kShort) {
+      if (tid_wg == 0u && row_len > kRowCandCap) s.meta[9] = 1u;
+    }
+    return 0u;
   }
 
   uint32_t tau_key = g_min;
   uint32_t lo_key = g_min;
-  uint32_t bits = 0u;
   uint32_t shift0 = 0u;
   uint32_t hist_total = 0u;
   uint32_t sb0 = 0u;
@@ -1265,7 +1281,7 @@ __device__ __forceinline__ float estimate_stratified_tau_128(
     // ReLU zero plateau covers w_target: cap 0.0f tie admission when all sampled scores >= 0.0f.
     if (g_min >= 0x80000000u) {
       cap_plateau_rel = true;
-      return 0.0f;
+      return 0x80000000u;
     }
     tau_key = 0x80000000u;
   } else {
@@ -1276,14 +1292,16 @@ __device__ __forceinline__ float estimate_stratified_tau_128(
 
   if (used_hist) {
     const uint32_t span = g_max - lo_key;
-    bits = 32u - static_cast<uint32_t>(__clz(span));
+    const uint32_t bits = 32u - static_cast<uint32_t>(__clz(span));
     shift0 = (bits > 10u) ? (bits - 10u) : 0u;
+    uint32_t body_len = 0u, near_len = 0u;
+    if (T > L::kS) L::compute_lens(T, body_len, near_len);
 #pragma unroll
     for (uint32_t u = 0u; u < L::kS; ++u) {
       if (u < S_tiles && ((vmask >> u) & 1u) != 0u) {
-        const uint32_t ok = f32_bits_to_ordered(r_raw[u]);
+        const uint32_t ok = r_ok[u];
         if (ok >= lo_key) {
-          atomicAdd(&hist[(ok - lo_key) >> shift0], samp_tile_weight<kShort>(u, T));
+          atomicAdd(&hist[(ok - lo_key) >> shift0], samp_tile_weight_pre<kShort>(u, T, body_len, near_len));
         }
       }
     }
@@ -1298,7 +1316,7 @@ __device__ __forceinline__ float estimate_stratified_tau_128(
   // Over-dispersion / spike-dominance check across sampled tiles (reuses s.tie_keys[0..4*kS-1]).
 #pragma unroll
   for (uint32_t u = 0u; u < L::kS; ++u) {
-    const bool h = (u < S_tiles) && (((vmask >> u) & 1u) != 0u) && (f32_bits_to_ordered(r_raw[u]) >= tau_key);
+    const bool h = (u < S_tiles) && (((vmask >> u) & 1u) != 0u) && (r_ok[u] >= tau_key);
     const uint32_t wc = static_cast<uint32_t>(__popc(__ballot_sync(0xFFFFFFFFu, h)));
     if (lane == 0u) s.tie_keys[w * L::kS + u] = wc;
   }
@@ -1312,74 +1330,111 @@ __device__ __forceinline__ float estimate_stratified_tau_128(
 
   uint32_t actual_hits = 0u;
   uint32_t W_hits = 0u;
-  uint32_t W_spike_cap = 0u;
+  uint32_t W_spike_over = 0u;
+  uint32_t real_from_spikes = 0u;
   constexpr uint32_t kNearBeg = 1u + L::kBodyN;
   constexpr uint32_t kNearEnd = L::kBodyN + L::kNearN;
   float sum_b = 0.0f;
   uint32_t nb = 0u;
-  uint32_t max_body = 0u;
-  uint32_t max_near = 0u;
-#pragma unroll
-  for (uint32_t u = 0u; u < L::kS; ++u) {
-    const uint32_t xc = s.tie_keys[u];
-    const uint32_t wt_u = samp_tile_weight<kShort>(u, T);
-    const uint32_t y = xc * wt_u;
-    actual_hits += xc;
-    W_hits += y;
-    W_spike_cap += (xc >= 16u) ? (kKTile * wt_u) : y;
-    if (u >= 1u && u <= L::kBodyN && ((g_vtile >> u) & 1u)) {
-      sum_b += static_cast<float>(y);
-      if (y > max_body) max_body = y;
-      ++nb;
-    } else if (u >= kNearBeg && u <= kNearEnd && ((g_vtile >> u) & 1u)) {
-      if (y > max_near) max_near = y;
-    }
-  }
+  uint32_t max_body_over = 0u;
+  uint32_t max_near_over = 0u;
+  uint32_t max_near_over2 = 0u;
   float var_body = 0.0f;
-  if (nb >= 2u) {
-    const float mean_b = sum_b / static_cast<float>(nb);
-    float ss = 0.0f;
+  {
+    uint32_t body_len = 0u, near_len = 0u;
+    if (T > L::kS) L::compute_lens(T, body_len, near_len);
 #pragma unroll
-    for (uint32_t u = 1u; u <= L::kBodyN; ++u) {
-      if ((g_vtile >> u) & 1u) {
-        const float d = static_cast<float>(s.tie_keys[u] * samp_tile_weight<kShort>(u, T)) - mean_b;
-        ss += d * d;
+    for (uint32_t u = 0u; u < L::kS; ++u) {
+      const uint32_t xc = s.tie_keys[u];
+      const uint32_t wt_u = samp_tile_weight_pre<kShort>(u, T, body_len, near_len);
+      const uint32_t y = xc * wt_u;
+      const uint32_t over = y - xc;
+      actual_hits += xc;
+      W_hits += y;
+      if (xc >= 16u) {
+        W_spike_over += kKTile * (wt_u - 1u);
+        real_from_spikes += xc;
+      }
+      if (u >= 1u && u <= L::kBodyN && ((g_vtile >> u) & 1u)) {
+        sum_b += static_cast<float>(y);
+        if (over > max_body_over) max_body_over = over;
+        ++nb;
+      } else if (u >= kNearBeg && u <= kNearEnd && ((g_vtile >> u) & 1u)) {
+        if (over > max_near_over) {
+          max_near_over2 = max_near_over;
+          max_near_over = over;
+        } else if (over > max_near_over2) {
+          max_near_over2 = over;
+        }
       }
     }
-    var_body = (static_cast<float>(nb) / static_cast<float>(nb - 1u)) * ss;
+    if constexpr (!kShort) {
+      // Multi-tile near-tail recency corroborated by hot tail tiles is not a 1-tile outlier spike.
+      if (s.tie_keys[L::kS - 3u] + s.tie_keys[L::kS - 2u] >= 96u) {
+        max_near_over -= max_near_over2;
+      }
+    }
+    if (nb >= 2u) {
+      const float mean_b = sum_b / static_cast<float>(nb);
+      float ss = 0.0f;
+#pragma unroll
+      for (uint32_t u = 1u; u <= L::kBodyN; ++u) {
+        if ((g_vtile >> u) & 1u) {
+          const float d =
+              static_cast<float>(s.tie_keys[u] * samp_tile_weight_pre<kShort>(u, T, body_len, near_len)) - mean_b;
+          ss += d * d;
+        }
+      }
+      var_body = (static_cast<float>(nb) / static_cast<float>(nb - 1u)) * ss;
+    }
   }
 
   const float se_body = sqrtf(var_body);
-  const bool spike_dom = (W_hits < top_k + max_body) || (W_hits < top_k + max_near);
+  const bool spike_dom = (W_hits < top_k + max_body_over) || (W_hits < top_k + max_near_over);
   const bool over_disp = (se_body > L::kDispMult * sd_w) &&
                          (static_cast<float>(W_hits) - 3.0f * se_body < static_cast<float>(top_k));
   const bool safe = (actual_hits >= top_k) || (!spike_dom && !over_disp);
 
   if (!safe) {
     const uint32_t w_t2_var =
-        static_cast<uint32_t>(static_cast<float>(top_k) + 4.0f * se_body) + max_body + max_near + 128u;
-    const uint32_t w_t2_cap = W_spike_cap + w_target;
-    const uint32_t w_target2 = (w_t2_var < w_t2_cap) ? w_t2_var : w_t2_cap;
-    if (used_hist && w_target2 <= hist_total) {
-      find_threshold_bin_128<1024u>(hist, s.warp_sum, w_target2, s.match, tid_wg, bar_id);
-      tau_key = lo_key + (s.match.bin << shift0);
+        static_cast<uint32_t>(static_cast<float>(top_k) + 4.0f * se_body) + max_body_over + max_near_over + 64u;
+    const uint32_t rem_need = (w_target > real_from_spikes) ? (w_target - real_from_spikes) : 0u;
+    const uint32_t w_t2_cap = W_spike_over + rem_need;
+    w_target = (w_t2_var < w_t2_cap) ? w_t2_var : w_t2_cap;
+    if (used_hist && w_target <= hist_total) {
+      find_threshold_bin_128<1024u>(hist, s.warp_sum, w_target, s.match, tid_wg, bar_id);
+      sb0 = s.match.bin;
+      sb0_above = s.match.above;
+      sb0_eq = s.match.eq;
+      tau_key = lo_key + (sb0 << shift0);
     } else {
       keep_all = true;
-      return neg_inf;
+      if constexpr (!kShort) {
+        if (tid_wg == 0u && row_len > kRowCandCap) s.meta[9] = 1u;
+      }
+      return 0u;
     }
-  } else if (used_hist && shift0 > 0u && bits > 24u && sb0_eq > 64u) {
+  }
+
+  if constexpr (!kShort) {
+    if (tid_wg == 0u && w_target > 5400u) s.meta[9] = 1u;
+  }
+
+  if (used_hist && shift0 > 0u && sb0_eq > 256u) {
     const uint32_t s_rem = w_target - sb0_above;
     const uint32_t shift1 = (shift0 > 10u) ? (shift0 - 10u) : 0u;
     zero_hist_128<1024u>(hist, tid_wg);
     bar_sync(bar_id, 128u);
+    uint32_t body_len = 0u, near_len = 0u;
+    if (T > L::kS) L::compute_lens(T, body_len, near_len);
 #pragma unroll
     for (uint32_t u = 0u; u < L::kS; ++u) {
       if (u < S_tiles && ((vmask >> u) & 1u) != 0u) {
-        const uint32_t ok = f32_bits_to_ordered(r_raw[u]);
+        const uint32_t ok = r_ok[u];
         if (ok >= lo_key) {
           const uint32_t d = ok - lo_key;
           if ((d >> shift0) == sb0) {
-            atomicAdd(&hist[(d - (sb0 << shift0)) >> shift1], samp_tile_weight<kShort>(u, T));
+            atomicAdd(&hist[(d - (sb0 << shift0)) >> shift1], samp_tile_weight_pre<kShort>(u, T, body_len, near_len));
           }
         }
       }
@@ -1391,9 +1446,12 @@ __device__ __forceinline__ float estimate_stratified_tau_128(
 
   if (tau_key < 0x00800000u) {
     keep_all = true;
-    return neg_inf;
+    if constexpr (!kShort) {
+      if (tid_wg == 0u && row_len > kRowCandCap) s.meta[9] = 1u;
+    }
+    return 0u;
   }
-  return ordered_to_f32(tau_key);
+  return tau_key;
 }
 
 // Short-N SMEM-sampled tau (`S_tiles <= 8`): stages `s.hist[0..1023]` or `[1024..2047]` into registers
@@ -1415,17 +1473,17 @@ __device__ __noinline__ TauResult compute_tau_from_smem_128(
   const uint32_t row_len = is_r1 ? s.meta[5] : s.meta[4];
   const uint32_t* const hist_src = s.hist + (((row_flags & 2u) != 0u) ? 1024u : 0u);
 
-  uint32_t r_raw[kShortSampleTiles];
+  uint32_t r_ok[kShortSampleTiles];
 #pragma unroll
   for (uint32_t u = 0u; u < kShortSampleTiles; ++u) {
-    r_raw[u] = (u < S_tiles && ((vmask >> u) & 1u) != 0u) ? hist_src[u * kKTile + tid_wg] : 0u;
+    r_ok[u] = (u < S_tiles && ((vmask >> u) & 1u) != 0u) ? f32_bits_to_ordered(hist_src[u * kKTile + tid_wg]) : 0u;
   }
   bar_sync(bar_id, 128u);
 
   bool keep_all = false;
   bool cap_plateau_rel = false;
-  const float tau_f = estimate_stratified_tau_128<true>(
-      r_raw, vmask, T, S_tiles, row_len, top_k, s, tid_wg, bar_id, keep_all, cap_plateau_rel);
+  const uint32_t tau_key = estimate_stratified_tau_128<true>(
+      r_ok, vmask, T, S_tiles, row_len, top_k, s, tid_wg, bar_id, keep_all, cap_plateau_rel);
   const uint32_t my_lo = is_r1 ? s.meta[11] : s.meta[10];
   const uint32_t init_max_rel = cap_plateau_rel ? ((my_lo - my_ks) + top_k - 1u) : 0xFFFFFFFFu;
 
@@ -1435,11 +1493,12 @@ __device__ __noinline__ TauResult compute_tau_from_smem_128(
     if (u < S_tiles) {
       const bool valid = ((vmask >> u) & 1u) != 0u;
       const uint32_t rel = block_ks + samp_tile_idx<true>(u, T) * kKTile + tid_wg - my_ks;
-      const float v = __uint_as_float(r_raw[u]);
-      const bool keep = valid && (keep_all || (v > tau_f) || (v == tau_f && rel <= init_max_rel));
-      compact_emit_u2(keep, r_raw[u], rel, new_cnt, w_cand, lmask);
+      const uint32_t ok = r_ok[u];
+      const bool keep = valid && (keep_all || (ok > tau_key) || (ok == tau_key && rel <= init_max_rel));
+      compact_emit_u2(keep, ordered_to_f32_bits(ok), rel, new_cnt, w_cand, lmask);
     }
   }
+  const float tau_f = keep_all ? __uint_as_float(0xFF800000u) : ordered_to_f32(tau_key);
   return TauResult{new_cnt, tau_f, init_max_rel};
 }
 
@@ -1457,26 +1516,26 @@ __device__ __noinline__ TauResult compute_tau_and_compact_128(
   const uint32_t S_tiles = (T < kLongSampleTiles) ? T : kLongSampleTiles;
   const uint32_t row_len = (is_r1 != 0u) ? s.meta[5] : s.meta[4];
 
-  uint32_t r_raw[kLongSampleTiles];
+  uint32_t r_ok[kLongSampleTiles];
   uint32_t r_rel[kLongSampleTiles];
   uint32_t vmask = 0u;
 #pragma unroll
   for (uint32_t u = 0u; u < kLongSampleTiles; ++u) {
     if (u < S_tiles) {
       const uint2 cv = ld_global_u2(w_cand + u * 32u + lane);
-      r_raw[u] = cv.x;
+      r_ok[u] = (cv.y != 0xFFFFFFFFu) ? f32_bits_to_ordered(cv.x) : 0u;
       r_rel[u] = cv.y;
       if (cv.y != 0xFFFFFFFFu) vmask |= (1u << u);
     } else {
-      r_raw[u] = 0u;
+      r_ok[u] = 0u;
       r_rel[u] = 0xFFFFFFFFu;
     }
   }
 
   bool keep_all = false;
   bool cap_plateau_rel = false;
-  const float tau_f = estimate_stratified_tau_128<false>(
-      r_raw, vmask, T, S_tiles, row_len, top_k, s, tid_wg, bar_id, keep_all, cap_plateau_rel);
+  const uint32_t tau_key = estimate_stratified_tau_128<false>(
+      r_ok, vmask, T, S_tiles, row_len, top_k, s, tid_wg, bar_id, keep_all, cap_plateau_rel);
   const uint32_t my_ks = (is_r1 != 0u) ? s.meta[3] : s.meta[2];
   const uint32_t my_lo = (is_r1 != 0u) ? s.meta[11] : s.meta[10];
   const uint32_t init_max_rel = cap_plateau_rel ? ((my_lo - my_ks) + top_k - 1u) : 0xFFFFFFFFu;
@@ -1486,11 +1545,12 @@ __device__ __noinline__ TauResult compute_tau_and_compact_128(
   for (uint32_t u = 0u; u < kLongSampleTiles; ++u) {
     if (u < S_tiles) {
       const bool valid = ((vmask >> u) & 1u) != 0u;
-      const float v = __uint_as_float(r_raw[u]);
-      const bool keep = valid && (keep_all || (v > tau_f) || (v == tau_f && r_rel[u] <= init_max_rel));
-      compact_emit_u2(keep, r_raw[u], r_rel[u], new_cnt, w_cand, lmask);
+      const uint32_t ok = r_ok[u];
+      const bool keep = valid && (keep_all || (ok > tau_key) || (ok == tau_key && r_rel[u] <= init_max_rel));
+      compact_emit_u2(keep, ordered_to_f32_bits(ok), r_rel[u], new_cnt, w_cand, lmask);
     }
   }
+  const float tau_f = keep_all ? __uint_as_float(0xFF800000u) : ordered_to_f32(tau_key);
   return TauResult{new_cnt, tau_f, init_max_rel};
 }
 
@@ -2114,7 +2174,7 @@ __device__ __noinline__ void select_cand_128(
     return;
   }
 
-  // Streaming path when any warp has `1024 < my_cnt <= 2048`.
+  // Streaming path when any warp has `kRegChunks * 32 < my_cnt <= 2048`.
   const uint32_t my_chunks = (my_cnt + 31u) >> 5;
   WarpKeyAccum acc;
   for (uint32_t j = lane; j < my_cnt; j += 32u) {
@@ -2867,6 +2927,8 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
         sm.sel[wg].meta[5] = rlen1;
         sm.sel[wg].meta[6] = br.block_ks;
         sm.sel[wg].meta[7] = T;
+        sm.sel[wg].meta[8] = br.active_mask;
+        sm.sel[wg].meta[9] = 0u;
         sm.sel[wg].meta[10] = rlo0;
         sm.sel[wg].meta[11] = rlo1;
         sm.sel[wg].meta[12] = qs;
@@ -3124,13 +3186,27 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
 
           EpiStepper stepper{init_st.k_cur, init_st.next_skip_k};
           const uint32_t rem_tiles = __shfl_sync(0xFFFFFFFFu, m_T2 - kSampTiles, 0);
-          const uint32_t mc_init = max(max4_uniform(sm.sel[wg].warp_aux[0]), max4_uniform(sm.sel[wg].warp_aux[1]));
+          uint32_t mc_init = max(max4_uniform(sm.sel[wg].warp_aux[0]), max4_uniform(sm.sel[wg].warp_aux[1]));
+          if constexpr (!kShortSample) {
+            uint32_t cta_st = 0u;
+            if (__shfl_sync(0xFFFFFFFFu, sm.sel[wg].meta[8], 0) == 0x3Fu) {
+              bar_sync(4u, 384u);
+              if ((sm.sel[0].meta[9] | sm.sel[1].meta[9] | sm.sel[2].meta[9]) != 0u) {
+                if (tid_wg == 0u) sm.wg_mc[0][wg] = mc_init;
+                bar_sync(4u, 384u);
+                mc_init = max(sm.wg_mc[0][0], max(sm.wg_mc[0][1], sm.wg_mc[0][2]));
+                cta_st = 3u;  // bit 0: sync_cta=1, bit 1: next mc_slot=1
+              }
+            }
+            if (tid_wg == 0u) sm.sel[wg].meta[9] = cta_st;
+            bar_sync(bar_id, 128u);
+          }
           const uint32_t init_stride =
               (mc_init < kWarpCandCap - 32u) ? ((kWarpCandCap - 32u - mc_init) >> 5) : 1u;
           uint32_t max_k0 = (init_mr0 == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (m_ks0 + init_mr0);
           uint32_t max_k1 = (init_mr1 == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (m_ks1 + init_mr1);
 
-          // Software-pipelined 2-row Loop 2 with 2-UR EpiStepper + dynamic slack chunking.
+          // Software-pipelined 2-row Loop 2 with 2-UR EpiStepper + adaptive CTA-coordinated compaction.
           uint32_t r = 0u;
           uint32_t c_end = (p.top_k <= kCompactMaxTopK && init_stride < rem_tiles) ? init_stride : rem_tiles;
           uint32_t prev_k = 0u;
@@ -3189,10 +3265,24 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
                   bar_sync(bar_id, 128u);
                   const uint32_t mc0 = max4_uniform(sm.sel[wg].warp_aux[0]);
                   const uint32_t mc1 = max4_uniform(sm.sel[wg].warp_aux[1]);
-                  compact_mask = ((mc0 >= kCompactTrigger) ? 1u : 0u) | ((mc1 >= kCompactTrigger) ? 2u : 0u);
-                  const uint32_t mc_post = max(
-                      (mc0 >= kCompactTrigger) ? kRebalanceThresh : mc0,
-                      (mc1 >= kCompactTrigger) ? kRebalanceThresh : mc1);
+                  uint32_t trigger_mc = max(mc0, mc1);
+                  if constexpr (!kShortSample) {
+                    const uint32_t cta_st = __shfl_sync(0xFFFFFFFFu, sm.sel[wg].meta[9], 0);
+                    if ((cta_st & 1u) != 0u) {
+                      const uint32_t slot = (cta_st >> 1) & 1u;
+                      if (tid_wg == 0u) {
+                        sm.wg_mc[slot][wg] = trigger_mc;
+                        sm.sel[wg].meta[9] = cta_st ^ 2u;
+                      }
+                      bar_sync(4u, 384u);
+                      trigger_mc = max(sm.wg_mc[slot][0], max(sm.wg_mc[slot][1], sm.wg_mc[slot][2]));
+                    }
+                  }
+                  uint32_t mc_post = trigger_mc;
+                  if (trigger_mc >= kCompactTrigger) {
+                    compact_mask = ((mc0 >= kRebalanceThresh) ? 1u : 0u) | ((mc1 >= kRebalanceThresh) ? 2u : 0u);
+                    mc_post = kRebalanceThresh;
+                  }
                   const uint32_t stride = (kWarpCandCap - 32u - mc_post) >> 5;
                   c_end = (r + stride < rem_tiles) ? (r + stride) : rem_tiles;
                   if (compact_mask != 0u) break;
