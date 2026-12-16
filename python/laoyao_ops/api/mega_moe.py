@@ -290,11 +290,17 @@ def mxfp4_mega_moe(
     residual: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
     block_n_override: int = 0,
+    max_ctas: Optional[int] = None,
 ) -> torch.Tensor:
     """Fused EP NVLink + Blackwell SM100/SM103 `tcgen05` MXFP4xMXFP8 MegaMoE (Decode + Prefill).
 
     All EP ranks in `symm_buf`'s process group must invoke `mxfp4_mega_moe` collectively
     with the same `T_local = x.shape[0]` (padded ranks pass `is_padding`).
+
+    `max_ctas`: Optional upper bound on launched CTAs so remaining SMs stay free for concurrent
+        side-stream kernels (e.g., Shared Expert `gate_up + SiTU`). When `None`, uses all SMs on
+        the device. For 2-SM regimes, must be `>= 2` and is rounded down to an even CTA count
+        `<= device_2sm_grid`; for 1-SM regimes, clamped to `[1, sm_count]`.
     """
     if not isinstance(x, torch.Tensor) or not x.is_cuda or x.dtype != torch.bfloat16:
         raise ValueError("mxfp4_mega_moe requires CUDA bfloat16 input x [T_local, H]")
@@ -350,6 +356,7 @@ def mxfp4_mega_moe(
         eff_offset = _check_int("expert_offset", expert_offset, lo=0)
 
     scale_f = _check_f32_scalar("routed_scaling_factor", routed_scaling_factor)
+    max_ctas_i = 0 if max_ctas is None else _check_int("max_ctas", max_ctas, lo=1)
 
     if is_padding is not None:
         if (
@@ -420,6 +427,7 @@ def mxfp4_mega_moe(
         has_pad,
         has_res,
         block_n_override,
+        max_ctas_i,
         scale_f,
         beta_f,
         linear_beta_f,

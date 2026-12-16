@@ -118,7 +118,7 @@ def _extreme_hot_ids(t: int, e_local: int, top_k: int, dev: torch.device) -> tor
 
 
 def _run_concurrent_stream_stress(
-    cases: tuple[tuple[int, int], ...],
+    cases: tuple[tuple[int, int, int | None], ...],
     mega_w: tuple[torch.Tensor, ...],
     symm_buf,
     dev: torch.device,
@@ -136,12 +136,12 @@ def _run_concurrent_stream_stress(
     gc = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
     cos_thr = 0.9999 if distributed else 0.99999
 
-    for t, bn in cases:
+    for t, bn, max_ctas in cases:
         x = torch.randn((t, h), dtype=torch.bfloat16, device=dev) * 0.4
         ids = torch.randint(0, e_global, (t, top_k), dtype=torch.int32, device=dev)
         ws = torch.softmax(torch.randn((t, top_k), dtype=torch.float32, device=dev), dim=-1)
         out = torch.empty_like(x)
-        ref = ops.mxfp4_mega_moe(x, ids, ws, *mega_w, symm_buf, block_n_override=bn).clone()
+        ref = ops.mxfp4_mega_moe(x, ids, ws, *mega_w, symm_buf, block_n_override=bn, max_ctas=max_ctas).clone()
         torch.cuda.synchronize()
         if distributed:
             dist.barrier()
@@ -149,15 +149,17 @@ def _run_concurrent_stream_stress(
         for _ in range(20):
             with torch.cuda.stream(aux_stream):
                 torch.mm(ga, gb, out=gc)
-            ops.mxfp4_mega_moe(x, ids, ws, *mega_w, symm_buf, out=out, block_n_override=bn)
+            ops.mxfp4_mega_moe(x, ids, ws, *mega_w, symm_buf, out=out, block_n_override=bn, max_ctas=max_ctas)
         torch.cuda.synchronize()
         if distributed:
             dist.barrier()
-        assert _cos_sim(out, ref) > cos_thr, f"EP={ep} rank={rank} eager concurrent bn={bn} cos={_cos_sim(out, ref):.6f}"
+        assert _cos_sim(out, ref) > cos_thr, (
+            f"EP={ep} rank={rank} eager concurrent bn={bn} max_ctas={max_ctas} cos={_cos_sim(out, ref):.6f}"
+        )
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            ops.mxfp4_mega_moe(x, ids, ws, *mega_w, symm_buf, out=out, block_n_override=bn)
+            ops.mxfp4_mega_moe(x, ids, ws, *mega_w, symm_buf, out=out, block_n_override=bn, max_ctas=max_ctas)
         torch.cuda.synchronize()
         if distributed:
             dist.barrier()
@@ -168,7 +170,9 @@ def _run_concurrent_stream_stress(
         torch.cuda.synchronize()
         if distributed:
             dist.barrier()
-        assert _cos_sim(out, ref) > cos_thr, f"EP={ep} rank={rank} graph concurrent bn={bn} cos={_cos_sim(out, ref):.6f}"
+        assert _cos_sim(out, ref) > cos_thr, (
+            f"EP={ep} rank={rank} graph concurrent bn={bn} max_ctas={max_ctas} cos={_cos_sim(out, ref):.6f}"
+        )
 
 
 def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
@@ -350,7 +354,7 @@ def test_mxfp4_mega_moe_ep1_zipf_and_extreme_skew() -> None:
         _check_parity(x, ids_zipf, ws, "silu", f"T={t} zipf_tail_1.4 silu")
         _check_parity(x, _extreme_hot_ids(t, e_local, top_k, dev), ws, "situ", f"T={t} extreme_hot situ")
 
-    # 2. CUDA Graph replay dynamically flipping adapt<64,128> between uniform (bn=64), zipf (bn=128), and all-miss!
+    # 2. CUDA Graph replay dynamically flipping 3-regime adapt<32, 64, 2-phase 128->64> and all-miss!
     t_g = 224
     xg = torch.randn((t_g, h), dtype=torch.bfloat16, device=dev) * 0.4
     idsg = torch.randint(0, e_local, (t_g, top_k), dtype=torch.int32, device=dev)
@@ -364,12 +368,18 @@ def test_mxfp4_mega_moe_ep1_zipf_and_extreme_skew() -> None:
     with torch.cuda.graph(g):
         ops.mxfp4_mega_moe(xg, idsg, wsg, *mega_w, symm_buf, residual=resg, out=yg, block_n_override=0)
 
+    # Exact 28 tokens/expert (<= 32 -> bn=32 mode=0) vs random uniform (bn=64 mode=1) vs Zipf (2-phase 128->64 mode=2)
+    balanced_bn32 = (
+        (torch.arange(t_g, device=dev, dtype=torch.int32)[:, None] * top_k + torch.arange(top_k, device=dev, dtype=torch.int32))
+        % e_local
+    ).contiguous()
     patterns = [
-        ("uniform", torch.randint(0, e_local, (t_g, top_k), dtype=torch.int32, device=dev)),
-        ("zipf_1.5", _sample_zipf_topk(t_g, e_local, top_k, alpha=1.5, dev=dev, seed=888, tail_hot=True)),
+        ("balanced_bn32", balanced_bn32),
+        ("uniform_bn64", torch.randint(0, e_local, (t_g, top_k), dtype=torch.int32, device=dev)),
+        ("zipf_1.5_2phase", _sample_zipf_topk(t_g, e_local, top_k, alpha=1.5, dev=dev, seed=888, tail_hot=True)),
         ("all_miss", torch.full((t_g, top_k), -1, dtype=torch.int32, device=dev)),
         ("extreme_hot", _extreme_hot_ids(t_g, e_local, top_k, dev)),
-        ("uniform_2", torch.randint(0, e_local, (t_g, top_k), dtype=torch.int32, device=dev)),
+        ("balanced_bn32_2", balanced_bn32),
     ]
     for pname, pat_ids in patterns:
         xg.normal_(0.0, 0.4)
@@ -378,9 +388,26 @@ def test_mxfp4_mega_moe_ep1_zipf_and_extreme_skew() -> None:
         torch.cuda.synchronize()
         g_out = yg.clone()
         if pname == "all_miss":
-            assert torch.equal(g_out, resg), "Graph replay all-miss inside adapt<64,128> must equal residual exactly"
+            assert torch.equal(g_out, resg), "Graph replay all-miss inside adapt<32,64,128> must equal residual exactly"
         else:
             _assert_parity(g_out, _decode_ref(xg, idsg, wsg, std_w, residual=resg), f"EP1 Graph regime flip {pname}")
+
+    # 3. `max_ctas` parity across 1-SM (16/32) and 2-SM (adapt 32/64/2-phase-128, 128, odd-rounding, >SM clamp)
+    for t_mc, bn_mc, mc_vals in (
+        (16, 16, (1, 16, 128)),
+        (48, 32, (1, 32, 136)),
+        (224, 0, (2, 16, 129, 138, 1024)),
+        (640, 128, (2, 64, 136)),
+    ):
+        x_mc = torch.randn((t_mc, h), dtype=torch.bfloat16, device=dev) * 0.4
+        ws_mc = torch.full((t_mc, top_k), 1.0 / top_k, dtype=torch.float32, device=dev)
+        ids_mc = _sample_zipf_topk(t_mc, e_local, top_k, alpha=1.2, dev=dev, seed=300 + t_mc)
+        ref_mc = _decode_ref(x_mc, ids_mc, ws_mc, std_w)
+        for mc in mc_vals:
+            out_mc = ops.mxfp4_mega_moe(
+                x_mc, ids_mc, ws_mc, *mega_w, symm_buf, block_n_override=bn_mc, max_ctas=mc
+            )
+            _assert_parity(out_mc, ref_mc, f"EP1 max_ctas={mc} T={t_mc} bn={bn_mc}")
 
 
 def test_mxfp4_mega_moe_ep1_cuda_graph_and_multilayer() -> None:
@@ -452,6 +479,16 @@ def test_mxfp4_mega_moe_fail_fast_and_zero_cutlass() -> None:
             w2_sf,
             symm_buf,
         )
+    x_ok = torch.randn((8, 256), dtype=torch.bfloat16, device=dev)
+    ids_ok = torch.zeros((8, 2), dtype=torch.int32, device=dev)
+    ws_ok = torch.ones((8, 2), dtype=torch.float32, device=dev)
+    for bad_mc in (0, -4, True, 1.5):
+        with pytest.raises(ValueError, match="max_ctas"):
+            ops.mxfp4_mega_moe(x_ok, ids_ok, ws_ok, w13_q, w13_sf, w2_q, w2_sf, symm_buf, max_ctas=bad_mc)
+    with pytest.raises(RuntimeError, match="max_ctas >= 2"):
+        ops.mxfp4_mega_moe(
+            x_ok, ids_ok, ws_ok, w13_q, w13_sf, w2_q, w2_sf, symm_buf, block_n_override=64, max_ctas=1
+        )
     assert "cutlass" not in sys.modules, "cutlass must NEVER be imported at runtime!"
 
 
@@ -470,7 +507,15 @@ def test_mxfp4_mega_moe_ep1_concurrent_stream_no_deadlock() -> None:
         top_k=top_k,
         device=dev,
     )
-    _run_concurrent_stream_stress(((16, 16), (512, 128), (1500, 240)), mega_w, symm_buf, dev, e_local, top_k, h)
+    _run_concurrent_stream_stress(
+        ((16, 16, None), (224, 0, 136), (512, 128, 128), (1500, 240, None)),
+        mega_w,
+        symm_buf,
+        dev,
+        e_local,
+        top_k,
+        h,
+    )
 
 
 def _run_distributed_parity() -> None:
@@ -645,10 +690,19 @@ def _run_distributed_parity() -> None:
             for tag, go, eo in (("a", ga_out, yg2_a), ("b", gb_out, yg2_b)):
                 _assert_parity(go, eo, f"EP={ep} rank={rank} mc={use_mc} 2-SM Graph rep={rep}/{tag}")
 
-        # Distributed concurrent auxiliary-stream deadlock stress test (1-SM Decode + 2-SM Prefill, Eager & Graph)
+        # Distributed concurrent auxiliary-stream deadlock stress test (1-SM Decode + 2-SM max_ctas/Prefill, Eager & Graph)
         if use_mc:
             _run_concurrent_stream_stress(
-                ((8, 16), (640, 240)), mega_w, symm_buf, dev, e_global, top_k, h, distributed=True, rank=rank, ep=ep
+                ((8, 16, None), (128, 0, 136), (640, 240, 128)),
+                mega_w,
+                symm_buf,
+                dev,
+                e_global,
+                top_k,
+                h,
+                distributed=True,
+                rank=rank,
+                ep=ep,
             )
 
     if rank == 0:

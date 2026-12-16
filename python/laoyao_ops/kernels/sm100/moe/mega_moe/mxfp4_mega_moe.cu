@@ -470,17 +470,35 @@ __device__ __forceinline__ void st_relaxed_sys_u64(uint64_t* addr, uint64_t val)
   asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(addr), "l"(val) : "memory");
 }
 
+__device__ __forceinline__ void st_relaxed_gpu_u64(uint64_t* addr, uint64_t val) {
+  asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" ::"l"(addr), "l"(val) : "memory");
+}
+
 __device__ __forceinline__ void st_relaxed_sys_u32(uint32_t* addr, uint32_t val) {
   asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(addr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_relaxed_gpu_u32(uint32_t* addr, uint32_t val) {
+  asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(addr), "r"(val) : "memory");
 }
 
 __device__ __forceinline__ void red_add_relaxed_sys_u64(uint64_t* addr, uint64_t val) {
   asm volatile("red.relaxed.sys.global.add.u64 [%0], %1;" ::"l"(addr), "l"(val) : "memory");
 }
 
+__device__ __forceinline__ void red_add_relaxed_gpu_u64(uint64_t* addr, uint64_t val) {
+  asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" ::"l"(addr), "l"(val) : "memory");
+}
+
 __device__ __forceinline__ uint64_t load_acquire_sys_u64(const uint64_t* addr) {
   uint64_t res;
   asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(res) : "l"(addr) : "memory");
+  return res;
+}
+
+__device__ __forceinline__ uint64_t load_acquire_gpu_u64(const uint64_t* addr) {
+  uint64_t res;
+  asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(res) : "l"(addr) : "memory");
   return res;
 }
 
@@ -618,7 +636,7 @@ __device__ __forceinline__ void st_sys_mc_or_p2p_u32(
   }
 }
 
-// Local-only 148-CTA grid barrier (zero NVLink traffic).
+// Local-only CTA grid barrier (zero NVLink traffic, pure GPU-scope).
 __device__ __forceinline__ void local_grid_barrier(
     uint32_t* local_grid_cnt, uint32_t* local_phase_flag, uint32_t next_seq) {
   __syncthreads();
@@ -3191,6 +3209,7 @@ inline void launch_mega_moe_impl(
     uint8_t* ws_raw,
     uint64_t ws_bytes,
     int dev_id,
+    int32_t max_ctas,
     cudaStream_t stream) {
   const uint32_t T_recv = base_p.ep_size * base_p.T_local;
   const WorkspaceLayout layout = compute_workspace_layout(
@@ -3243,11 +3262,13 @@ inline void launch_mega_moe_impl(
       mp.I_local);
 
   const uint32_t grid_sms = get_sm_count_cached(dev_id);
+  const uint32_t grid_1sm =
+      (max_ctas > 0 && static_cast<uint32_t>(max_ctas) < grid_sms) ? static_cast<uint32_t>(max_ctas) : grid_sms;
   cudaLaunchAttribute coop_attr{};
   coop_attr.id = cudaLaunchAttributeCooperative;
   coop_attr.val.cooperative = 1;
   cudaLaunchConfig_t cfg{};
-  cfg.gridDim = dim3(grid_sms, 1u, 1u);
+  cfg.gridDim = dim3(grid_1sm, 1u, 1u);
   cfg.blockDim = dim3(kNumThreads, 1u, 1u);
   cfg.dynamicSmemBytes = kSmemBytes;
   cfg.stream = stream;
@@ -3271,6 +3292,7 @@ inline void launch_mega_moe_2sm_impl(
     uint8_t* ws_raw,
     uint64_t ws_bytes,
     int dev_id,
+    int32_t max_ctas,
     cudaStream_t stream) {
   const uint32_t T_recv = base_p.ep_size * base_p.T_local;
   const WorkspaceLayout layout = compute_workspace_layout(
@@ -3322,8 +3344,13 @@ inline void launch_mega_moe_2sm_impl(
   SfTmaMaps sf_maps{w_tma.sf_w13, w_tma.sf_w2, ws_tma.sf_x, ws_tma.sf_act, ws_tma.tmap_act_store32};
 
   const uint32_t grid_sms = get_sm_count_cached(dev_id);
-  const uint32_t grid_2sm = grid_sms & ~1u;
+  uint32_t grid_2sm = grid_sms & ~1u;
   TVM_FFI_ICHECK_GE(grid_2sm, 2u) << "2-SM cluster MegaMoE requires at least 2 SMs";
+  if (max_ctas > 0) {
+    TVM_FFI_ICHECK_GE(max_ctas, 2) << "2-SM cluster MegaMoE requires max_ctas >= 2, got " << max_ctas;
+    const uint32_t req_2sm = static_cast<uint32_t>(max_ctas) & ~1u;
+    if (req_2sm < grid_2sm) grid_2sm = req_2sm;
+  }
 
   cudaLaunchAttribute cluster_attrs[3]{};
   cluster_attrs[0].id = cudaLaunchAttributeClusterDimension;
@@ -3399,10 +3426,12 @@ void RunMxfp4MegaMoe(
     int32_t has_is_padding,
     int32_t has_residual,
     int32_t block_n_override,
+    int32_t max_ctas,
     double routed_scaling_factor,
     double beta,
     double linear_beta) {
   TVM_FFI_ICHECK_EQ(x_bf16.device().device_type, kDLCUDA);
+  TVM_FFI_ICHECK_GE(max_ctas, 0) << "max_ctas must be >= 0 (0 = full device SM count)";
   const int dev_id = x_bf16.device().device_id;
 
   TVM_FFI_ICHECK_EQ(x_bf16.ndim(), 2);
@@ -3572,6 +3601,7 @@ void RunMxfp4MegaMoe(
         static_cast<uint8_t*>(workspace_u8.data_ptr()),
         static_cast<uint64_t>(workspace_u8.size(0)),
         dev_id,
+        max_ctas,
         stream);
   };
   auto dispatch_2sm = [&](auto bn_tag) {
@@ -3582,6 +3612,7 @@ void RunMxfp4MegaMoe(
         static_cast<uint8_t*>(workspace_u8.data_ptr()),
         static_cast<uint64_t>(workspace_u8.size(0)),
         dev_id,
+        max_ctas,
         stream);
   };
 
