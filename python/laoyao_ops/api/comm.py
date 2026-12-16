@@ -20,15 +20,16 @@ High-bandwidth NVLink/NVSwitch collectives built over PyTorch symmetric memory
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
+from laoyao_ops._core.workspace import get_dummy_tensor
 from laoyao_ops.kernels.sm100.comm.lamport_comm import SUPPORTED_WORLD_SIZES
 
 __all__ = [
@@ -51,18 +52,11 @@ _RS_DTYPE_KEYS: dict[torch.dtype, StaticKey] = {
     torch.float16: canonicalize_key(dtype="fp16"),
     torch.float32: canonicalize_key(dtype="fp32"),
 }
-_AOT_FN_CACHE: dict[tuple[str, StaticKey, int], Any] = {}
-_EMPTY_I32_BY_DEV: dict[int, torch.Tensor] = {}
+_AOT_FN_CACHE: dict[tuple[str, StaticKey, int], Any] = register_kernel_cache({})
 
 
 def _get_empty_i32(device: torch.device) -> torch.Tensor:
-    idx = int(device.index)
-    t = _EMPTY_I32_BY_DEV.get(idx)
-    if t is None:
-        t = torch.empty((0,), dtype=torch.int32, device=device)
-        if not torch.cuda.is_current_stream_capturing():
-            _EMPTY_I32_BY_DEV[idx] = t
-    return t
+    return get_dummy_tensor(device, torch.int32, (0,))
 
 
 def _get_aot_fn(op_name: str, key: StaticKey, device_index: int) -> Any:
@@ -107,26 +101,13 @@ def _validate_dst_row_indices(
         )
     idx_shape = tuple(dst_row_indices.shape)
     if idx_shape == (m_total,) or idx_shape == (world_size, rows_per_rank):
-        idx_mode = 1
-    elif idx_shape == (rows_per_rank,):
-        idx_mode = 2
-    else:
-        raise ValueError(
-            f"{op_name}: dst_row_indices shape {idx_shape} must be "
-            f"({m_total},), ({world_size}, {rows_per_rank}), or ({rows_per_rank},)"
-        )
-    for out_buf in out_buffers:
-        if _buffers_overlap(dst_row_indices, out_buf):
-            raise ValueError(f"{op_name}: dst_row_indices must not overlap output buffer")
-    return idx_mode
-
-
-def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a.numel() == 0 or b.numel() == 0:
-        return False
-    a0 = a.data_ptr()
-    b0 = b.data_ptr()
-    return a0 < b0 + b.nbytes and b0 < a0 + a.nbytes
+        return 1
+    if idx_shape == (rows_per_rank,):
+        return 2
+    raise ValueError(
+        f"{op_name}: dst_row_indices shape {idx_shape} must be "
+        f"({m_total},), ({world_size}, {rows_per_rank}), or ({rows_per_rank},)"
+    )
 
 
 def _validate_comm_input(
@@ -177,8 +158,6 @@ def _prepare_out_tensor(
         )
     if out.numel() > 0 and (out.data_ptr() & 15) != 0:
         raise ValueError(f"{op_name}: out data_ptr must be 16-byte aligned")
-    if _buffers_overlap(x, out):
-        raise ValueError(f"{op_name}: out must not overlap x")
     return out
 
 
@@ -203,6 +182,12 @@ class LamportCommBuffer:
     _raw_symm: torch.Tensor      # keeps symmetric allocation alive
     _symm_hdl: Any               # keeps PyTorch symmetric memory handle alive
     num_stages: int = 3          # 3 (full) or 2 (MC-only)
+    _self_base: int = field(init=False)
+    _dev_idx: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._self_base = int(self.peer_ptrs_cpu[self.rank].item())
+        self._dev_idx = int(self.device.index)
 
     @property
     def use_multicast(self) -> bool:

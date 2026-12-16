@@ -314,11 +314,13 @@ def test_lamport_ag_2d_batch_fail_fast_contracts() -> None:
             [unaligned], [torch.zeros((16, 64), dtype=torch.uint8, device=dev)], [0x20000], buf
         )
 
-    # Overlap checks (out vs src, out vs out)
-    with pytest.raises(ValueError, match="overlap"):
-        lamport_all_gather_2d_batch([o0[:4]], [o0], [0x20000], buf)
-    with pytest.raises(ValueError, match="overlap"):
-        lamport_all_gather_2d_batch([s0, s0], [o0, o0], [0x20000, 0x30000], buf)
+    # barrier_slot validation (0..5)
+    with pytest.raises(ValueError, match="barrier_slot"):
+        lamport_all_gather_2d_batch([s0], [o0], [0x20000], buf, barrier_slot=-1)
+    with pytest.raises(ValueError, match="barrier_slot"):
+        lamport_all_gather_2d_batch([s0], [o0], [0x20000], buf, barrier_slot=6)
+    with pytest.raises(ValueError, match="barrier_slot"):
+        lamport_all_gather_2d_batch([s0], [o0], [0x20000], buf, barrier_slot=True)
 
     # Empty 0-row early return works without touching multicast memory
     es0 = torch.empty((0, 64), dtype=torch.float8_e4m3fn, device=dev)
@@ -370,7 +372,7 @@ def test_pcp_dsa_ws_fail_fast_contracts() -> None:
         pcp_dsa_ws_scatter_persist(
             gp.to(torch.int8), ws, pages, offs, page_size=page_size, mla_row_bytes=mla_b
         )
-    with pytest.raises(ValueError, match="int32 or int64"):
+    with pytest.raises(ValueError, match="int32/int64"):
         pcp_dsa_ws_scatter_persist(
             gp, ws, pages.float(), offs, page_size=page_size, mla_row_bytes=mla_b
         )
@@ -378,23 +380,12 @@ def test_pcp_dsa_ws_fail_fast_contracts() -> None:
         pcp_dsa_ws_scatter_persist(
             gp, ws, pages[:4], offs, page_size=page_size, mla_row_bytes=mla_b
         )
-    with pytest.raises(ValueError, match="shape\\[1\\]"):
+    with pytest.raises(ValueError, match="invalid 2D layout"):
         pcp_dsa_ws_scatter_persist(
             gp[:, :500],
             ws,
             pages,
             offs,
-            page_size=page_size,
-            mla_row_bytes=mla_b,
-            idx_data_bytes=idx_d,
-            idx_scale_bytes=idx_s,
-        )
-    with pytest.raises(ValueError, match="overlap"):
-        pcp_dsa_ws_scatter_persist(
-            ws[:4, :packed_b],
-            ws,
-            pages[:4],
-            offs[:4],
             page_size=page_size,
             mla_row_bytes=mla_b,
             idx_data_bytes=idx_d,
@@ -414,36 +405,6 @@ def test_pcp_dsa_ws_fail_fast_contracts() -> None:
             mla_row_bytes=mla_b,
             persist_src_ws=p_src,
             persist_dst_phys=p_dst,
-        )
-    with pytest.raises(ValueError, match="overlap"):
-        pcp_dsa_ws_scatter_persist(
-            gp,
-            ws,
-            pages,
-            offs,
-            page_size=page_size,
-            mla_row_bytes=mla_b,
-            idx_data_bytes=idx_d,
-            idx_scale_bytes=idx_s,
-            mla_raw_pool=ws[:, :mla_pb],
-            persist_src_ws=p_src,
-            persist_dst_phys=p_dst,
-        )
-    with pytest.raises(ValueError, match="overlap"):
-        pcp_dsa_ws_scatter_persist(
-            gp,
-            ws,
-            pages,
-            offs,
-            page_size=page_size,
-            mla_row_bytes=mla_b,
-            idx_data_bytes=idx_d,
-            idx_scale_bytes=idx_s,
-            mla_raw_pool=mla_pool,
-            idx_raw_pool=mla_pool[:, :idx_pb],
-            persist_src_ws=p_src,
-            persist_dst_phys=p_dst,
-            persist_dst_idx_phys=p_dst,
         )
 
 
@@ -1141,24 +1102,41 @@ def _run_distributed_tests() -> None:
                     got_ag_b = lamport_all_gather(x_ag, cbuf)
                     _assert_bit_exact(got_ag_b, _ref_dist_ag_tensor(x_ag, world_size, 0, group), f"interleave s=3 ag_direct it={it}")
 
-        # 4. Non-default aux stream execution (24-CTA background prefetch pattern)
+        # 4. Concurrent dual-stream execution over the SAME LamportCommBuffer:
+        #    aux_stream runs 24-CTA lamport_all_gather_2d_batch (barrier_slot=0) concurrently with
+        #    main_stream running direct MC lamport_all_gather (16224..16288) and barrier_slot=1!
         aux_stream = torch.cuda.Stream(device=dev)
         aux_s0 = torch.randint(0, 256, (768, h), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
         aux_s1 = torch.randint(0, 256, (h, 384), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+        main_s0 = torch.randn((256, 512), dtype=torch.bfloat16, device=dev)
+        main_s1 = torch.randint(0, 256, (256, 1024), dtype=torch.uint8, device=dev)
         aux_o, aux_p = pool.next_views([
             ((world_size * 768, h), torch.float8_e4m3fn),
             ((h, world_size * 384), torch.float8_e4m3fn),
+            ((world_size * 256, 512), torch.bfloat16),
+            ((256, world_size * 1024), torch.uint8),
         ])
         aux_ready = torch.cuda.Event()
         torch.cuda.current_stream(dev).synchronize()
-        with torch.cuda.stream(aux_stream):
+        for _ in range(4):
+            with torch.cuda.stream(aux_stream):
+                lamport_all_gather_2d_batch(
+                    [aux_s0, aux_s1], aux_o[:2], aux_p[:2], buf_2s,
+                    gather_dims=[0, 1], max_ctas=24, barrier_slot=0,
+                )
+                aux_ready.record(aux_stream)
+            # Launch concurrently on main stream over the EXACT SAME buf_2s!
+            lamport_all_gather(main_s0, buf_2s, out=aux_o[2], out_mc_ptr=aux_p[2], max_ctas=24)
             lamport_all_gather_2d_batch(
-                [aux_s0, aux_s1], aux_o, aux_p, buf_2s, gather_dims=[0, 1], max_ctas=24
+                [main_s1], [aux_o[3]], [aux_p[3]], buf_2s,
+                gather_dims=[1], max_ctas=16, barrier_slot=1,
             )
-            aux_ready.record(aux_stream)
-        torch.cuda.current_stream(dev).wait_event(aux_ready)
+            torch.cuda.current_stream(dev).wait_event(aux_ready)
+            torch.cuda.synchronize(dev)
         _assert_bit_exact(aux_o[0], _ref_dist_ag_tensor(aux_s0, world_size, 0, group), "aux_stream seg0")
         _assert_bit_exact(aux_o[1], _ref_dist_ag_tensor(aux_s1, world_size, 1, group), "aux_stream seg1")
+        _assert_bit_exact(aux_o[2], _ref_dist_ag_tensor(main_s0, world_size, 0, group), "main_stream mc_ag")
+        _assert_bit_exact(aux_o[3], _ref_dist_ag_tensor(main_s1, world_size, 1, group), "main_stream slot1")
 
         # 5. CUDA Graph capture & mutated replay (ping-pong 2 slots + interleaved lamport_all_gather)
         cg_s0 = torch.randint(0, 256, (768, h), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)

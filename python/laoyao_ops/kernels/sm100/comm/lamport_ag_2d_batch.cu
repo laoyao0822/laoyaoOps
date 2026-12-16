@@ -37,7 +37,7 @@
 namespace {
 
 constexpr uint32_t kMaxSegs = 8u;
-constexpr uint32_t kThreads = 256u;
+constexpr uint32_t kThreads = 512u;
 
 // Must match api/comm.py, lamport_comm.cu & lamport_ag_mxfp8.cu buffer layout:
 constexpr uint32_t kLargeCtas = 96u;
@@ -46,10 +46,15 @@ constexpr uint32_t kFlagStrideU32 = 32u;
 constexpr uint64_t kLargeFlagBytes =
     static_cast<uint64_t>(kLargeCtas) * kLargeFlagsPerCta * kFlagStrideU32 * 4ull;  // 294,912 B
 
-// Disjoint 128B-isolated flags for Direct Symmetric Output MC AllGather:
-constexpr uint32_t kMcAgBarrierOff = 16224u;
-constexpr uint32_t kMcAgLocalDoneOff = 16256u;
-constexpr uint32_t kMcAgExpectedOff = 16288u;
+// Dedicated 128B-isolated barrier channels for `lamport_all_gather_2d_batch` inside
+// unused words [15360..15935] of the 64 KiB MC flag region (completely disjoint from
+// gemm_rs [0..15359, 16000..16192, 16320..16352] and main-stream MC AG [16224..16288]).
+constexpr uint32_t kMcAg2dBarrierBase = 15360u;
+constexpr uint32_t kMcAg2dBarrierStride = 96u;   // 3 x 128B-isolated uint32s per slot
+constexpr uint32_t kMcAg2dMaxBarrierSlots = 6u;  // slots 0..5 -> [15360..15935] < 16000
+constexpr uint32_t kBarOffBarrier = 0u;
+constexpr uint32_t kBarOffLocalDone = 32u;
+constexpr uint32_t kBarOffExpected = 64u;
 
 constexpr uint32_t kMaxCachedDevices = 64u;
 std::atomic<int> g_sm_count_cache[kMaxCachedDevices];
@@ -104,6 +109,7 @@ struct Ag2dBatchParams {
   uint64_t self_base;       // local unicast base of comm_buf
   uint64_t mc_base;         // NVSwitch multicast base of comm_buf
   uint64_t mc_flag_off;     // num_stages * stage_bytes + kLargeFlagBytes
+  uint32_t bar_base_u32;    // kMcAg2dBarrierBase + barrier_slot * kMcAg2dBarrierStride
   uint32_t num_segs;
 };
 
@@ -191,8 +197,10 @@ __device__ __forceinline__ uint4 ld_l2_u32x4(const uint4* ptr) {
 
 __device__ __forceinline__ void st_mc_l1na_u32x8(uint4* ptr, const uint4& a, const uint4& b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  // Keep L2 residency (no L2::evict_first) so freshly multicast weights stay hot in L2
+  // for immediate downstream GEMMs; source reads still use L2::evict_first.
   asm volatile(
-      "st.global.L1::no_allocate.L2::evict_first.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
+      "st.global.L1::no_allocate.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
       :
       : "l"(ptr), "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y), "r"(b.z), "r"(b.w)
       : "memory");
@@ -382,25 +390,26 @@ lamport_all_gather_2d_batch_kernel(Ag2dBatchParams p) {
     }
   }
 
-  // Single fused NVSwitch exit barrier sharing exact disjoint flags with lamport_comm.cu.
+  // Single fused NVSwitch exit barrier on dedicated barrier channel (disjoint from main-stream MC AG).
   __syncthreads();
   if (tid == 0u) {
     asm volatile("fence.acq_rel.sys;" ::: "memory");
-    uint32_t* const f_uc = reinterpret_cast<uint32_t*>(p.self_base + p.mc_flag_off);
+    uint32_t* const f_uc =
+        reinterpret_cast<uint32_t*>(p.self_base + p.mc_flag_off) + p.bar_base_u32;
     uint32_t old_done;
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                  : "=r"(old_done)
-                 : "l"(f_uc + kMcAgLocalDoneOff)
+                 : "l"(f_uc + kBarOffLocalDone)
                  : "memory");
     if (old_done + 1u == n_ctas) {
-      st_relaxed_gpu_u32(f_uc + kMcAgLocalDoneOff, 0u);
+      st_relaxed_gpu_u32(f_uc + kBarOffLocalDone, 0u);
       const uint32_t target =
-          ld_relaxed_gpu_u32(f_uc + kMcAgExpectedOff) + static_cast<uint32_t>(kWorldSize);
-      st_relaxed_gpu_u32(f_uc + kMcAgExpectedOff, target);
+          ld_relaxed_gpu_u32(f_uc + kBarOffExpected) + static_cast<uint32_t>(kWorldSize);
+      st_relaxed_gpu_u32(f_uc + kBarOffExpected, target);
       uint32_t* const bar_mc =
-          reinterpret_cast<uint32_t*>(p.mc_base + p.mc_flag_off) + kMcAgBarrierOff;
+          reinterpret_cast<uint32_t*>(p.mc_base + p.mc_flag_off) + p.bar_base_u32 + kBarOffBarrier;
       multimem_red_rel_sys_add1(bar_mc);
-      const uint32_t* const bar_uc = f_uc + kMcAgBarrierOff;
+      const uint32_t* const bar_uc = f_uc + kBarOffBarrier;
       if (static_cast<int32_t>(ld_acq_u32(bar_uc) - target) < 0) {
         while (static_cast<int32_t>(ld_rlx_sys_u32(bar_uc) - target) < 0) {
           nanosleep_ns(32u);
@@ -433,62 +442,57 @@ void launch_2d_batch(const Ag2dBatchParams& p, uint32_t grid_ctas, cudaStream_t 
 // Host TVM-FFI entrypoint:
 //   dev_anchor: CUDA tensor on target device (ensures TVM-FFI syncs PyTorch's active stream
 //               for non-default aux streams & CUDA Graph capture; never read/written).
-//   seg_meta_cpu: CPU contiguous int64[num_segs, 5]:
+//   seg_meta_cpu: fixed CPU contiguous int64[>=num_segs, 5]:
 //     [src_ptr, dst_mc_base, rows, row_packs, dst_stride_packs]
-//   peer_ptrs_cpu: CPU contiguous int64[world_size]
 void RunLamportAllGather2dBatch(
     tvm::ffi::TensorView dev_anchor,
     tvm::ffi::TensorView seg_meta_cpu,
-    tvm::ffi::TensorView peer_ptrs_cpu,
+    int64_t num_segs,
+    int64_t self_base_i64,
     int64_t mc_base,
-    int64_t rank,
     int64_t world_size,
     int64_t stage_bytes,
     int64_t num_stages,
-    int64_t max_ctas) {
+    int64_t max_ctas,
+    int64_t barrier_slot) {
   TVM_FFI_ICHECK_EQ(dev_anchor.device().device_type, kDLCUDA);
   const int dev_id = dev_anchor.device().device_id;
   TVM_FFI_ICHECK(world_size == 2 || world_size == 4 || world_size == 6 || world_size == 8)
       << "lamport_all_gather_2d_batch supports world_size in {2, 4, 6, 8}, got " << world_size;
-  TVM_FFI_ICHECK(rank >= 0 && rank < world_size);
   TVM_FFI_ICHECK(num_stages == 2 || num_stages == 3)
       << "lamport_all_gather_2d_batch: num_stages must be 2 or 3, got " << num_stages;
   TVM_FFI_ICHECK(stage_bytes > 0 && (stage_bytes % 16) == 0 && stage_bytes >= world_size * 16);
   TVM_FFI_ICHECK(max_ctas >= 0)
       << "lamport_all_gather_2d_batch: max_ctas must be >= 0, got " << max_ctas;
+  TVM_FFI_ICHECK(barrier_slot >= 0 && barrier_slot < static_cast<int64_t>(kMcAg2dMaxBarrierSlots))
+      << "lamport_all_gather_2d_batch: barrier_slot must be in [0, 5], got " << barrier_slot;
 
+  const uint64_t self_base = static_cast<uint64_t>(self_base_i64);
   const uint64_t mc_u64 = static_cast<uint64_t>(mc_base);
+  TVM_FFI_ICHECK(self_base != 0ull && (self_base & 15ull) == 0ull);
   TVM_FFI_ICHECK(mc_u64 != 0ull && (mc_u64 & 15ull) == 0ull)
       << "lamport_all_gather_2d_batch requires 16B-aligned non-zero mc_base";
-
-  TVM_FFI_ICHECK(peer_ptrs_cpu.device().device_type == kDLCPU && peer_ptrs_cpu.ndim() == 1 &&
-                 peer_ptrs_cpu.IsContiguous() && peer_ptrs_cpu.size(0) == world_size);
-  TVM_FFI_ICHECK(peer_ptrs_cpu.dtype().code == kDLInt && peer_ptrs_cpu.dtype().bits == 64 &&
-                 peer_ptrs_cpu.dtype().lanes == 1);
 
   TVM_FFI_ICHECK(seg_meta_cpu.device().device_type == kDLCPU && seg_meta_cpu.ndim() == 2 &&
                  seg_meta_cpu.IsContiguous() && seg_meta_cpu.size(1) == 5);
   TVM_FFI_ICHECK(seg_meta_cpu.dtype().code == kDLInt && seg_meta_cpu.dtype().bits == 64 &&
                  seg_meta_cpu.dtype().lanes == 1);
 
-  const int64_t n_in_segs = seg_meta_cpu.size(0);
-  TVM_FFI_ICHECK(n_in_segs >= 1 && n_in_segs <= static_cast<int64_t>(kMaxSegs))
-      << "lamport_all_gather_2d_batch supports 1..8 segments, got " << n_in_segs;
-
-  const int64_t* peers = static_cast<const int64_t*>(peer_ptrs_cpu.data_ptr());
-  const uint64_t self_base = static_cast<uint64_t>(peers[rank]);
-  TVM_FFI_ICHECK(self_base != 0ull && (self_base & 15ull) == 0ull);
+  TVM_FFI_ICHECK(num_segs >= 1 && num_segs <= static_cast<int64_t>(kMaxSegs) &&
+                 num_segs <= seg_meta_cpu.size(0))
+      << "lamport_all_gather_2d_batch supports 1..8 segments, got " << num_segs;
 
   Ag2dBatchParams p{};
   p.self_base = self_base;
   p.mc_base = mc_u64;
   p.mc_flag_off =
       static_cast<uint64_t>(num_stages) * static_cast<uint64_t>(stage_bytes) + kLargeFlagBytes;
+  p.bar_base_u32 = kMcAg2dBarrierBase + static_cast<uint32_t>(barrier_slot) * kMcAg2dBarrierStride;
 
   const int64_t* meta = static_cast<const int64_t*>(seg_meta_cpu.data_ptr());
   uint32_t active = 0u;
   uint64_t total_sectors = 0ull;
-  for (int64_t i = 0; i < n_in_segs; ++i) {
+  for (int64_t i = 0; i < num_segs; ++i) {
     const uint64_t src_addr = static_cast<uint64_t>(meta[i * 5 + 0]);
     const uint64_t dst_mc_addr = static_cast<uint64_t>(meta[i * 5 + 1]);
     const int64_t rows_i = meta[i * 5 + 2];

@@ -118,17 +118,12 @@ def test_lamport_comm_fail_fast_contracts() -> None:
     with pytest.raises(ValueError, match="shard nbytes"):
         lamport_reduce_scatter(torch.zeros((8, 7), dtype=torch.bfloat16, device=dev), buf)
 
-    # Bad out shape / dtype / overlap
+    # Bad out shape / dtype
     x_ag = torch.zeros((4, 16), dtype=torch.bfloat16, device=dev)
     with pytest.raises(ValueError, match="out must be"):
         lamport_all_gather(x_ag, buf, out=torch.empty((16, 16), dtype=torch.bfloat16, device=dev))
     with pytest.raises(ValueError, match="out must be"):
         lamport_all_gather(x_ag, buf, out=torch.empty((32, 16), dtype=torch.float16, device=dev))
-    big = torch.zeros((32, 16), dtype=torch.bfloat16, device=dev)
-    with pytest.raises(ValueError, match="overlap"):
-        lamport_all_gather(big[:4], buf, out=big)
-    with pytest.raises(ValueError, match="overlap"):
-        lamport_reduce_scatter(big, buf, out=big[:4])
 
     # Empty M=0 early return (still checks AOT presence)
     empty_ag = lamport_all_gather(torch.empty((0, 64), dtype=torch.bfloat16, device=dev), buf)
@@ -157,10 +152,6 @@ def test_lamport_comm_fail_fast_contracts() -> None:
             buf,
             dst_row_indices=torch.arange(64, dtype=torch.int32, device=dev),
         )
-    out_overlap = torch.empty((32, 16), dtype=torch.bfloat16, device=dev)
-    idx_overlap = out_overlap.view(torch.int32).view(-1)[:32]
-    with pytest.raises(ValueError, match="overlap"):
-        lamport_all_gather(x_ag, buf, out=out_overlap, dst_row_indices=idx_overlap)
 
     # Empty M=0 with dst_row_indices (global and local shapes, int32 and int64)
     for idx_dt in (torch.int32, torch.int64):
@@ -178,7 +169,7 @@ def test_lamport_comm_fail_fast_contracts() -> None:
     with pytest.raises(ValueError, match="num_stages == 3"):
         lamport_all_gather(x_ag, buf_2s)
     with pytest.raises(ValueError, match="num_stages == 3"):
-        lamport_reduce_scatter(big, buf_2s)
+        lamport_reduce_scatter(torch.zeros((32, 16), dtype=torch.bfloat16, device=dev), buf_2s)
     out_mc_t = torch.empty((32, 16), dtype=torch.bfloat16, device=dev)
     for bad_ptr in (0, -16, True, 0x10004):
         with pytest.raises(ValueError, match="out_mc_ptr"):
