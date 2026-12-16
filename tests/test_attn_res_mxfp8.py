@@ -51,6 +51,7 @@ def _attn_res_mxfp8_ref(
     *,
     swizzled: bool = True,
     delta: Optional[torch.Tensor] = None,
+    delta2: Optional[torch.Tensor] = None,
     out_norm_eps: Optional[float] = None,
     block_write_idx: Optional[int] = None,
     aux_out: Optional[torch.Tensor] = None,
@@ -60,6 +61,9 @@ def _attn_res_mxfp8_ref(
     t, h = prefix.shape
     eff_bwi = (nvb if write_prefix else -1) if block_write_idx is None else int(block_write_idx)
 
+    if delta is None and delta2 is not None:
+        raise ValueError("delta2 requires delta to be provided")
+
     if t == 0:
         q_empty, s_empty = _mxfp8_quant_f32_2d_ref(
             torch.empty((0, h), dtype=torch.float32, device=prefix.device), swizzled=swizzled
@@ -67,7 +71,10 @@ def _attn_res_mxfp8_ref(
         return q_empty, s_empty, torch.empty_like(prefix)
 
     if delta is not None:
-        prefix.copy_((prefix.float() + delta.float()).to(prefix.dtype))
+        if delta2 is not None:
+            prefix.copy_((prefix.float() + delta.float() + delta2.float()).to(prefix.dtype))
+        else:
+            prefix.copy_((prefix.float() + delta.float()).to(prefix.dtype))
     if eff_bwi >= 0:
         bank[:, eff_bwi, :].copy_(prefix)
     if aux_out is not None:
@@ -602,6 +609,231 @@ def test_fail_fast_and_cuda_graph() -> None:
     print("[PASS] fail-fast contracts & CUDA Graph capture + 3 mutated replays (zero cutlass)")
 
 
+def test_dual_residual_delta2() -> None:
+    torch.manual_seed(950)
+    dev = torch.device("cuda")
+
+    # 1. Exact single-rounding FP32 accumulation proof across MODE 0, MODE 1, MODE 2:
+    #    BF16 has 7 mantissa bits -> 1 ULP at 1.0 is 2^-7, half-ULP is 2^-8.
+    #    1.0 + 2^-8 + 2^-8 == 1.0 + 2^-7 (1.0078125) in FP32 -> BF16,
+    #    whereas double-rounded bf16(bf16(1.0 + 2^-8) + 2^-8) == 1.0!
+    half_ulp = 2.0**-8
+    for t, h, nvb, bwi, phase in [
+        (4, 64, 0, -1, None),                        # MODE 0 nvb=0
+        (4, 64, 3, 1, None),                         # MODE 0 overwrite bwi < nvb
+        (6, 7168, 0, -1, ExecPhase.DECODE),          # MODE 1 C=7 nvb=0
+        (6, 7168, 4, -1, ExecPhase.DECODE),          # MODE 1 C=7 nvb=4
+        (37, 7168, 8, -1, ExecPhase.DECODE),         # MODE 1 C=4 nvb=8
+        (48, 7168, 0, -1, ExecPhase.PREFILL),        # MODE 2 nvb=0 14w
+        (192, 7168, 0, -1, ExecPhase.PREFILL),       # MODE 2 nvb=0 7w
+        (192, 7168, 1, -1, ExecPhase.PREFILL),       # MODE 2 wave2 N=2 NC=2 (DELTA_SLOTS=1)
+        (212, 7168, 4, -1, ExecPhase.PREFILL),       # MODE 2 wave2 N=5 NC=2
+        (212, 7168, 8, -1, ExecPhase.PREFILL),       # MODE 2 N=9 NC=5
+    ]:
+        p = torch.ones((t, h), dtype=torch.bfloat16, device=dev)
+        d1 = torch.full((t, h), half_ulp, dtype=torch.bfloat16, device=dev)
+        d2 = torch.full((t, h), half_ulp, dtype=torch.bfloat16, device=dev)
+        b = torch.ones((t, max(8, nvb), h), dtype=torch.bfloat16, device=dev)
+        cw = torch.zeros((h,), dtype=torch.bfloat16, device=dev)
+        ow = torch.ones((h,), dtype=torch.bfloat16, device=dev)
+        expected_p = (p.float() + d1.float() + d2.float()).to(torch.bfloat16)
+        double_rounded = ((p.float() + d1.float()).to(torch.bfloat16).float() + d2.float()).to(torch.bfloat16)
+        assert not torch.equal(expected_p, double_rounded), "sanity: single-rounding sum must differ from double-rounding"
+        attn_residual_mxfp8_quant(p, b, cw, ow, nvb=nvb, delta=d1, delta2=d2, block_write_idx=bwi, phase=phase)
+        assert torch.equal(p, expected_p), (
+            f"single-rounding FP32 mismatch for (T={t}, H={h}, nvb={nvb}, bwi={bwi}, phase={phase})"
+        )
+
+    # 2. Full parity matrix across MODE 0/1/2, nvb=0..8 (+12), write_prefix/bwi/aux_out/return_bf16/swizzled
+    cases = [
+        # (T, H, NB, nvb, use_ow, bwi, use_aux, phase, eps, out_eps)
+        (0, 7168, 8, 4, True, 4, True, ExecPhase.DECODE, 1e-5, 1e-3),
+        (0, 96, 4, 2, False, -1, False, None, 1e-5, 1e-5),
+        # MODE 0 (dynamic H, G%4!=0, nvb>8, overwrite bwi<nvb)
+        (5, 32, 0, 0, True, -1, True, None, 1e-5, 1e-2),
+        (7, 96, 16, 12, True, 12, True, None, 1e-5, 2e-2),
+        (9, 7168, 8, 4, True, 1, True, ExecPhase.DECODE, 1e-5, 1e-2),
+        (70, 7168, 8, 4, False, 2, True, ExecPhase.PREFILL, 1e-5, 0.0),
+        # MODE 1 (Decode C=7 & C=4 across nvb=0..8)
+        (1, 7168, 0, 0, True, -1, False, ExecPhase.DECODE, 1e-5, 1e-2),
+        (6, 7168, 8, 0, False, 0, True, ExecPhase.DECODE, 1e-5, 0.0),
+        (6, 7168, 8, 1, True, -1, False, ExecPhase.DECODE, 1e-5, 1e-5),
+        (6, 7168, 8, 2, True, 2, True, ExecPhase.VERIFY, 1e-5, 1e-3),
+        (6, 7168, 8, 3, False, -1, True, ExecPhase.DECODE, 1e-5, 0.0),
+        (6, 7168, 8, 4, True, 4, True, ExecPhase.DECODE, 1e-5, 5e-2),
+        (6, 7168, 8, 5, True, -1, False, ExecPhase.DECODE, 1e-5, 1e-5),
+        (6, 7168, 8, 6, False, 6, True, ExecPhase.DECODE, 1e-5, 0.0),
+        (6, 7168, 8, 7, True, -1, True, ExecPhase.DECODE, 1e-5, 1e-5),
+        (6, 7168, 8, 8, True, -1, False, ExecPhase.DECODE, 1e-5, 1e-5),
+        (37, 7168, 8, 0, True, -1, False, ExecPhase.DECODE, 1e-5, 1e-5),
+        (37, 7168, 8, 4, True, 4, True, ExecPhase.DECODE, 1e-5, 1e-2),
+        (48, 7168, 8, 8, False, -1, True, ExecPhase.DECODE, 1e-5, 0.0),
+        # MODE 2 (Prefill nvb=0 14w/7w, TMA+TMEM wave1/wave2/multi-wave across nvb=0..8)
+        (48, 7168, 8, 0, True, -1, False, ExecPhase.PREFILL, 1e-5, 1e-5),
+        (48, 7168, 8, 1, True, 1, True, ExecPhase.PREFILL, 1e-5, 1e-2),
+        (96, 7168, 8, 4, True, -1, False, ExecPhase.PREFILL, 1e-5, 1e-5),
+        (192, 7168, 8, 0, False, 0, True, ExecPhase.PREFILL, 1e-5, 0.0),
+        (192, 7168, 8, 1, True, -1, False, ExecPhase.PREFILL, 1e-5, 1e-5),
+        (192, 7168, 8, 2, True, 2, True, ExecPhase.PREFILL, 1e-5, 1e-3),
+        (212, 7168, 8, 3, True, -1, False, ExecPhase.PREFILL, 1e-5, 1e-5),
+        (212, 7168, 8, 4, True, 4, True, ExecPhase.PREFILL, 1e-5, 1e-2),
+        (288, 7168, 8, 1, True, -1, False, ExecPhase.PREFILL, 1e-5, 1e-5),
+        (288, 7168, 8, 5, True, -1, False, ExecPhase.PREFILL, 1e-5, 1e-5),
+        (288, 7168, 8, 6, False, 6, True, ExecPhase.PREFILL, 1e-5, 0.0),
+        (288, 7168, 8, 7, True, -1, True, ExecPhase.PREFILL, 1e-5, 1e-5),
+        (288, 7168, 8, 8, True, -1, False, ExecPhase.PREFILL, 1e-5, 1e-5),
+        (513, 7168, 8, 1, True, -1, False, ExecPhase.PREFILL, 1e-5, 1e-5),
+        (513, 7168, 8, 4, True, 4, True, ExecPhase.PREFILL, 1e-5, 1e-5),
+    ]
+    for t, h, nb, nvb, use_ow, bwi, use_aux, phase, eps, out_eps in cases:
+        p0 = torch.randn((t, h), dtype=torch.bfloat16, device=dev)
+        d1 = torch.randn((t, h), dtype=torch.bfloat16, device=dev)
+        d2 = torch.randn((t, h), dtype=torch.bfloat16, device=dev)
+        b0 = torch.randn((t, nb, h), dtype=torch.bfloat16, device=dev)
+        cw = torch.randn((h,), dtype=torch.bfloat16, device=dev) * 0.25
+        ow = (0.8 + 0.4 * torch.rand((h,), dtype=torch.bfloat16, device=dev)) if use_ow else None
+
+        for swizzled in (True, False):
+            for ret_bf16 in (False, True):
+                pgot, bgot = p0.clone(), b0.clone()
+                agot = torch.empty_like(p0) if use_aux else None
+                pref, bref = p0.clone(), b0.clone()
+                aref = torch.empty_like(p0) if use_aux else None
+
+                s_buf = None
+                if swizzled:
+                    pt, pg = mxfp8_swizzled_scale_shape(t, h)
+                    s_buf = torch.full((pt, pg), 0xAB, dtype=torch.uint8, device=dev)
+
+                out = attn_residual_mxfp8_quant(
+                    pgot, bgot, cw, ow, nvb=nvb, eps=eps,
+                    swizzled=swizzled, return_bf16=ret_bf16, out_scale=s_buf,
+                    phase=phase, delta=d1, delta2=d2, out_norm_eps=out_eps,
+                    block_write_idx=bwi, aux_out=agot,
+                )
+                rq, rs, rb = _attn_res_mxfp8_ref(
+                    pref, bref, cw, ow, nvb=nvb, eps=eps,
+                    swizzled=swizzled, delta=d1, delta2=d2, out_norm_eps=out_eps,
+                    block_write_idx=bwi, aux_out=aref,
+                )
+                lbl = f"delta2(T={t},H={h},nvb={nvb},ow={use_ow},bwi={bwi},aux={use_aux},ph={phase},sw={swizzled},bf16={ret_bf16})"
+                _check_quant_parity(out[0], out[1], rq, rs, swizzled=swizzled, label=lbl)
+                assert torch.equal(pgot, pref), f"{lbl}: prefix mismatch"
+                assert torch.equal(bgot, bref), f"{lbl}: bank mismatch"
+                if use_aux:
+                    assert agot is not None and aref is not None and torch.equal(agot, aref), f"{lbl}: aux_out mismatch"
+                if ret_bf16:
+                    _check_bf16_close(out[2], rb, lbl)
+
+    # 3. write_prefix=True, 16B-only aligned delta2 (vec32=False), and aliasing (delta2 is delta / prefix)
+    t, h = 192, 7168
+    raw_d2 = torch.randn((t * h + 16,), dtype=torch.bfloat16, device=dev)
+    d2_16b = raw_d2[8 : 8 + t * h].view(t, h)
+    assert (d2_16b.data_ptr() & 31) == 16, "expected 16B-only (non-32B) aligned tensor"
+    p_a = torch.randn((t, h), dtype=torch.bfloat16, device=dev)
+    d1_a = torch.randn((t, h), dtype=torch.bfloat16, device=dev)
+    b_a = torch.randn((t, 8, h), dtype=torch.bfloat16, device=dev)
+    cw_a = torch.randn((h,), dtype=torch.bfloat16, device=dev) * 0.25
+    ow_a = 0.8 + 0.4 * torch.rand((h,), dtype=torch.bfloat16, device=dev)
+    for nvb_a, use_wp, d2_in, tag in [
+        (0, True, d2_16b, "16B-only nvb0 write_prefix"),
+        (4, True, d2_16b, "16B-only nvb4 write_prefix"),
+        (4, False, d1_a, "alias delta2 is delta"),
+    ]:
+        pg, bg = p_a.clone(), b_a.clone()
+        pr, br = p_a.clone(), b_a.clone()
+        gq, gs = attn_residual_mxfp8_quant(pg, bg, cw_a, ow_a, nvb=nvb_a, write_prefix=use_wp, delta=d1_a, delta2=d2_in, phase=ExecPhase.PREFILL)
+        rq, rs, _ = _attn_res_mxfp8_ref(pr, br, cw_a, ow_a, nvb=nvb_a, write_prefix=use_wp, delta=d1_a, delta2=d2_in)
+        assert torch.equal(pg, pr) and torch.equal(bg, br), f"{tag}: prefix/bank mismatch"
+        _check_quant_parity(gq, gs, rq, rs, swizzled=True, label=tag)
+
+    # 4. CUDA Graph capture + 3 mutated replays with delta2 (Decode + Prefill wave2 nvb=1 + Prefill nvb=8 + Prefill nvb=0)
+    cw7 = torch.randn((h,), dtype=torch.bfloat16, device=dev) * 0.25
+    ow7 = 0.8 + 0.4 * torch.rand((h,), dtype=torch.bfloat16, device=dev)
+    # Decode T=6, nvb=4, bwi=4, aux_out, return_bf16
+    pd = torch.randn((6, h), dtype=torch.bfloat16, device=dev)
+    d1d = torch.randn_like(pd)
+    d2d = torch.randn_like(pd)
+    bd = torch.randn((6, 8, h), dtype=torch.bfloat16, device=dev)
+    auxd = torch.empty_like(pd)
+    oqd = torch.empty((6, h), dtype=torch.float8_e4m3fn, device=dev)
+    osd = torch.full(mxfp8_swizzled_scale_shape(6, h), 0xAB, dtype=torch.uint8, device=dev)
+    obd = torch.empty_like(pd)
+    # Prefill T=212, nvb=1 (wave2), and T=212, nvb=8
+    pp1 = torch.randn((212, h), dtype=torch.bfloat16, device=dev)
+    d1p1, d2p1 = torch.randn_like(pp1), torch.randn_like(pp1)
+    bp1 = torch.randn((212, 8, h), dtype=torch.bfloat16, device=dev)
+    oqp1 = torch.empty((212, h), dtype=torch.float8_e4m3fn, device=dev)
+    osp1 = torch.full(mxfp8_swizzled_scale_shape(212, h), 0xCD, dtype=torch.uint8, device=dev)
+    pp8 = torch.randn((212, h), dtype=torch.bfloat16, device=dev)
+    d1p8, d2p8 = torch.randn_like(pp8), torch.randn_like(pp8)
+    bp8 = torch.randn((212, 8, h), dtype=torch.bfloat16, device=dev)
+    oqp8 = torch.empty((212, h), dtype=torch.float8_e4m3fn, device=dev)
+    osp8 = torch.full(mxfp8_swizzled_scale_shape(212, h), 0xEF, dtype=torch.uint8, device=dev)
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        attn_residual_mxfp8_quant(pd, bd, cw7, ow7, nvb=4, delta=d1d, delta2=d2d, block_write_idx=4, aux_out=auxd, swizzled=True, out_q=oqd, out_scale=osd, out_bf16=obd, phase=ExecPhase.DECODE)
+        attn_residual_mxfp8_quant(pp1, bp1, cw7, ow7, nvb=1, delta=d1p1, delta2=d2p1, swizzled=True, out_q=oqp1, out_scale=osp1, phase=ExecPhase.PREFILL)
+        attn_residual_mxfp8_quant(pp8, bp8, cw7, ow7, nvb=8, delta=d1p8, delta2=d2p8, swizzled=True, out_q=oqp8, out_scale=osp8, phase=ExecPhase.PREFILL)
+    torch.cuda.current_stream().wait_stream(s)
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        attn_residual_mxfp8_quant(pd, bd, cw7, ow7, nvb=4, delta=d1d, delta2=d2d, block_write_idx=4, aux_out=auxd, swizzled=True, out_q=oqd, out_scale=osd, out_bf16=obd, phase=ExecPhase.DECODE)
+        attn_residual_mxfp8_quant(pp1, bp1, cw7, ow7, nvb=1, delta=d1p1, delta2=d2p1, swizzled=True, out_q=oqp1, out_scale=osp1, phase=ExecPhase.PREFILL)
+        attn_residual_mxfp8_quant(pp8, bp8, cw7, ow7, nvb=8, delta=d1p8, delta2=d2p8, swizzled=True, out_q=oqp8, out_scale=osp8, phase=ExecPhase.PREFILL)
+
+    for step in range(3):
+        npd, nd1d, nd2d, nbd = torch.randn_like(pd), torch.randn_like(d1d), torch.randn_like(d2d), torch.randn_like(bd)
+        npp1, nd1p1, nd2p1, nbp1 = torch.randn_like(pp1), torch.randn_like(d1p1), torch.randn_like(d2p1), torch.randn_like(bp1)
+        npp8, nd1p8, nd2p8, nbp8 = torch.randn_like(pp8), torch.randn_like(d1p8), torch.randn_like(d2p8), torch.randn_like(bp8)
+        pd.copy_(npd); d1d.copy_(nd1d); d2d.copy_(nd2d); bd.copy_(nbd); osd.fill_(0xAB)
+        pp1.copy_(npp1); d1p1.copy_(nd1p1); d2p1.copy_(nd2p1); bp1.copy_(nbp1); osp1.fill_(0xCD)
+        pp8.copy_(npp8); d1p8.copy_(nd1p8); d2p8.copy_(nd2p8); bp8.copy_(nbp8); osp8.fill_(0xEF)
+
+        g.replay()
+        torch.cuda.synchronize()
+
+        prd, brd, ar_d = npd.clone(), nbd.clone(), torch.empty_like(npd)
+        rqd, rsd, rbd = _attn_res_mxfp8_ref(prd, brd, cw7, ow7, nvb=4, delta=nd1d, delta2=nd2d, block_write_idx=4, aux_out=ar_d, swizzled=True)
+        assert torch.equal(pd, prd) and torch.equal(bd, brd) and torch.equal(auxd, ar_d)
+        _check_quant_parity(oqd, osd, rqd, rsd, swizzled=True, label=f"cg delta2 dec step={step}")
+        _check_bf16_close(obd, rbd, f"cg delta2 dec bf16 step={step}")
+
+        pr1, br1 = npp1.clone(), nbp1.clone()
+        rq1, rs1, _ = _attn_res_mxfp8_ref(pr1, br1, cw7, ow7, nvb=1, delta=nd1p1, delta2=nd2p1, swizzled=True)
+        assert torch.equal(pp1, pr1)
+        _check_quant_parity(oqp1, osp1, rq1, rs1, swizzled=True, label=f"cg delta2 pre1 step={step}")
+
+        pr8, br8 = npp8.clone(), nbp8.clone()
+        rq8, rs8, _ = _attn_res_mxfp8_ref(pr8, br8, cw7, ow7, nvb=8, delta=nd1p8, delta2=nd2p8, swizzled=True)
+        assert torch.equal(pp8, pr8)
+        _check_quant_parity(oqp8, osp8, rq8, rs8, swizzled=True, label=f"cg delta2 pre8 step={step}")
+
+    # 5. Fail-fast error contracts for delta2
+    p8 = torch.randn((8, 128), dtype=torch.bfloat16, device=dev)
+    d8 = torch.randn((8, 128), dtype=torch.bfloat16, device=dev)
+    b8 = torch.randn((8, 4, 128), dtype=torch.bfloat16, device=dev)
+    cw8 = torch.randn((128,), dtype=torch.bfloat16, device=dev)
+    ow8 = torch.ones((128,), dtype=torch.bfloat16, device=dev)
+    _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p8, b8, cw8, ow8, nvb=2, delta=None, delta2=d8), "delta2 without delta")
+    p0_e = torch.empty((0, 128), dtype=torch.bfloat16, device=dev)
+    d0_e = torch.empty((0, 128), dtype=torch.bfloat16, device=dev)
+    b0_e = torch.empty((0, 4, 128), dtype=torch.bfloat16, device=dev)
+    _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p0_e, b0_e, cw8, ow8, nvb=2, delta=None, delta2=d0_e), "T=0 delta2 without delta")
+    _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p8, b8, cw8, ow8, nvb=2, delta=d8, delta2=d8.half()), "delta2 fp16")
+    _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p8, b8, cw8, ow8, nvb=2, delta=d8, delta2=d8.cpu()), "delta2 cpu")
+    _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p8, b8, cw8, ow8, nvb=2, delta=d8, delta2=d8[:7]), "delta2 wrong shape")
+    _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p8, b8, cw8, ow8, nvb=2, delta=d8, delta2=d8.t().contiguous().t()), "delta2 non-contiguous")
+    misaligned_d2 = torch.randn((8 * 128 + 16,), dtype=torch.bfloat16, device=dev)[1 : 1 + 8 * 128].view(8, 128)
+    _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p8, b8, cw8, ow8, nvb=2, delta=d8, delta2=misaligned_d2), "delta2 misaligned")
+
+    print("[PASS] dual-residual delta2 (single-rounding FP32, MODE 0/1/2, nvb=0..12, CUDA Graphs, fail-fast)")
+
+
 def _bench_graph_us(fn, *, warmup: int = 10, iters: int = 100, unroll: int = 10) -> float:
     torch.cuda.synchronize()
     for _ in range(warmup):
@@ -744,6 +976,7 @@ def main() -> int:
         test_numerical_edges_non_ftz()
         test_e2e_scaled_mm_mxfp8()
         test_fail_fast_and_cuda_graph()
+        test_dual_residual_delta2()
         print("ALL attn_residual_mxfp8_quant TESTS PASSED!")
 
     if args.sweep_phase:

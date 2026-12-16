@@ -46,7 +46,7 @@ def get_attn_res_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_ATTN_RES_MODE=0",),
             description=(
                 "Kimi-K3 AttnRes Universal Dynamic-H CUDA AOT (any H % 8 == 0, dynamic T/NB/nvb in 0..255, "
-                "fused delta/block_write_idx/aux_out/optional out_norm_w, PDL)"
+                "fused delta/delta2/block_write_idx/aux_out/optional out_norm_w, PDL)"
             ),
         ),
         CudaAotSpec(
@@ -56,7 +56,7 @@ def get_attn_res_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_ATTN_RES_MODE=1", "--use_fast_math"),
             description=(
                 "Kimi-K3.1 AttnRes Decode CUDA AOT (adaptive C=7/4 scatter-reduce cluster, 128-bit v4, "
-                "H=7168, compile-time N=1..9, fused delta/block_write_idx/aux_out/optional out_norm_w, PDL)"
+                "H=7168, compile-time N=1..9, fused delta/delta2/block_write_idx/aux_out/optional out_norm_w, PDL)"
             ),
         ),
         CudaAotSpec(
@@ -66,7 +66,7 @@ def get_attn_res_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_ATTN_RES_MODE=2", "--use_fast_math"),
             description=(
                 "Kimi-K3.1 AttnRes Prefill CUDA AOT (adaptive persistent 1D TMA + TMEM online-softmax, "
-                "H=7168, 2-CTA/SM NC=2 + 1-CTA/SM NC=3/4/5, compile-time N=1..9, fused delta/snapshots/out_norm, PDL)"
+                "H=7168, 2-CTA/SM NC=2 + 1-CTA/SM NC=3/4/5, compile-time N=1..9, fused delta/delta2/snapshots/out_norm, PDL)"
             ),
         ),
         CudaAotSpec(
@@ -76,7 +76,7 @@ def get_attn_res_aot_specs() -> list[CudaAotSpec]:
             extra_nvcc_flags=("-DLAOYAO_ATTN_RES_MODE=0",),
             description=(
                 "Kimi-K3 AttnRes + MXFP8 Universal Dynamic-H CUDA AOT (any H % 32 == 0, dynamic T/NB/nvb in 0..255, "
-                "linear & SWIZZLE_32_4_4 zero-pad, optional out_norm_w/return_bf16/delta/snapshots, PDL)"
+                "linear & SWIZZLE_32_4_4 zero-pad, optional out_norm_w/return_bf16/delta/delta2/snapshots, PDL)"
             ),
         ),
         CudaAotSpec(

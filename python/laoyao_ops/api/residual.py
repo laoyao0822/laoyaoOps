@@ -103,6 +103,7 @@ def _validate_attn_res_inputs(
     eps: float,
     write_prefix: bool,
     delta: Optional[torch.Tensor],
+    delta2: Optional[torch.Tensor],
     out_norm_eps: Optional[float],
     block_write_idx: Optional[int],
     aux_out: Optional[torch.Tensor],
@@ -115,6 +116,8 @@ def _validate_attn_res_inputs(
     int,
     float,
     int,
+    int,
+    torch.Tensor,
     int,
     torch.Tensor,
     int,
@@ -220,8 +223,26 @@ def _validate_attn_res_inputs(
         has_delta = 1
         delta_arg = delta
     else:
+        if delta2 is not None:
+            raise ValueError(f"{op_name}: delta2 requires delta to be provided")
         has_delta = 0
         delta_arg = prefix
+
+    if delta2 is not None:
+        if (
+            delta2.dtype is not torch.bfloat16
+            or delta2.device != dev
+            or delta2.ndim != 2
+            or delta2.shape[0] != t
+            or delta2.shape[1] != h
+            or not delta2.is_contiguous()
+        ):
+            raise ValueError(f"delta2 must be contiguous CUDA bfloat16 of shape ({t}, {h}) on {dev}")
+        has_delta2 = 1
+        delta2_arg = delta2
+    else:
+        has_delta2 = 0
+        delta2_arg = prefix
 
     if aux_out is not None:
         if (
@@ -249,6 +270,8 @@ def _validate_attn_res_inputs(
         ow_arg,
         has_delta,
         delta_arg,
+        has_delta2,
+        delta2_arg,
         has_aux_out,
         bank_used,
     )
@@ -266,17 +289,20 @@ def attn_residual(
     *,
     phase: Optional[Union[ExecPhase, str]] = None,
     delta: Optional[torch.Tensor] = None,
+    delta2: Optional[torch.Tensor] = None,
     out_norm_eps: Optional[float] = None,
     block_write_idx: Optional[int] = None,
     aux_out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Kimi-K3 Attention Residual (AttnRes) with optional fused delta add, snapshots, and output RMSNorm.
+    """Kimi-K3 Attention Residual (AttnRes) with optional fused delta/delta2 add, snapshots, and output RMSNorm.
 
     Supports any dynamic `H > 0, H % 8 == 0`, any `T >= 0`, and any `0 <= nvb <= min(255, NB)`.
-    When `delta` is provided, computes `prefix = bf16(float(prefix) + float(delta))` in-place
-    before snapshotting to `bank[:, block_write_idx, :]` / `aux_out` and before AttnRes softmax
-    over `[bank[:, :nvb, :], updated_prefix]`. When `nvb == 0`, softmax weight on `updated_prefix`
-    is identically 1.0. When `out_norm_w` is None, skips output RMSNorm and returns `bf16(mixed)`.
+    When `delta` is provided (with `delta2=None`), computes `prefix = bf16(float(prefix) + float(delta))`
+    in-place; when both `delta` and `delta2` are provided, accumulates in FP32 and rounds once to BF16:
+    `prefix = bf16(float(prefix) + float(delta) + float(delta2))`, before snapshotting to
+    `bank[:, block_write_idx, :]` / `aux_out` and before AttnRes softmax over `[bank[:, :nvb, :], updated_prefix]`.
+    When `nvb == 0`, softmax weight on `updated_prefix` is identically 1.0. When `out_norm_w` is None,
+    skips output RMSNorm and returns `bf16(mixed)`.
     """
     (
         dev,
@@ -289,6 +315,8 @@ def attn_residual(
         ow_arg,
         has_delta,
         delta_arg,
+        has_delta2,
+        delta2_arg,
         has_aux_out,
         bank_used,
     ) = _validate_attn_res_inputs(
@@ -301,6 +329,7 @@ def attn_residual(
         eps,
         write_prefix,
         delta,
+        delta2,
         out_norm_eps,
         block_write_idx,
         aux_out,
@@ -342,6 +371,8 @@ def attn_residual(
         ptr_or |= ow_arg.data_ptr()
     if has_delta:
         ptr_or |= delta_arg.data_ptr()
+    if has_delta2:
+        ptr_or |= delta2_arg.data_ptr()
     if aux_out is not None:
         ptr_or |= aux_out.data_ptr()
     if (ptr_or & 15) != 0:
@@ -351,6 +382,7 @@ def attn_residual(
     aot_fn(
         prefix,
         delta_arg,
+        delta2_arg,
         bank_arg,
         cw,
         ow_arg,
@@ -361,6 +393,7 @@ def attn_residual(
         eff_out_norm_eps,
         eff_block_write_idx,
         has_delta,
+        has_delta2,
         has_out_norm,
         has_aux_out,
     )
@@ -383,6 +416,7 @@ def attn_residual_mxfp8_quant(
     out_bf16: Optional[torch.Tensor] = None,
     phase: Optional[Union[ExecPhase, str]] = None,
     delta: Optional[torch.Tensor] = None,
+    delta2: Optional[torch.Tensor] = None,
     out_norm_eps: Optional[float] = None,
     block_write_idx: Optional[int] = None,
     aux_out: Optional[torch.Tensor] = None,
@@ -390,8 +424,9 @@ def attn_residual_mxfp8_quant(
     """Fused Kimi-K3 Attention Residual + optional Output RMSNorm + OCP MXFP8 1x32 UE8M0 quantization.
 
     Computes in a single AOT kernel launch:
-      1. Optional in-place `prefix = bf16(float(prefix) + float(delta))` and optional snapshots
-         to `bank[:, eff_block_write_idx, :]` and `aux_out`.
+      1. Optional in-place `prefix = bf16(float(prefix) + float(delta))` (or when `delta2` is also provided,
+         single-rounding FP32 sum `prefix = bf16(float(prefix) + float(delta) + float(delta2))`) and optional
+         snapshots to `bank[:, eff_block_write_idx, :]` and `aux_out`.
       2. FP32 AttnRes mixture `mixed` over `[bank[:, :nvb, :], updated_prefix]` (or `prefix` if `nvb == 0`).
       3. Optional FP32 output RMSNorm:
            - If `out_norm_w is not None`: `y_f32 = (mixed * rsqrt(mean(mixed^2) + out_norm_eps)) * out_norm_w`
@@ -425,6 +460,8 @@ def attn_residual_mxfp8_quant(
         ow_arg,
         has_delta,
         delta_arg,
+        has_delta2,
+        delta2_arg,
         has_aux_out,
         bank_used,
     ) = _validate_attn_res_inputs(
@@ -437,6 +474,7 @@ def attn_residual_mxfp8_quant(
         eps,
         write_prefix,
         delta,
+        delta2,
         out_norm_eps,
         block_write_idx,
         aux_out,
@@ -550,6 +588,8 @@ def attn_residual_mxfp8_quant(
         ptr_or |= ow_arg.data_ptr()
     if has_delta:
         ptr_or |= delta_arg.data_ptr()
+    if has_delta2:
+        ptr_or |= delta2_arg.data_ptr()
     if aux_out is not None:
         ptr_or |= aux_out.data_ptr()
     if swizzled:
@@ -563,6 +603,7 @@ def attn_residual_mxfp8_quant(
     aot_fn(
         prefix,
         delta_arg,
+        delta2_arg,
         bank_arg,
         cw,
         ow_arg,
@@ -575,6 +616,7 @@ def attn_residual_mxfp8_quant(
         eff_out_norm_eps,
         eff_block_write_idx,
         has_delta,
+        has_delta2,
         has_out_norm,
         has_aux_out,
         1 if write_bf16 else 0,

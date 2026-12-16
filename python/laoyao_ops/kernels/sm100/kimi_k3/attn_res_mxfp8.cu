@@ -163,6 +163,42 @@ __device__ __forceinline__ float2 f32x2_add(float2 a, float2 b) {
 #endif
 }
 
+__device__ __forceinline__ uint32_t add3_bf16x2_f32(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  uint32_t out;
+  asm("{ .reg .b32 alo, ahi, blo, bhi; .reg .b64 f0, f1; "
+      "shl.b32 alo, %1, 16; and.b32 ahi, %1, 0xffff0000; "
+      "shl.b32 blo, %2, 16; and.b32 bhi, %2, 0xffff0000; "
+      "mov.b64 f0, {alo, ahi}; mov.b64 f1, {blo, bhi}; "
+      "add.rn.f32x2 f0, f0, f1; "
+      "shl.b32 blo, %3, 16; and.b32 bhi, %3, 0xffff0000; "
+      "mov.b64 f1, {blo, bhi}; "
+      "add.rn.f32x2 f0, f0, f1; "
+      "mov.b64 {alo, ahi}, f0; "
+      "cvt.rn.bf16x2.f32 %0, ahi, alo; }"
+      : "=r"(out)
+      : "r"(a), "r"(b), "r"(c));
+  return out;
+#else
+  const float2 s = f32x2_add(f32x2_add(unpack_bf16x2(a), unpack_bf16x2(b)), unpack_bf16x2(c));
+  return pack_bf16x2(s.x, s.y);
+#endif
+}
+
+__device__ __forceinline__ void add_bf16x8_inplace(uint4& a, uint4 b) {
+  a.x = add_bf16x2(a.x, b.x);
+  a.y = add_bf16x2(a.y, b.y);
+  a.z = add_bf16x2(a.z, b.z);
+  a.w = add_bf16x2(a.w, b.w);
+}
+
+__device__ __forceinline__ void add3_bf16x8_f32_inplace(uint4& a, uint4 b, uint4 c) {
+  a.x = add3_bf16x2_f32(a.x, b.x, c.x);
+  a.y = add3_bf16x2_f32(a.y, b.y, c.y);
+  a.z = add3_bf16x2_f32(a.z, b.z, c.z);
+  a.w = add3_bf16x2_f32(a.w, b.w, c.w);
+}
+
 // Explicit non-FTZ FP32x2 multiply (safe even under --use_fast_math).
 __device__ __forceinline__ float2 f32x2_mul(float2 a, float2 b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -722,6 +758,7 @@ constexpr int kDynMaxNvb = 255;
 struct DynMxfp8Params {
   bf16_t* prefix;
   const bf16_t* delta;
+  const bf16_t* delta2;
   bf16_t* bank;
   const bf16_t* cw;
   const bf16_t* ow;
@@ -740,6 +777,7 @@ struct DynMxfp8Params {
   float out_norm_eps;
   int32_t block_write_idx;
   int32_t has_delta;
+  int32_t has_delta2;
   int32_t has_out_norm;
   int32_t has_aux_out;
   int32_t has_bf16;
@@ -827,6 +865,7 @@ __global__ __launch_bounds__(kDynThreads, 4) void attn_res_mxfp8_dynamic_kernel(
 
   bf16_t* const prefix_tok = p.prefix + tok * H64;
   const bf16_t* const delta_tok = p.delta + tok * H64;
+  const bf16_t* const delta2_tok = p.delta2 + tok * H64;
   bf16_t* const bank_tok = p.bank + tok * p.bank_stride_m;
   char* const out_q_tok = p.out_q + tok * H64;
   bf16_t* const out_bf16_tok = p.out_bf16 + tok * H64;
@@ -839,16 +878,18 @@ __global__ __launch_bounds__(kDynThreads, 4) void attn_res_mxfp8_dynamic_kernel(
   const bool swizzled = (p.swizzled != 0);
   const bool pack_scale4 = (p.pack_scale4 != 0);
 
-  // Pass 0: optional in-place prefix += delta and snapshots before AttnRes reads bank.
+  // Pass 0: optional in-place prefix += delta (+ delta2) and snapshots before AttnRes reads bank.
   if (p.has_delta || p.block_write_idx >= 0 || p.has_aux_out) {
     for (int64_t col = static_cast<int64_t>(tid) * 8; col < H64; col += kStride) {
       uint4 pv = ld_global_cg_v4(prefix_tok + col);
       if (p.has_delta) {
         uint4 dv = ld_global_cg_v4(delta_tok + col);
-        pv.x = add_bf16x2(pv.x, dv.x);
-        pv.y = add_bf16x2(pv.y, dv.y);
-        pv.z = add_bf16x2(pv.z, dv.z);
-        pv.w = add_bf16x2(pv.w, dv.w);
+        if (p.has_delta2) {
+          uint4 d2v = ld_global_cg_v4(delta2_tok + col);
+          add3_bf16x8_f32_inplace(pv, dv, d2v);
+        } else {
+          add_bf16x8_inplace(pv, dv);
+        }
         st_global_v4(prefix_tok + col, pv);
       }
       if (p.block_write_idx >= 0) {
@@ -1099,6 +1140,7 @@ __device__ __forceinline__ void fence_mbarrier_init() {
 struct FastMxfp8Params {
   bf16_t* prefix;
   const bf16_t* delta;      // nullptr if !has_delta
+  const bf16_t* delta2;     // nullptr if !has_delta2
   bf16_t* bank;
   const bf16_t* cw;
   const bf16_t* ow;         // nullptr if !has_out_norm
@@ -1359,10 +1401,12 @@ void attn_res_mxfp8_decode_nvb0_kernel(FastMxfp8Params p) {
   uint4 pv = ld_global_cs_v4(p.prefix + row_off);
   if (has_delta) {
     uint4 dv = ld_global_cs_v4(p.delta + row_off);
-    pv.x = add_bf16x2(pv.x, dv.x);
-    pv.y = add_bf16x2(pv.y, dv.y);
-    pv.z = add_bf16x2(pv.z, dv.z);
-    pv.w = add_bf16x2(pv.w, dv.w);
+    if (p.delta2 != nullptr) {
+      uint4 d2v = ld_global_cs_v4(p.delta2 + row_off);
+      add3_bf16x8_f32_inplace(pv, dv, d2v);
+    } else {
+      add_bf16x8_inplace(pv, dv);
+    }
     st_global_v4(p.prefix + row_off, pv);
   }
   if (write_idx >= 0) {
@@ -1483,10 +1527,12 @@ void attn_res_mxfp8_decode_coop_v4_kernel(FastMxfp8Params p) {
     uint4 pv = ld_global_cs_v4(p.prefix + row_off);
     if (has_delta) {
       uint4 dv = ld_global_cs_v4(p.delta + row_off);
-      pv.x = add_bf16x2(pv.x, dv.x);
-      pv.y = add_bf16x2(pv.y, dv.y);
-      pv.z = add_bf16x2(pv.z, dv.z);
-      pv.w = add_bf16x2(pv.w, dv.w);
+      if (p.delta2 != nullptr) {
+        uint4 d2v = ld_global_cs_v4(p.delta2 + row_off);
+        add3_bf16x8_f32_inplace(pv, dv, d2v);
+      } else {
+        add_bf16x8_inplace(pv, dv);
+      }
       st_global_v4(p.prefix + row_off, pv);
     }
     rows[NVB] = pv;
@@ -1813,37 +1859,61 @@ __device__ __forceinline__ void tmem_load_wait() {
   asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 }
 
+template <size_t BYTE_OFFSET>
+__device__ __forceinline__ uint4 ld_smem_off_v4(const void* smem_base) {
+  uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_base));
+  uint4 r;
+  asm("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4 + %5];"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+      : "r"(addr), "n"(static_cast<int>(BYTE_OFFSET)));
+  return r;
+}
+
+template <size_t BYTE_OFFSET>
+__device__ __forceinline__ uint2 ld_smem_off_v2(const void* smem_base) {
+  uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_base));
+  uint2 r;
+  asm("ld.shared.v2.u32 {%0, %1}, [%2 + %3];"
+      : "=r"(r.x), "=r"(r.y)
+      : "r"(addr), "n"(static_cast<int>(BYTE_OFFSET)));
+  return r;
+}
+
 template <int N_WORDS>
-__device__ __forceinline__ void tmem_store_f32(uint32_t dst_addr, const float2* src) {
+__device__ __forceinline__ void tmem_store_f32(uint32_t base, uint32_t col_off, const float2* src) {
   const uint32_t* v = reinterpret_cast<const uint32_t*>(src);
   if constexpr (N_WORDS == 8) {
     asm volatile(
-        "tcgen05.st.sync.aligned.32x32b.x8.b32 [%8], {%0, %1, %2, %3, %4, %5, %6, %7};"
+        "{ .reg .u32 a; add.u32 a, %8, %9; "
+        "tcgen05.st.sync.aligned.32x32b.x8.b32 [a], {%0, %1, %2, %3, %4, %5, %6, %7}; }"
         ::"r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]),
-          "r"(v[4]), "r"(v[5]), "r"(v[6]), "r"(v[7]), "r"(dst_addr));
+          "r"(v[4]), "r"(v[5]), "r"(v[6]), "r"(v[7]), "r"(base), "r"(col_off));
   } else {
     static_assert(N_WORDS == 4);
     asm volatile(
-        "tcgen05.st.sync.aligned.32x32b.x4.b32 [%4], {%0, %1, %2, %3};"
-        ::"r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]), "r"(dst_addr));
+        "{ .reg .u32 a; add.u32 a, %4, %5; "
+        "tcgen05.st.sync.aligned.32x32b.x4.b32 [a], {%0, %1, %2, %3}; }"
+        ::"r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(v[3]), "r"(base), "r"(col_off));
   }
 }
 
 template <int N_WORDS>
-__device__ __forceinline__ void tmem_load_f32(uint32_t src_addr, float2* dst) {
+__device__ __forceinline__ void tmem_load_f32(uint32_t base, uint32_t col_off, float2* dst) {
   uint32_t* v = reinterpret_cast<uint32_t*>(dst);
   if constexpr (N_WORDS == 8) {
     asm volatile(
-        "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        "{ .reg .u32 a; add.u32 a, %8, %9; "
+        "tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [a]; }"
         : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]),
           "=r"(v[4]), "=r"(v[5]), "=r"(v[6]), "=r"(v[7])
-        : "r"(src_addr));
+        : "r"(base), "r"(col_off));
   } else {
     static_assert(N_WORDS == 4);
     asm volatile(
-        "tcgen05.ld.sync.aligned.32x32b.x4.b32 {%0, %1, %2, %3}, [%4];"
+        "{ .reg .u32 a; add.u32 a, %4, %5; "
+        "tcgen05.ld.sync.aligned.32x32b.x4.b32 {%0, %1, %2, %3}, [a]; }"
         : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3])
-        : "r"(src_addr));
+        : "r"(base), "r"(col_off));
   }
 }
 
@@ -1876,6 +1946,29 @@ __device__ __forceinline__ void fast_quant_store_4_8lanes(
   store_scale_8lanes_fast(
       sf, col >> 5, tile_row, in_tile, lin_row_off,
       swizzled, pack_scale4, out_scale, lane);
+}
+
+template <bool VEC32>
+__device__ __forceinline__ u32x8 load_update_prefix_16(
+    bf16_t* prefix_ptr,
+    const bf16_t* delta_ptr,
+    const bf16_t* delta2_base,
+    int64_t row_off,
+    bool has_delta) {
+  u32x8 pv = ld_row_16<VEC32>(prefix_ptr);
+  if (has_delta) {
+    u32x8 dv = ld_row_16<VEC32>(delta_ptr);
+    if (delta2_base != nullptr) {
+      u32x8 d2v = ld_row_16<VEC32>(delta2_base + row_off);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) pv.v[i] = add3_bf16x2_f32(pv.v[i], dv.v[i], d2v.v[i]);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) pv.v[i] = add_bf16x2(pv.v[i], dv.v[i]);
+    }
+    st_row_16<VEC32>(prefix_ptr, pv);
+  }
+  return pv;
 }
 
 // Dedicated zero-TMEM 256-bit v8 fast path for nvb == 0 in Prefill:
@@ -1926,13 +2019,8 @@ void attn_res_mxfp8_prefill_nvb0_kernel(FastMxfp8Params p) {
 #pragma unroll
     for (int c = 0; c < CHUNKS; ++c) {
       const int col = c * CHUNK_ELEMS + tid * 16;
-      u32x8 pv = ld_row_16<VEC32>(prefix_tok + col);
-      if (has_delta) {
-        u32x8 dv = ld_row_16<VEC32>(delta_tok + col);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) pv.v[i] = add_bf16x2(pv.v[i], dv.v[i]);
-        st_row_16<VEC32>(prefix_tok + col, pv);
-      }
+      u32x8 pv = load_update_prefix_16<VEC32>(
+          prefix_tok + col, delta_tok + col, p.delta2, tok * kFastH + col, has_delta);
       if (write_idx >= 0) st_row_16<VEC32>(bank_write_tok + col, pv);
       if (aux_ptr != nullptr) st_row_16<VEC32>(aux_tok + col, pv);
       if (out_bf16_tok != nullptr) st_row_16<VEC32>(out_bf16_tok + col, pv);
@@ -1963,13 +2051,8 @@ void attn_res_mxfp8_prefill_nvb0_kernel(FastMxfp8Params p) {
 #pragma unroll
     for (int c = 0; c < CHUNKS; ++c) {
       const int col = c * CHUNK_ELEMS + tid * 16;
-      u32x8 pv = ld_row_16<VEC32>(prefix_tok + col);
-      if (has_delta) {
-        u32x8 dv = ld_row_16<VEC32>(delta_tok + col);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) pv.v[i] = add_bf16x2(pv.v[i], dv.v[i]);
-        st_row_16<VEC32>(prefix_tok + col, pv);
-      }
+      u32x8 pv = load_update_prefix_16<VEC32>(
+          prefix_tok + col, delta_tok + col, p.delta2, tok * kFastH + col, has_delta);
       if (write_idx >= 0) st_row_16<VEC32>(bank_write_tok + col, pv);
       if (aux_ptr != nullptr) st_row_16<VEC32>(aux_tok + col, pv);
 
@@ -2073,18 +2156,20 @@ struct PrefillConfig {
   static_assert(N >= 2 && N <= 9);
   static_assert(NC >= 2 && NC <= 5);
   static constexpr int NUM_CHUNKS = (N + NC - 1) / NC;
-  static constexpr int DELTA_SLOTS = (NUM_CHUNKS == 1) ? kChunkDepth : 1;
+  static constexpr int DELTA_SLOTS = (NUM_CHUNKS == 1 && !RELEASE_TMEM) ? kChunkDepth : 1;
   static constexpr bool OW_IN_SMEM = HAS_OUTPUT_NORM && (RELEASE_TMEM || !STATIC_COMMON_PATH || NUM_CHUNKS >= 2);
   static constexpr bool CW_IN_SMEM = RELEASE_TMEM || !STATIC_COMMON_PATH || (NC >= 5 && NUM_CHUNKS >= 2);
   static constexpr bool ACC_IN_TMEM = RELEASE_TMEM && (NUM_CHUNKS >= 2);
   static constexpr int TMEM_COLS_PER_GROUP = ACC_IN_TMEM ? 128 : (28 * NC);
   static constexpr int TMEM_COLS_ALLOC = ACC_IN_TMEM ? 256 : select_tmem_alloc_cols(NC);
+  static constexpr size_t PLAN_BYTES = (sizeof(PrefillSmemPlan<NC>) + 127u) & ~size_t(127u);
   static constexpr size_t V_BYTES = static_cast<size_t>(kChunkDepth * NC) * kFastH * sizeof(bf16_t);
   static constexpr size_t DELTA_BYTES = static_cast<size_t>(DELTA_SLOTS) * kFastH * sizeof(bf16_t);
+  static constexpr size_t DELTA2_BYTES = static_cast<size_t>(DELTA_SLOTS) * kFastH * sizeof(bf16_t);
   static constexpr size_t OW_BYTES = OW_IN_SMEM ? (static_cast<size_t>(kFastH) * sizeof(bf16_t)) : 0u;
   static constexpr size_t CW_BYTES = CW_IN_SMEM ? (static_cast<size_t>(kFastH) * sizeof(bf16_t)) : 0u;
   static constexpr size_t SMEM_BYTES =
-      ((V_BYTES + DELTA_BYTES + OW_BYTES + CW_BYTES + sizeof(PrefillSmemPlan<NC>) + 127u) & ~size_t(127u));
+      ((PLAN_BYTES + V_BYTES + DELTA_BYTES + DELTA2_BYTES + OW_BYTES + CW_BYTES + 127u) & ~size_t(127u));
 
   static_assert(2 * TMEM_COLS_PER_GROUP <= TMEM_COLS_ALLOC);
   static_assert(!RELEASE_TMEM || TMEM_COLS_ALLOC <= 256);
@@ -2108,18 +2193,22 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
   bf16_t* const aux_out = STATIC_COMMON_PATH ? nullptr : p.aux_out;
 
   extern __shared__ __align__(128) char smem_raw[];
-  bf16_t* const v_bufs = reinterpret_cast<bf16_t*>(smem_raw);
-  bf16_t* const delta_bufs = reinterpret_cast<bf16_t*>(smem_raw + Cfg::V_BYTES);
-  bf16_t* const ow_smem = reinterpret_cast<bf16_t*>(smem_raw + Cfg::V_BYTES + Cfg::DELTA_BYTES);
-  bf16_t* const cw_smem = reinterpret_cast<bf16_t*>(smem_raw + Cfg::V_BYTES + Cfg::DELTA_BYTES + Cfg::OW_BYTES);
-  PrefillSmemPlan<NC>& plan = *reinterpret_cast<PrefillSmemPlan<NC>*>(
-      smem_raw + Cfg::V_BYTES + Cfg::DELTA_BYTES + Cfg::OW_BYTES + Cfg::CW_BYTES);
+  PrefillSmemPlan<NC>& plan = *reinterpret_cast<PrefillSmemPlan<NC>*>(smem_raw);
+  bf16_t* const v_bufs = reinterpret_cast<bf16_t*>(smem_raw + Cfg::PLAN_BYTES);
+  bf16_t* const delta_bufs = reinterpret_cast<bf16_t*>(smem_raw + Cfg::PLAN_BYTES + Cfg::V_BYTES);
+  bf16_t* const ow_smem = reinterpret_cast<bf16_t*>(
+      smem_raw + Cfg::PLAN_BYTES + Cfg::V_BYTES + Cfg::DELTA_BYTES + Cfg::DELTA2_BYTES);
+  bf16_t* const cw_smem = reinterpret_cast<bf16_t*>(
+      smem_raw + Cfg::PLAN_BYTES + Cfg::V_BYTES + Cfg::DELTA_BYTES + Cfg::DELTA2_BYTES + Cfg::OW_BYTES);
 
   auto buf_ptr = [&](int chunk_slot, int n) -> bf16_t* {
     return v_bufs + static_cast<size_t>(chunk_slot * NC + n) * kFastH;
   };
   auto delta_ptr_smem = [&](int chunk_slot) -> bf16_t* {
     return (Cfg::DELTA_SLOTS == 1) ? delta_bufs : (delta_bufs + static_cast<size_t>(chunk_slot) * kFastH);
+  };
+  auto delta2_ptr_smem = [&](int chunk_slot) -> bf16_t* {
+    return delta_ptr_smem(chunk_slot) + static_cast<size_t>(Cfg::DELTA_SLOTS) * kFastH;
   };
 
   if (wid == 0 && elect_one_sync()) {
@@ -2148,6 +2237,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
         const bf16_t* const bank_tok = p.bank + tok64 * p.bank_stride_m;
         const bf16_t* const prefix_tok = p.prefix + tok64 * kFastH;
         const bf16_t* const delta_tok = p.delta + tok64 * kFastH;
+        const bf16_t* const delta2_tok = p.delta2 + tok64 * kFastH;
 
         static_for<0, Cfg::NUM_CHUNKS>([&](auto ci_tok) {
           constexpr int CI = ci_tok.value;
@@ -2155,15 +2245,24 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
           constexpr int AN = (N - NS < NC) ? (N - NS) : NC;
           constexpr bool HAS_PREFIX_ROW = (NS + AN == N);
           const int chunk_slot = gci & 1;
-          const int pc = (gci >> 1) & 1;
 
-          if (gci >= kChunkDepth) {
-            mbarrier_wait_cta(plan.bar_consumed[chunk_slot], pc ^ 1);
+          if constexpr (Cfg::NUM_CHUNKS == 1 && Cfg::DELTA_SLOTS == 1) {
+            if (gci >= 1) {
+              mbarrier_wait_cta(plan.bar_consumed[(gci - 1) & 1], ((gci - 1) >> 1) & 1);
+            }
+          } else {
+            const int pc = (gci >> 1) & 1;
+            if (gci >= kChunkDepth) {
+              mbarrier_wait_cta(plan.bar_consumed[chunk_slot], pc ^ 1);
+            }
           }
 
           int tx_bytes = AN * kFastH * static_cast<int>(sizeof(bf16_t));
           if constexpr (HAS_PREFIX_ROW) {
-            if (has_delta) tx_bytes += kFastH * static_cast<int>(sizeof(bf16_t));
+            if (has_delta) {
+              tx_bytes += kFastH * static_cast<int>(sizeof(bf16_t));
+              if (p.delta2 != nullptr) tx_bytes += kFastH * static_cast<int>(sizeof(bf16_t));
+            }
           }
           const bool load_weights = (gci == 0) && (Cfg::OW_IN_SMEM || Cfg::CW_IN_SMEM);
           if (load_weights) {
@@ -2214,6 +2313,13 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
                   delta_tok,
                   kFastH * static_cast<int>(sizeof(bf16_t)),
                   plan.bar_ready[chunk_slot]);
+              if (p.delta2 != nullptr) {
+                cp_async_bulk(
+                    delta2_ptr_smem(chunk_slot),
+                    delta2_tok,
+                    kFastH * static_cast<int>(sizeof(bf16_t)),
+                    plan.bar_ready[chunk_slot]);
+              }
             }
           }
           ++gci;
@@ -2300,11 +2406,14 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
             uint4 vp = *reinterpret_cast<const uint4*>(buf_ptr(chunk_slot, n) + h_base);
             if constexpr (n == PREFIX_LOCAL) {
               if (has_delta) {
-                uint4 dv = *reinterpret_cast<const uint4*>(delta_ptr_smem(chunk_slot) + h_base);
-                vp.x = add_bf16x2(vp.x, dv.x);
-                vp.y = add_bf16x2(vp.y, dv.y);
-                vp.z = add_bf16x2(vp.z, dv.z);
-                vp.w = add_bf16x2(vp.w, dv.w);
+                const bf16_t* d_smem = delta_ptr_smem(chunk_slot) + h_base;
+                uint4 dv = *reinterpret_cast<const uint4*>(d_smem);
+                if (p.delta2 != nullptr) {
+                  uint4 d2v = ld_smem_off_v4<Cfg::DELTA_BYTES>(d_smem);
+                  add3_bf16x8_f32_inplace(vp, dv, d2v);
+                } else {
+                  add_bf16x8_inplace(vp, dv);
+                }
                 st_global_v4(prefix_tok + h_base, vp);
               }
               if constexpr (!STATIC_COMMON_PATH) {
@@ -2319,7 +2428,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
             float2 f[4] = {
                 unpack_bf16x2(vp.x), unpack_bf16x2(vp.y),
                 unpack_bf16x2(vp.z), unpack_bf16x2(vp.w)};
-            tmem_store_f32<8>(my_v_tmem + static_cast<uint32_t>((si_idx * NC + n) * 8), f);
+            tmem_store_f32<8>(my_v_tmem, static_cast<uint32_t>((si_idx * NC + n) * 8), f);
             if constexpr (Cfg::CW_IN_SMEM) {
               sq_local[n] = f32x2_fma(f[0], f[0], sq_local[n]);
               dot_local[n] = f32x2_fma(f[0], unpack_bf16x2(cw_raw.x), dot_local[n]);
@@ -2368,9 +2477,16 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
             uint2 vp = *reinterpret_cast<const uint2*>(buf_ptr(chunk_slot, n) + h3);
             if constexpr (n == PREFIX_LOCAL) {
               if (has_delta) {
-                uint2 dv = *reinterpret_cast<const uint2*>(delta_ptr_smem(chunk_slot) + h3);
-                vp.x = add_bf16x2(vp.x, dv.x);
-                vp.y = add_bf16x2(vp.y, dv.y);
+                const bf16_t* d_smem = delta_ptr_smem(chunk_slot) + h3;
+                uint2 dv = *reinterpret_cast<const uint2*>(d_smem);
+                if (p.delta2 != nullptr) {
+                  uint2 d2v = ld_smem_off_v2<Cfg::DELTA_BYTES>(d_smem);
+                  vp.x = add3_bf16x2_f32(vp.x, dv.x, d2v.x);
+                  vp.y = add3_bf16x2_f32(vp.y, dv.y, d2v.y);
+                } else {
+                  vp.x = add_bf16x2(vp.x, dv.x);
+                  vp.y = add_bf16x2(vp.y, dv.y);
+                }
                 st_global_v2(prefix_tok + h3, vp);
               }
               if constexpr (!STATIC_COMMON_PATH) {
@@ -2383,7 +2499,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
               }
             }
             float2 f[2] = {unpack_bf16x2(vp.x), unpack_bf16x2(vp.y)};
-            tmem_store_f32<4>(my_v_tmem + static_cast<uint32_t>((3 * NC) * 8 + n * 4), f);
+            tmem_store_f32<4>(my_v_tmem, static_cast<uint32_t>((3 * NC) * 8 + n * 4), f);
             sq_local[n] = f32x2_fma(f[0], f[0], sq_local[n]);
             sq_local[n] = f32x2_fma(f[1], f[1], sq_local[n]);
             if constexpr (Cfg::CW_IN_SMEM) {
@@ -2471,14 +2587,14 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
           static_for<0, 3>([&](auto si_tok) {
             constexpr int SI = si_tok.value;
             if constexpr (IS_LAST) {
-              tmem_load_f32<8>(my_v_tmem + READ_ACC_OFF + static_cast<uint32_t>(SI * 8), acc32 + SI * 4);
+              tmem_load_f32<8>(my_v_tmem, READ_ACC_OFF + static_cast<uint32_t>(SI * 8), acc32 + SI * 4);
               const float2 corr2 = make_float2(corr, corr);
 #pragma unroll
               for (int j = 0; j < 4; ++j) acc32[SI * 4 + j] = f32x2_mul(acc32[SI * 4 + j], corr2);
               static_for<0, AN>([&](auto n_tok) {
                 constexpr int n = n_tok.value;
                 float2 f_cur[4];
-                tmem_load_f32<8>(my_v_tmem + static_cast<uint32_t>((SI * NC + n) * 8), f_cur);
+                tmem_load_f32<8>(my_v_tmem, static_cast<uint32_t>((SI * NC + n) * 8), f_cur);
                 const float2 wn = make_float2(w_n[n], w_n[n]);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) acc32[SI * 4 + j] = f32x2_fma(wn, f_cur[j], acc32[SI * 4 + j]);
@@ -2486,7 +2602,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
             } else {
               float2 cur[4];
               if constexpr (!IS_FIRST) {
-                tmem_load_f32<8>(my_v_tmem + READ_ACC_OFF + static_cast<uint32_t>(SI * 8), cur);
+                tmem_load_f32<8>(my_v_tmem, READ_ACC_OFF + static_cast<uint32_t>(SI * 8), cur);
                 const float2 corr2 = make_float2(corr, corr);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) cur[j] = f32x2_mul(cur[j], corr2);
@@ -2494,7 +2610,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
               static_for<0, AN>([&](auto n_tok) {
                 constexpr int n = n_tok.value;
                 float2 f_cur[4];
-                tmem_load_f32<8>(my_v_tmem + static_cast<uint32_t>((SI * NC + n) * 8), f_cur);
+                tmem_load_f32<8>(my_v_tmem, static_cast<uint32_t>((SI * NC + n) * 8), f_cur);
                 const float2 wn = make_float2(w_n[n], w_n[n]);
                 if constexpr (IS_FIRST && n == 0) {
 #pragma unroll
@@ -2504,21 +2620,21 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
                   for (int j = 0; j < 4; ++j) cur[j] = f32x2_fma(wn, f_cur[j], cur[j]);
                 }
               });
-              tmem_store_f32<8>(my_v_tmem + WRITE_ACC_OFF + static_cast<uint32_t>(SI * 8), cur);
+              tmem_store_f32<8>(my_v_tmem, WRITE_ACC_OFF + static_cast<uint32_t>(SI * 8), cur);
             }
           });
 
           // Slice 3 Pass B (ACC_IN_TMEM)
           {
             if constexpr (IS_LAST) {
-              tmem_load_f32<4>(my_v_tmem + READ_ACC_OFF + 24u, acc32 + 12);
+              tmem_load_f32<4>(my_v_tmem, READ_ACC_OFF + 24u, acc32 + 12);
               const float2 corr2 = make_float2(corr, corr);
               acc32[12] = f32x2_mul(acc32[12], corr2);
               acc32[13] = f32x2_mul(acc32[13], corr2);
               static_for<0, AN>([&](auto n_tok) {
                 constexpr int n = n_tok.value;
                 float2 f_cur[2];
-                tmem_load_f32<4>(my_v_tmem + static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cur);
+                tmem_load_f32<4>(my_v_tmem, static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cur);
                 const float2 wn = make_float2(w_n[n], w_n[n]);
                 acc32[12] = f32x2_fma(wn, f_cur[0], acc32[12]);
                 acc32[13] = f32x2_fma(wn, f_cur[1], acc32[13]);
@@ -2527,7 +2643,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
             } else {
               float2 cur[2];
               if constexpr (!IS_FIRST) {
-                tmem_load_f32<4>(my_v_tmem + READ_ACC_OFF + 24u, cur);
+                tmem_load_f32<4>(my_v_tmem, READ_ACC_OFF + 24u, cur);
                 const float2 corr2 = make_float2(corr, corr);
                 cur[0] = f32x2_mul(cur[0], corr2);
                 cur[1] = f32x2_mul(cur[1], corr2);
@@ -2535,7 +2651,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
               static_for<0, AN>([&](auto n_tok) {
                 constexpr int n = n_tok.value;
                 float2 f_cur[2];
-                tmem_load_f32<4>(my_v_tmem + static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cur);
+                tmem_load_f32<4>(my_v_tmem, static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cur);
                 const float2 wn = make_float2(w_n[n], w_n[n]);
                 if constexpr (IS_FIRST && n == 0) {
                   cur[0] = f32x2_mul(wn, f_cur[0]);
@@ -2545,7 +2661,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
                   cur[1] = f32x2_fma(wn, f_cur[1], cur[1]);
                 }
               });
-              tmem_store_f32<4>(my_v_tmem + WRITE_ACC_OFF + 24u, cur);
+              tmem_store_f32<4>(my_v_tmem, WRITE_ACC_OFF + 24u, cur);
             }
           }
         } else {
@@ -2561,7 +2677,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
               static_for<0, AN>([&](auto n_tok) {
                 constexpr int n = n_tok.value;
                 float2 f_cur[4];
-                tmem_load_f32<8>(my_v_tmem + static_cast<uint32_t>((SI * NC + n) * 8), f_cur);
+                tmem_load_f32<8>(my_v_tmem, static_cast<uint32_t>((SI * NC + n) * 8), f_cur);
                 const float2 wn = make_float2(w_n[n], w_n[n]);
                 if constexpr (IS_FIRST && n == 0) {
 #pragma unroll
@@ -2575,7 +2691,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
               float2 f_cache[AN][4];
 #pragma unroll
               for (int n = 0; n < AN; ++n) {
-                tmem_load_f32<8>(my_v_tmem + static_cast<uint32_t>((SI * NC + n) * 8), f_cache[n]);
+                tmem_load_f32<8>(my_v_tmem, static_cast<uint32_t>((SI * NC + n) * 8), f_cache[n]);
               }
               if constexpr (IS_FIRST) {
                 const float2 w0 = make_float2(w_n[0], w_n[0]);
@@ -2612,7 +2728,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
               static_for<0, AN>([&](auto n_tok) {
                 constexpr int n = n_tok.value;
                 float2 f_cur[2];
-                tmem_load_f32<4>(my_v_tmem + static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cur);
+                tmem_load_f32<4>(my_v_tmem, static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cur);
                 const float2 wn = make_float2(w_n[n], w_n[n]);
                 if constexpr (IS_FIRST && n == 0) {
                   acc32[12] = f32x2_mul(wn, f_cur[0]);
@@ -2626,7 +2742,7 @@ void attn_res_mxfp8_prefill_tma_tmem_kernel(FastMxfp8Params p) {
               float2 f_cache[AN][2];
 #pragma unroll
               for (int n = 0; n < AN; ++n) {
-                tmem_load_f32<4>(my_v_tmem + static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cache[n]);
+                tmem_load_f32<4>(my_v_tmem, static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cache[n]);
               }
               if constexpr (IS_FIRST) {
                 const float2 w0 = make_float2(w_n[0], w_n[0]);
@@ -2981,6 +3097,7 @@ inline void dispatch_prefill_n(
 void RunAttnResidualMxfp8Quant(
     tvm::ffi::TensorView prefix,
     tvm::ffi::TensorView delta,
+    tvm::ffi::TensorView delta2,
     tvm::ffi::TensorView bank,
     tvm::ffi::TensorView cw,
     tvm::ffi::TensorView ow,
@@ -2993,6 +3110,7 @@ void RunAttnResidualMxfp8Quant(
     double out_norm_eps,
     int32_t block_write_idx,
     int32_t has_delta,
+    int32_t has_delta2,
     int32_t has_out_norm,
     int32_t has_aux_out,
     int32_t has_bf16,
@@ -3001,6 +3119,10 @@ void RunAttnResidualMxfp8Quant(
   const int dev_id = prefix.device().device_id;
   TVM_FFI_ICHECK(is_bf16(prefix) && is_bf16(bank) && is_bf16(cw) && is_u8(out_q) && is_u8(out_scale));
   if (has_delta != 0) TVM_FFI_ICHECK(is_bf16(delta));
+  if (has_delta2 != 0) {
+    TVM_FFI_ICHECK(has_delta != 0) << "delta2 requires delta";
+    TVM_FFI_ICHECK(is_bf16(delta2));
+  }
   if (has_out_norm != 0) TVM_FFI_ICHECK(is_bf16(ow));
   if (has_aux_out != 0) TVM_FFI_ICHECK(is_bf16(aux_out));
   if (has_bf16 != 0) TVM_FFI_ICHECK(is_bf16(out_bf16));
@@ -3025,6 +3147,7 @@ void RunAttnResidualMxfp8Quant(
   DynMxfp8Params p{};
   p.prefix = static_cast<bf16_t*>(prefix.data_ptr());
   p.delta = static_cast<const bf16_t*>(delta.data_ptr());
+  p.delta2 = static_cast<const bf16_t*>(delta2.data_ptr());
   p.bank = static_cast<bf16_t*>(bank.data_ptr());
   p.cw = static_cast<const bf16_t*>(cw.data_ptr());
   p.ow = static_cast<const bf16_t*>(ow.data_ptr());
@@ -3043,6 +3166,7 @@ void RunAttnResidualMxfp8Quant(
   p.out_norm_eps = static_cast<float>(out_norm_eps);
   p.block_write_idx = block_write_idx;
   p.has_delta = has_delta;
+  p.has_delta2 = has_delta2;
   p.has_out_norm = has_out_norm;
   p.has_aux_out = has_aux_out;
   p.has_bf16 = has_bf16;
@@ -3068,6 +3192,7 @@ void RunAttnResidualMxfp8Quant(
   FastMxfp8Params p{};
   p.prefix = static_cast<bf16_t*>(prefix.data_ptr());
   p.delta = (has_delta != 0) ? static_cast<const bf16_t*>(delta.data_ptr()) : nullptr;
+  p.delta2 = (has_delta2 != 0) ? static_cast<const bf16_t*>(delta2.data_ptr()) : nullptr;
   p.bank = static_cast<bf16_t*>(bank.data_ptr());
   p.cw = static_cast<const bf16_t*>(cw.data_ptr());
   p.ow = (has_out_norm != 0) ? static_cast<const bf16_t*>(ow.data_ptr()) : nullptr;
@@ -3101,6 +3226,7 @@ void RunAttnResidualMxfp8Quant(
       ((reinterpret_cast<uintptr_t>(p.prefix) & 31u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(p.cw) & 31u) == 0u) &&
       (p.delta == nullptr || (reinterpret_cast<uintptr_t>(p.delta) & 31u) == 0u) &&
+      (p.delta2 == nullptr || (reinterpret_cast<uintptr_t>(p.delta2) & 31u) == 0u) &&
       (p.ow == nullptr || (reinterpret_cast<uintptr_t>(p.ow) & 31u) == 0u) &&
       (p.out_bf16 == nullptr || (reinterpret_cast<uintptr_t>(p.out_bf16) & 31u) == 0u) &&
       (p.aux_out == nullptr || (reinterpret_cast<uintptr_t>(p.aux_out) & 31u) == 0u) &&
