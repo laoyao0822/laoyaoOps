@@ -24,9 +24,9 @@ from typing import Optional, Union
 import torch
 
 from laoyao_ops._core.dtypes import KVCacheFormat
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_typed_workspace
+from laoyao_ops._core.workspace import get_dummy_tensor
 
 __all__ = [
     "dsa_fused_prologue",
@@ -44,15 +44,22 @@ _K_INSERT_KEY: StaticKey = canonicalize_key(dtype="bf16")
 _K_GATHER_KEY: StaticKey = canonicalize_key(mode="paged")
 _Q_QUANT_KEY: StaticKey = canonicalize_key(dtype="bf16")
 
-_MLA_FMT_CODES: dict[KVCacheFormat, int] = {
-    KVCacheFormat.FP8_E4M3: 0,
-    KVCacheFormat.FP8_DS_MLA: 1,
-    KVCacheFormat.BF16: 2,
+_AOT_FN_CACHE: dict[tuple[str, StaticKey, int], object] = register_kernel_cache({})
+
+_MLA_FMT_LOOKUP: dict[object, tuple[KVCacheFormat, int]] = {
+    KVCacheFormat.FP8_E4M3: (KVCacheFormat.FP8_E4M3, 0),
+    "fp8_e4m3": (KVCacheFormat.FP8_E4M3, 0),
+    KVCacheFormat.FP8_DS_MLA: (KVCacheFormat.FP8_DS_MLA, 1),
+    "fp8_ds_mla": (KVCacheFormat.FP8_DS_MLA, 1),
+    KVCacheFormat.BF16: (KVCacheFormat.BF16, 2),
+    "bf16": (KVCacheFormat.BF16, 2),
 }
 
-_IDX_FMT_CODES: dict[KVCacheFormat, int] = {
-    KVCacheFormat.FP8_E4M3: 0,
-    KVCacheFormat.MXFP4: 1,
+_IDX_FMT_LOOKUP: dict[object, tuple[KVCacheFormat, int]] = {
+    KVCacheFormat.FP8_E4M3: (KVCacheFormat.FP8_E4M3, 0),
+    "fp8_e4m3": (KVCacheFormat.FP8_E4M3, 0),
+    KVCacheFormat.MXFP4: (KVCacheFormat.MXFP4, 1),
+    "mxfp4": (KVCacheFormat.MXFP4, 1),
 }
 
 # ---------------------------------------------------------------------------
@@ -60,12 +67,18 @@ _IDX_FMT_CODES: dict[KVCacheFormat, int] = {
 # ---------------------------------------------------------------------------
 
 
+def _get_aot_fn(op_name: str, key: StaticKey, dev_idx: int):
+    ck = (op_name, key, dev_idx)
+    fn = _AOT_FN_CACHE.get(ck)
+    if fn is None:
+        fn = require_aot_kernel(op_name, key, device_index=dev_idx)
+        _AOT_FN_CACHE[ck] = fn
+    return fn
+
+
 def _dummy(dtype: torch.dtype, shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
-    """Return a stream-cached workspace dummy tensor (CUDA Graph safe)."""
-    numel = 1
-    for dim in shape:
-        numel *= dim
-    return get_typed_workspace(f"dsa_prologue_dummy_{dtype}", numel, dtype, device).view(shape)
+    """Return a cached 1-element static dummy tensor (O(1) lookup, CUDA Graph safe)."""
+    return get_dummy_tensor(device, dtype, shape)
 
 
 def _check_same_cuda(op_name: str, dev: torch.device, *tensors: torch.Tensor) -> None:
@@ -90,18 +103,15 @@ def _check_f32_scalar(
 
 
 def _parse_kv_format(
-    op_name: str, name: str, fmt: Union[KVCacheFormat, str], allowed: dict[KVCacheFormat, int]
+    op_name: str,
+    name: str,
+    fmt: Union[KVCacheFormat, str],
+    lookup: dict[object, tuple[KVCacheFormat, int]],
 ) -> tuple[KVCacheFormat, int]:
-    try:
-        resolved = fmt if isinstance(fmt, KVCacheFormat) else KVCacheFormat(fmt)
-    except ValueError as exc:
-        valid = ", ".join(k.value for k in allowed)
-        raise ValueError(f"{op_name}: invalid {name}={fmt!r}; expected one of {{{valid}}}") from exc
-    code = allowed.get(resolved)
-    if code is None:
-        valid = ", ".join(k.value for k in allowed)
-        raise ValueError(f"{op_name}: unsupported {name}={resolved.value!r}; expected one of {{{valid}}}")
-    return resolved, code
+    res = lookup.get(fmt)
+    if res is not None:
+        return res
+    raise ValueError(f"{op_name}: invalid or unsupported {name}={fmt!r}")
 
 
 def _check_norm_vec(op_name: str, name: str, t: torch.Tensor, dim: int, dev: torch.device) -> None:
@@ -119,14 +129,14 @@ def _check_norm_vec(op_name: str, name: str, t: torch.Tensor, dim: int, dev: tor
         raise ValueError(f"{op_name}: {name} must be on {dev}, got {t.device}")
 
 
-def _check_slot_mapping(op_name: str, name: str, t: torch.Tensor, dev: torch.device) -> None:
-    if t.ndim != 1 or t.dtype not in (torch.int32, torch.int64) or not t.is_contiguous():
+def _check_slot_mapping(op_name: str, name: str, t: torch.Tensor, dev_idx: int) -> None:
+    if t.ndim != 1 or (t.dtype is not torch.int32 and t.dtype is not torch.int64) or not t.is_contiguous():
         raise ValueError(
             f"{op_name}: {name} must be contiguous 1D int32 or int64, "
             f"got shape={tuple(t.shape)}, dtype={t.dtype}, contiguous={t.is_contiguous()}"
         )
-    if t.device != dev:
-        raise ValueError(f"{op_name}: {name} must be on {dev}, got {t.device}")
+    if t.get_device() != dev_idx:
+        raise ValueError(f"{op_name}: {name} must be on cuda:{dev_idx}, got {t.device}")
 
 
 def _validate_mla_cache(
@@ -135,53 +145,54 @@ def _validate_mla_cache(
     mla_fmt: KVCacheFormat,
     kv_dim: int,
     rope_dim: int,
-    dev: torch.device,
+    dev_idx: int,
 ) -> torch.Tensor:
-    if mla_cache.device != dev:
-        raise ValueError(f"{op_name}: mla_cache must be on {dev}, got {mla_cache.device}")
+    if mla_cache.get_device() != dev_idx:
+        raise ValueError(f"{op_name}: mla_cache must be on cuda:{dev_idx}, got {mla_cache.device}")
     if mla_cache.ndim != 3 or mla_cache.size(0) < 1 or mla_cache.size(1) < 1 or mla_cache.stride(2) != 1:
         raise ValueError(
             f"{op_name}: mla_cache must be 3D [num_blocks>=1, block_size>=1, entry] with stride(2)==1, "
             f"got shape={tuple(mla_cache.shape)}, stride={mla_cache.stride()}"
         )
-    if mla_fmt == KVCacheFormat.FP8_E4M3:
-        if mla_cache.dtype not in (torch.uint8, torch.float8_e4m3fn):
+    dt = mla_cache.dtype
+    if mla_fmt is KVCacheFormat.FP8_E4M3:
+        if dt is torch.uint8:
+            u8 = mla_cache
+        elif dt is torch.float8_e4m3fn:
+            u8 = mla_cache.view(torch.uint8)
+        else:
             raise ValueError(
-                f"{op_name}: FP8_E4M3 mla_cache must be uint8 or float8_e4m3fn, got {mla_cache.dtype}"
+                f"{op_name}: FP8_E4M3 mla_cache must be uint8 or float8_e4m3fn, got {dt}"
             )
-        u8 = mla_cache.view(torch.uint8)
         expected_bytes = kv_dim + rope_dim
-    elif mla_fmt == KVCacheFormat.FP8_DS_MLA:
-        if mla_cache.dtype != torch.uint8:
-            raise ValueError(f"{op_name}: FP8_DS_MLA mla_cache must be uint8, got {mla_cache.dtype}")
+    elif mla_fmt is KVCacheFormat.FP8_DS_MLA:
+        if dt is not torch.uint8:
+            raise ValueError(f"{op_name}: FP8_DS_MLA mla_cache must be uint8, got {dt}")
         u8 = mla_cache
-        expected_bytes = kv_dim + (kv_dim // 128) * 4 + rope_dim * 2
+        expected_bytes = kv_dim + (kv_dim >> 7) * 4 + (rope_dim << 1)
     else:  # BF16
-        if mla_cache.dtype == torch.bfloat16:
+        if dt is torch.bfloat16:
             if mla_cache.size(2) != kv_dim + rope_dim:
                 raise ValueError(
                     f"{op_name}: BF16 mla_cache last dim must be {kv_dim + rope_dim}, got {mla_cache.size(2)}"
                 )
             u8 = mla_cache.view(torch.uint8)
-            expected_bytes = (kv_dim + rope_dim) * 2
-        elif mla_cache.dtype == torch.uint8:
+            expected_bytes = (kv_dim + rope_dim) << 1
+        elif dt is torch.uint8:
             u8 = mla_cache
-            expected_bytes = (kv_dim + rope_dim) * 2
+            expected_bytes = (kv_dim + rope_dim) << 1
         else:
-            raise ValueError(
-                f"{op_name}: BF16 mla_cache must be bfloat16 or uint8, got {mla_cache.dtype}"
-            )
+            raise ValueError(f"{op_name}: BF16 mla_cache must be bfloat16 or uint8, got {dt}")
 
     if u8.size(2) != expected_bytes:
         raise ValueError(
             f"{op_name}: mla_cache ({mla_fmt.value}) must have {expected_bytes} bytes/token, "
             f"got {u8.size(2)}"
         )
-    if u8.size(1) > 1 and u8.stride(1) < expected_bytes:
-        raise ValueError(
-            f"{op_name}: mla_cache entry stride ({u8.stride(1)}B) < {expected_bytes}B"
-        )
-    if u8.size(0) > 1 and u8.stride(0) < u8.size(1) * u8.stride(1):
+    s1 = u8.stride(1)
+    if u8.size(1) > 1 and s1 < expected_bytes:
+        raise ValueError(f"{op_name}: mla_cache entry stride ({s1}B) < {expected_bytes}B")
+    if u8.size(0) > 1 and u8.stride(0) < u8.size(1) * s1:
         raise ValueError(
             f"{op_name}: mla_cache block stride ({u8.stride(0)}B) overlaps adjacent blocks"
         )
@@ -193,10 +204,10 @@ def _validate_index_cache(
     index_cache: torch.Tensor,
     index_fmt: KVCacheFormat,
     index_dim: int,
-    dev: torch.device,
+    dev_idx: int,
 ) -> torch.Tensor:
-    if index_cache.device != dev:
-        raise ValueError(f"{op_name}: index_cache must be on {dev}, got {index_cache.device}")
+    if index_cache.get_device() != dev_idx:
+        raise ValueError(f"{op_name}: index_cache must be on cuda:{dev_idx}, got {index_cache.device}")
     if (
         index_cache.ndim != 3
         or index_cache.size(0) < 1
@@ -207,17 +218,21 @@ def _validate_index_cache(
             f"{op_name}: index_cache must be 3D [num_blocks>=1, block_size>=1, entry_bytes] "
             f"with stride(2)==1, got shape={tuple(index_cache.shape)}, stride={index_cache.stride()}"
         )
-    if index_fmt == KVCacheFormat.MXFP4:
-        if index_cache.dtype != torch.uint8:
-            raise ValueError(f"{op_name}: MXFP4 index_cache must be uint8, got {index_cache.dtype}")
+    dt = index_cache.dtype
+    if index_fmt is KVCacheFormat.MXFP4:
+        if dt is not torch.uint8:
+            raise ValueError(f"{op_name}: MXFP4 index_cache must be uint8, got {dt}")
         u8 = index_cache
-        expected_bytes = index_dim // 2 + index_dim // 32
+        expected_bytes = (index_dim >> 1) + (index_dim >> 5)
     else:
-        if index_cache.dtype not in (torch.uint8, torch.float8_e4m3fn):
+        if dt is torch.uint8:
+            u8 = index_cache
+        elif dt is torch.float8_e4m3fn:
+            u8 = index_cache.view(torch.uint8)
+        else:
             raise ValueError(
-                f"{op_name}: FP8_E4M3 index_cache must be uint8 or float8_e4m3fn, got {index_cache.dtype}"
+                f"{op_name}: FP8_E4M3 index_cache must be uint8 or float8_e4m3fn, got {dt}"
             )
-        u8 = index_cache.view(torch.uint8)
         expected_bytes = index_dim + 4
 
     if u8.size(2) != expected_bytes:
@@ -317,16 +332,24 @@ def dsa_fused_prologue(
     if not write_kv_out and out_kv is not None:
         raise ValueError(f"{op}: out_kv must be None when write_kv_out=False")
 
-    mla_fmt, mla_fmt_code = _parse_kv_format(op, "mla_kv_format", mla_kv_format, _MLA_FMT_CODES)
-    idx_fmt, idx_fmt_code = _parse_kv_format(op, "index_kv_format", index_kv_format, _IDX_FMT_CODES)
+    mla_fmt, mla_fmt_code = _parse_kv_format(op, "mla_kv_format", mla_kv_format, _MLA_FMT_LOOKUP)
+    idx_fmt, idx_fmt_code = _parse_kv_format(op, "index_kv_format", index_kv_format, _IDX_FMT_LOOKUP)
 
-    for name, t in (("q_c", q_c), ("kv_c", kv_c), ("k_pe", k_pe), ("index_k", index_k)):
-        if t.ndim != 2 or t.dtype != torch.bfloat16:
-            raise ValueError(
-                f"{op}: {name} must be 2D bfloat16, got shape={tuple(t.shape)}, dtype={t.dtype}"
-            )
-        if t.size(1) > 0 and t.stride(1) != 1:
-            raise ValueError(f"{op}: {name} must have stride(1)==1, got stride={t.stride()}")
+    if (
+        q_c.ndim != 2
+        or kv_c.ndim != 2
+        or k_pe.ndim != 2
+        or index_k.ndim != 2
+        or q_c.dtype is not torch.bfloat16
+        or kv_c.dtype is not torch.bfloat16
+        or k_pe.dtype is not torch.bfloat16
+        or index_k.dtype is not torch.bfloat16
+        or q_c.stride(1) != 1
+        or kv_c.stride(1) != 1
+        or (k_pe.size(1) > 0 and k_pe.stride(1) != 1)
+        or index_k.stride(1) != 1
+    ):
+        raise ValueError(f"{op}: q_c/kv_c/k_pe/index_k must be 2D bfloat16 with stride(1)==1")
 
     t_tokens, q_dim = q_c.shape
     kv_dim = kv_c.size(1)
@@ -343,20 +366,25 @@ def dsa_fused_prologue(
         raise ValueError(
             f"{op}: invalid dims q_dim={q_dim}, kv_dim={kv_dim}, rope_dim={rope_dim}, index_dim={index_dim}"
         )
-    if mla_fmt == KVCacheFormat.FP8_DS_MLA:
-        if (kv_dim % 128) != 0:
+    if mla_fmt is KVCacheFormat.FP8_DS_MLA:
+        if (kv_dim & 127) != 0:
             raise ValueError(f"{op}: FP8_DS_MLA requires kv_dim % 128 == 0, got kv_dim={kv_dim}")
-    elif (kv_dim % 8) != 0:
+    elif (kv_dim & 7) != 0:
         raise ValueError(f"{op}: requires kv_dim % 8 == 0, got kv_dim={kv_dim}")
-    if idx_fmt == KVCacheFormat.MXFP4 and (index_dim % 32) != 0:
+    if idx_fmt is KVCacheFormat.MXFP4 and (index_dim & 31) != 0:
         raise ValueError(f"{op}: MXFP4 requires index_dim % 32 == 0, got index_dim={index_dim}")
 
+    dev_idx = q_c.get_device()
+    if dev_idx < 0:
+        raise ValueError(f"{op}: expected CUDA tensors, got device={q_c.device}")
     dev = q_c.device
-    _check_same_cuda(op, dev, kv_c, k_pe, index_k)
-    _check_norm_vec(op, "q_norm_weight", q_norm_weight, q_dim, dev)
-    _check_norm_vec(op, "kv_norm_weight", kv_norm_weight, kv_dim, dev)
-    _check_norm_vec(op, "k_norm_weight", k_norm_weight, index_dim, dev)
-    _check_norm_vec(op, "k_norm_bias", k_norm_bias, index_dim, dev)
+    if (
+        q_norm_weight.size(0) != q_dim
+        or kv_norm_weight.size(0) != kv_dim
+        or k_norm_weight.size(0) != index_dim
+        or k_norm_bias.size(0) != index_dim
+    ):
+        raise ValueError(f"{op}: norm weight/bias shape mismatch")
 
     eps_f = _check_f32_scalar(op, "eps", eps, positive=True)
     k_eps_f = eps_f if k_norm_eps is None else _check_f32_scalar(op, "k_norm_eps", k_norm_eps, positive=True)
@@ -364,24 +392,22 @@ def dsa_fused_prologue(
     topk_arg, has_topk = _validate_topk_buffer(op, topk_indices_buffer, t_tokens, dev)
 
     if mla_k_scale is not None:
-        if mla_fmt != KVCacheFormat.FP8_E4M3:
+        if mla_fmt is not KVCacheFormat.FP8_E4M3:
             raise ValueError(
                 f"{op}: mla_k_scale is only valid for mla_kv_format='fp8_e4m3', got {mla_fmt.value!r}"
             )
-        if mla_k_scale.dtype != torch.float32 or mla_k_scale.numel() != 1:
+        if mla_k_scale.dtype is not torch.float32 or mla_k_scale.numel() != 1:
             raise ValueError(
                 f"{op}: mla_k_scale must be a 1-element float32 tensor, "
                 f"got shape={tuple(mla_k_scale.shape)}, dtype={mla_k_scale.dtype}"
             )
-        if mla_k_scale.device != dev:
-            raise ValueError(f"{op}: mla_k_scale must be on {dev}, got {mla_k_scale.device}")
         mla_scale_arg, has_mla_scale = mla_k_scale, 1
     else:
         mla_scale_arg, has_mla_scale = _dummy(torch.float32, (1,), dev), 0
 
     if mla_cache is not None and mla_slot_mapping is not None:
-        mla_u8 = _validate_mla_cache(op, mla_cache, mla_fmt, kv_dim, rope_dim, dev)
-        _check_slot_mapping(op, "mla_slot_mapping", mla_slot_mapping, dev)
+        mla_u8 = _validate_mla_cache(op, mla_cache, mla_fmt, kv_dim, rope_dim, dev_idx)
+        _check_slot_mapping(op, "mla_slot_mapping", mla_slot_mapping, dev_idx)
         mla_slot_arg, has_mla = mla_slot_mapping, 1
     else:
         mla_u8 = _dummy(torch.uint8, (1, 1, 1), dev)
@@ -389,8 +415,8 @@ def dsa_fused_prologue(
         has_mla = 0
 
     if index_cache is not None and index_slot_mapping is not None:
-        idx_u8 = _validate_index_cache(op, index_cache, idx_fmt, index_dim, dev)
-        _check_slot_mapping(op, "index_slot_mapping", index_slot_mapping, dev)
+        idx_u8 = _validate_index_cache(op, index_cache, idx_fmt, index_dim, dev_idx)
+        _check_slot_mapping(op, "index_slot_mapping", index_slot_mapping, dev_idx)
         idx_slot_arg, has_idx = index_slot_mapping, 1
     else:
         idx_u8 = _dummy(torch.uint8, (1, 1, 1), dev)
@@ -400,33 +426,29 @@ def dsa_fused_prologue(
     if out_q is None:
         oq = torch.empty((t_tokens, q_dim), dtype=torch.bfloat16, device=dev)
     else:
-        if out_q.shape != (t_tokens, q_dim) or out_q.dtype != torch.bfloat16 or out_q.stride(1) != 1:
+        if out_q.size(0) != t_tokens or out_q.size(1) != q_dim or out_q.dtype is not torch.bfloat16 or out_q.stride(1) != 1:
             raise ValueError(
                 f"{op}: out_q must be bfloat16 ({t_tokens}, {q_dim}) with stride(1)==1, "
                 f"got shape={tuple(out_q.shape)}, dtype={out_q.dtype}, stride={out_q.stride()}"
             )
-        if out_q.device != dev:
-            raise ValueError(f"{op}: out_q must be on {dev}, got {out_q.device}")
         oq = out_q
 
     if not write_kv_out:
-        okv_arg = _dummy(torch.bfloat16, (1, 1), dev)
+        okv_arg = oq
         okv_ret: Optional[torch.Tensor] = None
     elif out_kv is None:
         okv_arg = torch.empty((t_tokens, kv_dim), dtype=torch.bfloat16, device=dev)
         okv_ret = okv_arg
     else:
-        if out_kv.shape != (t_tokens, kv_dim) or out_kv.dtype != torch.bfloat16 or out_kv.stride(1) != 1:
+        if out_kv.size(0) != t_tokens or out_kv.size(1) != kv_dim or out_kv.dtype is not torch.bfloat16 or out_kv.stride(1) != 1:
             raise ValueError(
                 f"{op}: out_kv must be bfloat16 ({t_tokens}, {kv_dim}) with stride(1)==1, "
                 f"got shape={tuple(out_kv.shape)}, dtype={out_kv.dtype}, stride={out_kv.stride()}"
             )
-        if out_kv.device != dev:
-            raise ValueError(f"{op}: out_kv must be on {dev}, got {out_kv.device}")
         okv_arg = out_kv
         okv_ret = out_kv
 
-    fn = require_aot_kernel(op, _PROLOGUE_KEY, device_index=dev.index)
+    fn = _get_aot_fn(op, _PROLOGUE_KEY, dev_idx)
     if t_tokens == 0:
         return oq, okv_ret
 
@@ -484,7 +506,7 @@ def dsa_indexer_k_quant_insert(
     if not isinstance(mx_scale, bool):
         raise ValueError(f"{op}: mx_scale must be a bool, got {type(mx_scale).__name__}")
 
-    idx_fmt, idx_fmt_code = _parse_kv_format(op, "kv_format", kv_format, _IDX_FMT_CODES)
+    idx_fmt, idx_fmt_code = _parse_kv_format(op, "kv_format", kv_format, _IDX_FMT_LOOKUP)
     if index_k.ndim != 2 or index_k.dtype != torch.bfloat16 or index_k.stride(1) != 1:
         raise ValueError(
             f"{op}: index_k must be 2D bfloat16 with stride(1)==1, "
@@ -515,11 +537,11 @@ def dsa_indexer_k_quant_insert(
     _check_norm_vec(op, "k_norm_weight", k_norm_weight, head_dim, dev)
     _check_norm_vec(op, "k_norm_bias", k_norm_bias, head_dim, dev)
     eps_f = _check_f32_scalar(op, "eps", eps, positive=True)
-    idx_u8 = _validate_index_cache(op, index_cache, idx_fmt, head_dim, dev)
-    _check_slot_mapping(op, "slot_mapping", slot_mapping, dev)
+    idx_u8 = _validate_index_cache(op, index_cache, idx_fmt, head_dim, dev.index)
+    _check_slot_mapping(op, "slot_mapping", slot_mapping, dev.index)
     topk_arg, has_topk = _validate_topk_buffer(op, topk_indices_buffer, t_tokens, dev)
 
-    fn = require_aot_kernel(op, _K_INSERT_KEY, device_index=dev.index)
+    fn = _get_aot_fn(op, _K_INSERT_KEY, dev.index)
     if t_tokens == 0:
         return
 
@@ -556,7 +578,7 @@ def dsa_indexer_k_gather(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather paged block-planar Indexer K cache into contiguous `(out_k, out_scale)`."""
     op = "dsa_indexer_k_gather"
-    idx_fmt, _ = _parse_kv_format(op, "kv_format", kv_format, _IDX_FMT_CODES)
+    idx_fmt, _ = _parse_kv_format(op, "kv_format", kv_format, _IDX_FMT_LOOKUP)
 
     if kv_cache.ndim != 3 or kv_cache.size(0) < 1 or kv_cache.size(1) < 1 or kv_cache.stride(2) != 1:
         raise ValueError(
@@ -695,7 +717,7 @@ def dsa_indexer_k_gather(
         os = out_scale
     os_u8 = os.view(-1).view(torch.uint8).view(num_tokens, scale_bytes)
 
-    fn = require_aot_kernel(op, _K_GATHER_KEY, device_index=dev.index)
+    fn = _get_aot_fn(op, _K_GATHER_KEY, dev.index)
     if num_tokens == 0 or num_reqs == 0:
         return ok, os
 
@@ -740,7 +762,7 @@ def dsa_indexer_q_quant_fold(
     Heads `[H, P)` are zeroed in-kernel.
     """
     op = "dsa_indexer_q_quant_fold"
-    q_fmt, q_fmt_code = _parse_kv_format(op, "quant_format", quant_format, _IDX_FMT_CODES)
+    q_fmt, q_fmt_code = _parse_kv_format(op, "quant_format", quant_format, _IDX_FMT_LOOKUP)
 
     if index_q.ndim != 3 or index_q.dtype != torch.bfloat16 or index_q.stride(2) != 1:
         raise ValueError(
@@ -814,7 +836,7 @@ def dsa_indexer_q_quant_fold(
         oq_u8 = oq.view(torch.uint8)
         os_u8 = _dummy(torch.uint8, (1, 1, 1), dev)
 
-        fn = require_aot_kernel(op, _Q_QUANT_KEY, device_index=dev.index)
+        fn = _get_aot_fn(op, _Q_QUANT_KEY, dev.index)
         if t_tokens == 0:
             return oq, ow
         fn(index_q, index_weights, oq_u8, os_u8, ow, ws_f, q_fmt_code)
@@ -866,7 +888,7 @@ def dsa_indexer_q_quant_fold(
         oqs = out_q_scale
     os_u8 = oqs.view(-1).view(torch.uint8).view(t_tokens, pad_heads, num_groups)
 
-    fn = require_aot_kernel(op, _Q_QUANT_KEY, device_index=dev.index)
+    fn = _get_aot_fn(op, _Q_QUANT_KEY, dev.index)
     if t_tokens == 0:
         return oq, oqs, ow
     fn(index_q, index_weights, oq, os_u8, ow, ws_f, q_fmt_code)

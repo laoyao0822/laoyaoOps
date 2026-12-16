@@ -455,6 +455,10 @@ __global__ void __launch_bounds__(kThreads, 16)
   }
 
   if (role == kRoleKvMla) {
+    const int64_t col = static_cast<int64_t>(tid) * 4;
+    // Issue kv_c load in parallel with mla_slot_mapping load so write_kv_out=False never
+    // serializes an extra HBM round-trip latency before loading kv_c on active tokens.
+    const uint2 raw_x = *reinterpret_cast<const uint2*>(p.kv_c + tok * p.kv_c_stride + col);
     const int64_t slot = (p.mla_cache_u8 != nullptr)
                              ? load_slot(p.mla_slot_mapping, tok, p.num_mla_slots, p.mla_slot_is_i64)
                              : -1;
@@ -463,8 +467,6 @@ __global__ void __launch_bounds__(kThreads, 16)
     }
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const int64_t col = static_cast<int64_t>(tid) * 4;
-    const uint2 raw_x = *reinterpret_cast<const uint2*>(p.kv_c + tok * p.kv_c_stride + col);
 
     float sq;
     {
