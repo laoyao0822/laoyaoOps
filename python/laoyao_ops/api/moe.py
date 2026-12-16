@@ -1337,10 +1337,13 @@ def mxfp4_moe_decode(
     )
 
 
+from laoyao_ops.api._moe_router_gemm_topk import moe_router_gemm_topk
+
 __all__ = [
     "moe_align_permute_mxfp8",
     "moe_max_padded_tokens",
     "moe_router_gemm",
+    "moe_router_gemm_topk",
     "moe_topk_routing",
     "moe_unpermute_combine",
     "mxfp4_grouped_gemm_prefill",

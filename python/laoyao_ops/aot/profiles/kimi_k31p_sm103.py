@@ -107,6 +107,9 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
         get_mxfp4_grouped_gemm_prefill_aot_specs,
     )
     from laoyao_ops.kernels.sm100.moe.router_gemm import get_moe_router_gemm_aot_specs
+    from laoyao_ops.kernels.sm100.moe.router_gemm_topk import (
+        get_moe_router_gemm_topk_aot_specs,
+    )
     from laoyao_ops.kernels.sm100.moe.routing import get_moe_routing_aot_specs
 
     specs: list[AotSpec] = [
@@ -151,6 +154,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_vision_patch_merge_aot_specs())
     specs.extend(get_hisparse_aot_specs())
     specs.extend(get_moe_router_gemm_aot_specs())
+    specs.extend(get_moe_router_gemm_topk_aot_specs())
     specs.extend(get_moe_routing_aot_specs())
     specs.extend(get_moe_permute_aot_specs())
     specs.extend(get_moe_combine_aot_specs())
