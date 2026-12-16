@@ -1057,7 +1057,7 @@ def _run_distributed_tests() -> None:
             del buf_2s, symm_q0, symm_q1, symm_sf0, symm_sf1, hdl_q0, hdl_q1, hdl_sf0, hdl_sf1
 
         # 9. max_ctas Eager + CUDA Graph matrix across Direct Decode, Large, and Direct MC paths
-        for p_mcta, k_mcta in ((192, 7168), (17, 160)):
+        for p_mcta, k_mcta in ((192, 7168), (288, 7168), (17, 160)):
             xq_m, xsf_m = _make_mxfp8_inputs(p_mcta, k_mcta, rank, 91000 + p_mcta, dev)
             zz_m = _make_zigzag_pcp_perm(p_mcta, world_size, dev, torch.int32)
             loc_m = zz_m.view(world_size, p_mcta)[rank].contiguous()
@@ -1070,7 +1070,7 @@ def _run_distributed_tests() -> None:
                 rq_l, rsf_l = _ref_ag_mxfp8(
                     xq_m, xsf_m, world_size, swizzled=sw, dst_row_indices=loc_m, is_local_idx=True
                 )
-                for mc in (1, 16, 48, 96):
+                for mc in (1, 16, 48, 64, 96):
                     osf_p = torch.full(
                         (pm_m, pg_m) if sw else (world_size * p_mcta, k_mcta // 32),
                         0xAB, dtype=torch.uint8, device=dev,

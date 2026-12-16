@@ -402,12 +402,15 @@ def _run_distributed_tests() -> None:
             (48, 1536, 7168),
             (64, 1536, 7168),
             (96, 768, 7168),
+            (96, 1024, 7168),
             (96, 1536, 7168),
             (128, 1536, 7168),
             (192, 768, 7168),
+            (192, 1024, 7168),
             (192, 1536, 7168),
             (257, 1536, 7168),
             (288, 768, 7168),
+            (288, 1024, 7168),
             (288, 1536, 7168),
             (512, 1536, 7168),
             (1024, 1536, 7168),
@@ -428,7 +431,7 @@ def _run_distributed_tests() -> None:
             out = mxfp8_gemm_reduce_scatter(a_q, a_sf_in, b_q, b_sf_in, buf)
             _assert_gemm_rs_close(out, ref_e, ref_s, f"sweep P={p} K={k} N={n}")
 
-            if p in (6, 48, 96, 192, 288, 1024) and k in (768, 1536):
+            if p in (6, 48, 96, 192, 288, 1024) and k in (768, 1024, 1536):
                 out_pre = torch.empty((p, n), dtype=torch.bfloat16, device=dev)
                 ret = mxfp8_gemm_reduce_scatter(a_q, a_sf, b_q, b_sf, buf, out=out_pre, max_ctas=112)
                 assert ret.data_ptr() == out_pre.data_ptr()

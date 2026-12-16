@@ -106,7 +106,7 @@ inline uint32_t get_sm_count_cached(int dev_id) {
 constexpr uint32_t kDirectThreads = 256u;     // small-payload & fallback Direct AG block size
 constexpr uint32_t kDirectMedThreads = 512u;  // medium-payload & scatter Direct AG block size
 constexpr uint32_t kDirectBigThreads = 1024u; // Decode BS=256/384 high-MLP Direct AG block size
-constexpr uint32_t kDirectMaxCtas = 72u;      // compact concurrency-friendly default CTA cap (<0.5 wave on 148-SM B300)
+constexpr uint32_t kDirectMaxCtas = 144u;     // unthrottled Direct AG cap (~1 wave on 148-SM B300)
 constexpr uint32_t kDirectMcThreads = 256u;   // 8 warps/CTA for 1-pass Direct MC AG
 
 constexpr uint32_t kMcProdChunk = 8192u;      // 8 KiB x 2 producer smem buffers = 16 KiB
@@ -444,6 +444,20 @@ __device__ __forceinline__ void st_rlx_sys_p2p_u32x8(uint4* ptr, const uint4& a,
 #endif
 }
 
+__device__ __forceinline__ uint4 ld_rlx_sys_l1na_u32x4(const uint4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  uint4 v;
+  asm volatile(
+      "ld.relaxed.sys.global.L1::no_allocate.v4.b32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "l"(ptr)
+      : "memory");
+  return v;
+#else
+  return ld_volatile_u32x4(ptr);
+#endif
+}
+
 __device__ __forceinline__ void ld_rlx_sys_l1na_u32x8(
     const uint4* ptr, uint4& a, uint4& b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
@@ -621,6 +635,35 @@ __device__ __forceinline__ void clear_stage_sentinel_strided(
     for (; idx < packs; idx += stride64) {
       st_cs_u32x4(dst + idx, sentinel);
     }
+  }
+}
+
+template <uint32_t kThreads>
+__device__ __forceinline__ void clear_stage_sentinel_contig(
+    uint4* dst, uint32_t packs, uint32_t bid, uint32_t tid, uint32_t grid_ctas) {
+  if ((reinterpret_cast<uintptr_t>(dst) & 31u) != 0u) {
+    clear_stage_sentinel_strided(dst, packs, bid * kThreads + tid, grid_ctas * kThreads);
+    return;
+  }
+  // Warp-aligned per-CTA contiguous 256-bit clear: avoids power-of-2 L2/HBM partition aliasing
+  // (e.g. 64 * 1024 * 32B = 2 MiB stride) while preserving 100% coalesced 256-bit bursts.
+  const uint32_t n_v8 = packs >> 1;
+  const uint32_t v_per = (((n_v8 + grid_ctas - 1u) / grid_ctas) + 31u) & ~31u;
+  const uint32_t v_lo = bid * v_per;
+  const uint32_t v_hi = (v_lo < n_v8) ? ((v_lo + v_per < n_v8) ? (v_lo + v_per) : n_v8) : v_lo;
+  const uint4 sentinel = make_uint4(kSentinelU32, kSentinelU32, kSentinelU32, kSentinelU32);
+  uint32_t v = v_lo + tid;
+  for (; v + kThreads * 3u < v_hi; v += kThreads * 4u) {
+    st_cs_u32x8(dst + (static_cast<uint64_t>(v) << 1), sentinel, sentinel);
+    st_cs_u32x8(dst + (static_cast<uint64_t>(v + kThreads) << 1), sentinel, sentinel);
+    st_cs_u32x8(dst + (static_cast<uint64_t>(v + kThreads * 2u) << 1), sentinel, sentinel);
+    st_cs_u32x8(dst + (static_cast<uint64_t>(v + kThreads * 3u) << 1), sentinel, sentinel);
+  }
+  for (; v < v_hi; v += kThreads) {
+    st_cs_u32x8(dst + (static_cast<uint64_t>(v) << 1), sentinel, sentinel);
+  }
+  if ((packs & 1u) != 0u && bid == 0u && tid == 0u) {
+    st_cs_u32x4(dst + (packs - 1u), sentinel);
   }
 }
 
@@ -1003,19 +1046,42 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
   const uint32_t shard_n = p.shard_packs;
   const uint64_t stage_dst_base = cur_off + static_cast<uint64_t>(p.rank) * shard_n;
 
-  // Compute starting SF pack index for disjoint warp/CTA assignment (`u >= q_units`).
+  // Balanced Q / SF work partitioning:
+  // - Unthrottled (`total_units <= gstride`): 1 unit/thread across all active SMs (0 wrap-around).
+  // - Throttled (`total_units > gstride`, e.g. max_ctas=48/64): assign warp-aligned contiguous
+  //   per-CTA slices for BOTH Q and SF (SF on upper warp-aligned TIDs) so every CTA keeps 1024B
+  //   warp coalescing and SF runs across all active SMs without wrap-around tails on CTAs 0..k.
+  uint32_t q_u0 = gtid;
+  uint32_t q_u1 = q_units;
+  uint32_t q_step = gstride;
   uint32_t sf_u0 = sf_n;
-  if (gtid >= q_units) {
-    sf_u0 = gtid - q_units;
-  } else if (total_units > gstride) {
-    const uint32_t skip = (q_units - gtid + gstride - 1u) / gstride;
-    sf_u0 = gtid + skip * gstride - q_units;
+  uint32_t sf_u1 = sf_n;
+  uint32_t sf_step = gstride;
+  if (total_units <= gstride) {
+    if (gtid >= q_units) {
+      sf_u0 = gtid - q_units;
+    }
+  } else {
+    const uint32_t q_per = (((q_units + gridDim.x - 1u) / gridDim.x) + 31u) & ~31u;
+    const uint32_t q_lo = blockIdx.x * q_per;
+    q_u1 = (q_lo < q_units) ? ((q_lo + q_per < q_units) ? (q_lo + q_per) : q_units) : q_lo;
+    q_u0 = (q_lo < q_u1) ? (q_lo + tid) : q_u1;
+    q_step = kThreads;
+
+    const uint32_t sf_per = (((sf_n + gridDim.x - 1u) / gridDim.x) + 31u) & ~31u;
+    const uint32_t sf_lo = blockIdx.x * sf_per;
+    sf_u1 = (sf_lo < sf_n) ? ((sf_lo + sf_per < sf_n) ? (sf_lo + sf_per) : sf_n) : sf_lo;
+    const uint32_t sf_span = sf_u1 - sf_lo;
+    const uint32_t sf_aligned = (sf_span + 31u) & ~31u;
+    const uint32_t sf_tid0 = (sf_aligned < kThreads) ? (kThreads - sf_aligned) : 0u;
+    sf_u0 = (sf_span > 0u && tid >= sf_tid0) ? (sf_lo + (tid - sf_tid0)) : sf_u1;
+    sf_step = kThreads;
   }
 
   // 1A. Send Q + Own-Shard Q (separate scope so Q & SF register live ranges never overlap!).
   {
     const uint4* const in_q_chunk = p.in_q + static_cast<uint64_t>(p.row_off) * p.q_packs;
-    for (uint32_t u = gtid; u < q_units; u += gstride) {
+    for (uint32_t u = q_u0; u < q_u1; u += q_step) {
       if constexpr (kAligned32) {
         const uint32_t p0 = u << 1;
         uint4 a0, b0;
@@ -1118,10 +1184,10 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
   }
 
   // 1B. Send SF + Own-Shard SF (disjoint warps/CTAs, 1 pack/thread for coalesced SWIZZLE_32_4_4).
-  if (sf_u0 < sf_n) {
+  if (sf_u0 < sf_u1) {
     const bool in_sf_al16 = (p.in_sf_aligned16 != 0u);
     const bool out_sf_al16 = (p.out_sf_aligned16 != 0u);
-    for (uint32_t sfi = sf_u0; sfi < sf_n; sfi += gstride) {
+    for (uint32_t sfi = sf_u0; sfi < sf_u1; sfi += sf_step) {
       uint32_t r_rel, col_pack;
       if (p.swizzled != 0u) {
         col_pack = fast_div_u32(sfi, p.div_chunk_rows);
@@ -1170,9 +1236,9 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
     const uint32_t dirty_stage = (cur_stage == 0u) ? 2u : (cur_stage - 1u);
     const uint32_t dirty_packs = p.epochs[2u + dirty_stage];
     if (dirty_packs > 0u) {
-      clear_stage_sentinel_strided(
+      clear_stage_sentinel_contig<kThreads>(
           local_base + static_cast<uint64_t>(dirty_stage) * p.stage_packs,
-          dirty_packs, gtid, gstride);
+          dirty_packs, blockIdx.x, tid, gridDim.x);
     }
   }
   lamport_cta_arrive(&p.epochs[1]);
@@ -1228,7 +1294,7 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
   {
     const uint64_t out_rk_stride = static_cast<uint64_t>(p.num_rows) * p.q_packs;
     const uint64_t out_row_off = static_cast<uint64_t>(p.row_off) * p.q_packs;
-    for (uint32_t u = gtid; u < q_units; u += gstride) {
+    for (uint32_t u = q_u0; u < q_u1; u += q_step) {
       if constexpr (kAligned32) {
         const uint32_t p0 = u << 1;
         uint32_t r_rel = 0u, col_pack = 0u;
@@ -1332,9 +1398,9 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
   }
 
   // 2B. Ready-First SF Poll + Writeback (separate scope, coalesced SWIZZLE_32_4_4).
-  if (sf_u0 < sf_n) {
+  if (sf_u0 < sf_u1) {
     const bool out_sf_al16 = (p.out_sf_aligned16 != 0u);
-    for (uint32_t sfi = sf_u0; sfi < sf_n; sfi += gstride) {
+    for (uint32_t sfi = sf_u0; sfi < sf_u1; sfi += sf_step) {
       uint32_t r_rel, col_pack;
       if (p.swizzled != 0u) {
         col_pack = fast_div_u32(sfi, p.div_chunk_rows);
@@ -1353,7 +1419,7 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
           if (pending & bit) {
             const uint32_t src = static_cast<uint32_t>(ring_peer<kWorldSize>(p.rank, s));
             const uint4 raw_v =
-                ld_volatile_u32x4(cur_local + static_cast<uint64_t>(src) * shard_n + pack_idx);
+                ld_rlx_sys_l1na_u32x4(cur_local + static_cast<uint64_t>(src) * shard_n + pack_idx);
             if (!is_dirty_pack(raw_v)) {
               const uint4 v = decode_pack(raw_v);
               uint64_t dst_row;
@@ -3108,23 +3174,23 @@ void launch_direct_t(const Mxfp8AgParams& p, uint32_t max_ctas, cudaStream_t str
     const uint32_t q_units = p.chunk_q_packs >> 1;
     const uint32_t total_units = q_units + p.chunk_sf_packs;
     if constexpr (kIdxMode == 0) {
-      if (total_units > 32768u) {
+      if (total_units <= eff_max * kDirectThreads) {
+        launch_direct_impl<kWorldSize, kIdxMode, true, kDirectThreads, IdxT>(
+            p, calc_blocks(total_units, kDirectThreads), stream);
+      } else if (total_units <= eff_max * kDirectMedThreads) {
+        launch_direct_impl<kWorldSize, kIdxMode, true, kDirectMedThreads, IdxT>(
+            p, calc_blocks(total_units, kDirectMedThreads), stream);
+      } else {
         launch_direct_impl<kWorldSize, kIdxMode, true, kDirectBigThreads, IdxT>(
             p, calc_blocks(total_units, kDirectBigThreads), stream);
-      } else if (total_units > 16384u) {
-        launch_direct_impl<kWorldSize, kIdxMode, true, kDirectMedThreads, IdxT>(
-            p, calc_blocks(total_units, kDirectMedThreads), stream);
-      } else {
-        launch_direct_impl<kWorldSize, kIdxMode, true, kDirectThreads, IdxT>(
-            p, calc_blocks(total_units, kDirectThreads), stream);
       }
     } else {
-      if (total_units > 16384u) {
-        launch_direct_impl<kWorldSize, kIdxMode, true, kDirectMedThreads, IdxT>(
-            p, calc_blocks(total_units, kDirectMedThreads), stream);
-      } else {
+      if (total_units <= eff_max * kDirectThreads) {
         launch_direct_impl<kWorldSize, kIdxMode, true, kDirectThreads, IdxT>(
             p, calc_blocks(total_units, kDirectThreads), stream);
+      } else {
+        launch_direct_impl<kWorldSize, kIdxMode, true, kDirectMedThreads, IdxT>(
+            p, calc_blocks(total_units, kDirectMedThreads), stream);
       }
     }
   } else {
