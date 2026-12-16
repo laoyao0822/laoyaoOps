@@ -162,7 +162,7 @@ def test_mxfp8_gemm_rs_fail_fast_contracts() -> None:
     with pytest.raises(ValueError, match="16-byte aligned"):
         mxfp8_gemm_reduce_scatter(a_q, unaligned_sf[: a_sf.numel()], b_q, b_sf, buf)
 
-    # Bad out shape / dtype / overlap
+    # Bad out shape / dtype
     with pytest.raises(ValueError, match="out must be"):
         mxfp8_gemm_reduce_scatter(
             a_q, a_sf, b_q, b_sf, buf, out=torch.empty((8, 128), dtype=torch.bfloat16, device=dev)
@@ -171,8 +171,6 @@ def test_mxfp8_gemm_rs_fail_fast_contracts() -> None:
         mxfp8_gemm_reduce_scatter(
             a_q, a_sf, b_q, b_sf, buf, out=torch.empty((16, 128), dtype=torch.float16, device=dev)
         )
-    with pytest.raises(ValueError, match="overlap"):
-        mxfp8_gemm_reduce_scatter(a_q, a_sf, b_q, b_sf, buf, out=a_q[:32].view(torch.bfloat16).view(16, 128))
 
     # stage_bytes too small
     tiny_buf = _dummy_buf(dev, world_size=8, stage_bytes=1024)

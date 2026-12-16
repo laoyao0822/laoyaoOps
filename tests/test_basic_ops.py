@@ -105,8 +105,6 @@ def test_rmsnorm_and_fused_add() -> None:
     _assert_close(ops.rmsnorm(x3, w3), rmsnorm_ref(x3, w3), atol=1.5e-2, rtol=1.5e-2, label="rmsnorm 3D")
     _assert_raises(ValueError, lambda: ops.rmsnorm(x3, w3, eps=-1e-5), "neg eps")
     _assert_raises(ValueError, lambda: ops.rmsnorm(x3, w3, eps=float("nan")), "nan eps")
-    r_alias = torch.randn_like(x3)
-    _assert_raises(ValueError, lambda: ops.fused_add_rmsnorm(x3, r_alias, w3, out=r_alias), "out aliases residual")
     print("[PASS] rmsnorm & fused_add_rmsnorm (static + dynamic H + subwarp tail + fail-fast)")
 
 
@@ -209,10 +207,6 @@ def test_fused_rmsnorm_gated() -> None:
     _assert_raises(ValueError, lambda: ops.fused_rmsnorm_gated(x2, x2, w2, eps=-1e-5), "neg eps")
     _assert_raises(ValueError, lambda: ops.fused_rmsnorm_gated(x2, x2, w2, eps=1e300), "eps>FLT_MAX")
     _assert_raises(ValueError, lambda: ops.fused_rmsnorm_gated(x2, x2, w2, eps=True), "bool eps")  # type: ignore[arg-type]
-    g_big = torch.randn((8, 4, 256), dtype=torch.bfloat16, device=dev)
-    g_sl = g_big[:, :, :128]
-    o_alias = g_big[4:8, :, :].view(8, 4, 128)
-    _assert_raises(ValueError, lambda: ops.fused_rmsnorm_gated(torch.randn((8, 4, 128), dtype=torch.bfloat16, device=dev), g_sl, w2, out=o_alias), "strided gate overlap")
     print("[PASS] fused_rmsnorm_gated (sigmoid/silu/swish, bf16/fp32 weight, strided 3D gate, inplace + fail-fast)")
 
 
@@ -293,11 +287,6 @@ def test_attn_residual() -> None:
     b1 = torch.randn((1, 4, 7168), dtype=torch.bfloat16, device="cuda")
     w1 = torch.ones((7168,), dtype=torch.bfloat16, device="cuda")
     _assert_raises(ValueError, lambda: ops.attn_residual(p1, b1, w1, w1, nvb=2, eps=-1.0), "neg eps")
-    _assert_raises(
-        ValueError,
-        lambda: ops.attn_residual(p1, b1, w1, w1, nvb=2, write_prefix=True, out=b1[:, 2, :]),
-        "out aliases bank",
-    )
     print("[PASS] attn_residual (Decode/Verify/Prefill + dynamic H + zero/extreme-logit + fail-fast)")
 
 

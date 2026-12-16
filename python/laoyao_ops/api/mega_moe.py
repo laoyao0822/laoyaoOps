@@ -25,7 +25,7 @@ from typing import Any, Optional
 import torch
 import torch.distributed as dist
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 from laoyao_ops.api.moe import (
     _check_f32_scalar,
@@ -48,9 +48,34 @@ _MEGA_MOE_KEYS: dict[str, StaticKey] = {
     "situ": canonicalize_key(activation="situ"),
     "silu": canonicalize_key(activation="silu"),
 }
-_AOT_FN_CACHE: dict[tuple[str, int], Any] = {}
+_AOT_FN_CACHE: dict[tuple[str, int], Any] = register_kernel_cache({})
 _FP4_X2_DTYPE = getattr(torch, "float4_e2m1fn_x2", None)
 _WEIGHT_Q_DTYPES = (torch.uint8, _FP4_X2_DTYPE) if _FP4_X2_DTYPE is not None else (torch.uint8,)
+
+
+def _check_utccp_sf(
+    name: str, sf: torch.Tensor, dev: torch.device, e_local: int, n_dim: int, k_dim: int
+) -> torch.Tensor:
+    k_pack = k_dim >> 7
+    if (
+        not isinstance(sf, torch.Tensor)
+        or not sf.is_cuda
+        or sf.device != dev
+        or sf.dtype is not torch.int32
+        or sf.ndim != 3
+        or sf.shape != (e_local, n_dim, k_pack)
+    ):
+        raise ValueError(
+            f"mxfp4_mega_moe: {name} must be CUDA int32 UTCCP MN-major {(e_local, n_dim, k_pack)}, "
+            f"got {getattr(sf, 'dtype', None)} {getattr(sf, 'shape', type(sf))}"
+        )
+    st0, st1, st2 = sf.stride()
+    if st1 != 1 or (k_pack > 1 and st2 != n_dim) or (e_local > 1 and st0 != n_dim * k_pack):
+        raise ValueError(
+            f"mxfp4_mega_moe: {name} must have MN-major UTCCP strides "
+            f"({n_dim * k_pack}, 1, {n_dim}), got {sf.stride()}"
+        )
+    return sf
 
 
 def _validate_mega_moe_weights_and_act(
@@ -74,16 +99,25 @@ def _validate_mega_moe_weights_and_act(
             raise ValueError("mxfp4_mega_moe: linear_beta is only valid when activation='situ'")
         linear_beta_f = _check_f32_scalar("linear_beta", linear_beta, positive=True)
 
-    for name, w in (("w13_q", w13_q), ("w2_q", w2_q)):
-        if (
-            not isinstance(w, torch.Tensor)
-            or not w.is_cuda
-            or w.device != dev
-            or w.dtype not in _WEIGHT_Q_DTYPES
-            or w.ndim != 3
-            or not w.is_contiguous()
-        ):
-            raise ValueError(f"mxfp4_mega_moe: {name} must be contiguous 3D CUDA uint8/fp4x2 tensor")
+    if (
+        not isinstance(w13_q, torch.Tensor)
+        or not w13_q.is_cuda
+        or w13_q.device != dev
+        or w13_q.dtype not in _WEIGHT_Q_DTYPES
+        or w13_q.ndim != 3
+        or not w13_q.is_contiguous()
+    ):
+        raise ValueError("mxfp4_mega_moe: w13_q must be contiguous 3D CUDA uint8/fp4x2 tensor")
+    if (
+        not isinstance(w2_q, torch.Tensor)
+        or not w2_q.is_cuda
+        or w2_q.device != dev
+        or w2_q.dtype not in _WEIGHT_Q_DTYPES
+        or w2_q.ndim != 3
+        or not w2_q.is_contiguous()
+    ):
+        raise ValueError("mxfp4_mega_moe: w2_q must be contiguous 3D CUDA uint8/fp4x2 tensor")
+
     e_local, two_i, h_half = w13_q.shape
     if e_local < 1 or h_half != h // 2 or two_i < 256 or (two_i % 256) != 0:
         raise ValueError(
@@ -93,30 +127,8 @@ def _validate_mega_moe_weights_and_act(
     if w2_q.shape != (e_local, h, inter // 2):
         raise ValueError(f"mxfp4_mega_moe: w2_q shape {tuple(w2_q.shape)} != {(e_local, h, inter // 2)}")
 
-    def _check_utccp_sf(name: str, sf: torch.Tensor, n_dim: int, k_dim: int) -> torch.Tensor:
-        k_pack = k_dim // 128
-        if (
-            not isinstance(sf, torch.Tensor)
-            or not sf.is_cuda
-            or sf.device != dev
-            or sf.dtype is not torch.int32
-            or sf.ndim != 3
-            or sf.shape != (e_local, n_dim, k_pack)
-        ):
-            raise ValueError(
-                f"mxfp4_mega_moe: {name} must be CUDA int32 UTCCP MN-major {(e_local, n_dim, k_pack)}, "
-                f"got {getattr(sf, 'dtype', None)} {getattr(sf, 'shape', type(sf))}"
-            )
-        st0, st1, st2 = sf.stride()
-        if st1 != 1 or (k_pack > 1 and st2 != n_dim) or (e_local > 1 and st0 != n_dim * k_pack):
-            raise ValueError(
-                f"mxfp4_mega_moe: {name} must have MN-major UTCCP strides "
-                f"({n_dim * k_pack}, 1, {n_dim}), got {sf.stride()}"
-            )
-        return sf
-
-    w13_sf_checked = _check_utccp_sf("w13_sf", w13_sf, two_i, h)
-    w2_sf_checked = _check_utccp_sf("w2_sf", w2_sf, h, inter)
+    w13_sf_checked = _check_utccp_sf("w13_sf", w13_sf, dev, e_local, two_i, h)
+    w2_sf_checked = _check_utccp_sf("w2_sf", w2_sf, dev, e_local, h, inter)
     w13_q_u8 = w13_q if w13_q.dtype is torch.uint8 else w13_q.view(torch.uint8)
     w2_q_u8 = w2_q if w2_q.dtype is torch.uint8 else w2_q.view(torch.uint8)
     return e_local, inter, beta_f, linear_beta_f, w13_q_u8, w13_sf_checked, w2_q_u8, w2_sf_checked
@@ -400,14 +412,14 @@ def mxfp4_mega_moe(
         symm_buf.peer_ptrs_cpu,
         symm_buf.local_state,
         symm_buf.workspace,
-        int(symm_buf.mc_base),
-        int(symm_buf.ep_rank),
-        int(symm_buf.ep_size),
-        int(symm_buf.max_num_tokens),
-        int(eff_offset),
-        int(has_pad),
-        int(has_res),
-        int(block_n_override),
+        symm_buf.mc_base,
+        symm_buf.ep_rank,
+        symm_buf.ep_size,
+        symm_buf.max_num_tokens,
+        eff_offset,
+        has_pad,
+        has_res,
+        block_n_override,
         scale_f,
         beta_f,
         linear_beta_f,

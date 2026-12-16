@@ -8,12 +8,11 @@ full CUDA Graph compatibility.
 
 from __future__ import annotations
 
-import math
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 
 __all__ = ["paged_kv_cache_insert"]
@@ -28,6 +27,16 @@ _COPY_KEY: StaticKey = canonicalize_key(mode="copy")
 _FUSED_KEY: StaticKey = canonicalize_key(mode="fused")
 _COPY_FP8_KEY: StaticKey = canonicalize_key(mode="copy_fp8")
 _FUSED_FP8_KEY: StaticKey = canonicalize_key(mode="fused_fp8")
+_FN_CACHE: dict[tuple[StaticKey, Optional[int]], Any] = register_kernel_cache({})
+
+
+def _get_fn(key: StaticKey, dev_idx: Optional[int]) -> Any:
+    ck = (key, dev_idx)
+    fn = _FN_CACHE.get(ck)
+    if fn is None:
+        fn = require_aot_kernel("paged_kv_cache_insert", key, device_index=dev_idx)
+        _FN_CACHE[ck] = fn
+    return fn
 
 
 def _check_nonneg_last_contig(op: str, name: str, t: torch.Tensor) -> None:
@@ -49,10 +58,13 @@ def _check_cuda_tensor(
 def _check_finite_float(
     op: str, name: str, val: object, lo: Optional[float] = None, hi: Optional[float] = None
 ) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if type(val) is float:
+        f = val
+    elif isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{op}: {name} must be a finite float, got {val!r}")
-    f = float(val)
-    if not math.isfinite(f) or (lo is not None and f < lo) or (hi is not None and f > hi):
+    else:
+        f = float(val)
+    if not (-_MAX_F32 <= f <= _MAX_F32) or (lo is not None and f < lo) or (hi is not None and f > hi):
         raise ValueError(f"{op}: {name} out of valid finite range [{lo}, {hi}], got {val!r}")
     return f
 
@@ -292,7 +304,7 @@ def paged_kv_cache_insert(
     has_v_scale = v_scale is not None
 
     if not (has_k_norm or has_rope or has_v_scale):
-        fn = require_aot_kernel(op, _COPY_FP8_KEY if is_fp8_cache else _COPY_KEY, device_index=dev.index)
+        fn = _get_fn(_COPY_FP8_KEY if is_fp8_cache else _COPY_KEY, dev.index)
         if num_tokens == 0 or num_layers == 0:
             return
         fn(*base_args, *scale_args)
@@ -332,7 +344,7 @@ def paged_kv_cache_insert(
 
     v_scale_val = _check_finite_float(op, "v_scale", v_scale) if has_v_scale else 1.0
 
-    fn = require_aot_kernel(op, _FUSED_FP8_KEY if is_fp8_cache else _FUSED_KEY, device_index=dev.index)
+    fn = _get_fn(_FUSED_FP8_KEY if is_fp8_cache else _FUSED_KEY, dev.index)
     if num_tokens == 0 or num_layers == 0:
         return
     fn(

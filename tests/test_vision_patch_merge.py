@@ -625,27 +625,6 @@ def test_fail_fast_contracts() -> None:
     assert (out_mis.data_ptr() & 15) != 0
     _assert_raises(ValueError, lambda: vision_patch_merge(x, idx2, out=out_mis), "out misaligned")
 
-    # Overlapping out with x / merge_idx / counts
-    _assert_raises(
-        ValueError,
-        lambda: vision_patch_merge(x, idx2, out=x.view(8, 4096)),
-        "out aliases x",
-    )
-    shared_u8 = torch.empty((8 * 4096 * 2 + 4096,), dtype=torch.uint8, device=dev)
-    idx_alias = shared_u8[: 8 * 4 * 4].view(torch.int32).view(8, 4)
-    out_alias = shared_u8[: 8 * 4096 * 2].view(torch.bfloat16).view(8, 4096)
-    _assert_raises(
-        ValueError,
-        lambda: vision_patch_merge(x, idx_alias, out=out_alias),
-        "out overlaps merge_idx",
-    )
-    cnt_alias = shared_u8[: 8 * 4].view(torch.int32).view(8)
-    _assert_raises(
-        ValueError,
-        lambda: vision_patch_merge(x, idx3, cnt_alias, out=out_alias),
-        "out overlaps counts",
-    )
-
     print("[PASS] test_fail_fast_contracts")
 
 

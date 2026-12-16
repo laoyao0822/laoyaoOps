@@ -148,7 +148,6 @@ def test_attn_residual_extended() -> None:
     _assert_raises(ValueError, lambda: attn_residual(p, b, cw, ow, nvb=2, block_write_idx=8), "bwi >= NB")
     _assert_raises(ValueError, lambda: attn_residual(p, b, cw, ow, nvb=2, block_write_idx=-2), "bwi < -1")
     _assert_raises(ValueError, lambda: attn_residual(p, b, cw, ow, nvb=2, out_norm_eps=-1e-5), "neg out_norm_eps")
-    _assert_raises(ValueError, lambda: attn_residual(p, b, cw, ow, nvb=2, aux_out=p), "aux_out aliases prefix")
     print("[PASS] attn_residual (delta, nvb=0, NB=0, out_norm_w=None, out_norm_eps, block_write_idx, aux_out)")
 
 
@@ -377,18 +376,9 @@ def test_rmsnorm_h64_and_strided_3d() -> None:
     got_bc = rmsnorm(bcast_x, qw, eps=1e-5)
     _assert_close(got_bc, rmsnorm_ref(bcast_x, qw, eps=1e-5), atol=1.5e-2, rtol=1.5e-2, label="3d bcast x")
 
-    # 4. Fail-fast contracts for 3D strided & overlap detection
+    # 4. Fail-fast contracts for 3D strided layouts
     qkv_f = torch.randn((8, 16 * 64), dtype=torch.bfloat16, device=dev)
-    q_ov1 = qkv_f[:, : 8 * 64].view(8, 8, 64)
-    q_ov2 = qkv_f[:, 4 * 64 : 12 * 64].view(8, 8, 64)
-    _assert_raises(ValueError, lambda: rmsnorm(q_ov1, qw, out=q_ov2), "3d partial col overlap")
-
     q_full = qkv_f[:, : 12 * 64].view(8, 12, 64)
-    _assert_raises(ValueError, lambda: rmsnorm(q_full[:-1], qw, out=q_full[1:]), "3d shifted token overlap")
-
-    sq_buf = torch.randn((6, 6, 64), dtype=torch.bfloat16, device=dev)
-    _assert_raises(ValueError, lambda: rmsnorm(sq_buf, qw, out=sq_buf.transpose(0, 1)), "3d transposed alias")
-
     bcast_o3 = torch.empty((1, 12, 64), dtype=torch.bfloat16, device=dev).expand(8, 12, 64)
     _assert_raises(ValueError, lambda: rmsnorm(q_full, qw, out=bcast_o3), "3d self-overlapping out")
 
@@ -461,8 +451,6 @@ def test_fused_q_kv_rmsnorm() -> None:
     kv4 = torch.randn((4, 128), dtype=torch.bfloat16, device=dev)
     w128 = torch.ones((128,), dtype=torch.bfloat16, device=dev)
     _assert_raises(ValueError, lambda: fused_q_kv_rmsnorm(q4, kv4[:3], w128, w128), "T mismatch")
-    _assert_raises(ValueError, lambda: fused_q_kv_rmsnorm(q4, kv4, w128, w128, out_q=kv4), "out_q aliases kv")
-    _assert_raises(ValueError, lambda: fused_q_kv_rmsnorm(q4, kv4, w128, w128, out_q=q4, out_kv=q4), "out_q aliases out_kv")
     print("[PASS] fused_q_kv_rmsnorm (K3 split in-place/out-of-place + v8/v4/dynamic + fail-fast)")
 
 

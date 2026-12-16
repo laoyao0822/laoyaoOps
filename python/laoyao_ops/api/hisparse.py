@@ -13,13 +13,13 @@ All APIs enforce strict Fail-Fast contract validation, zero silent fallback, zer
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_typed_workspace
+from laoyao_ops._core.workspace import get_dummy_tensor
 
 __all__ = [
     "hisparse_gather_compact",
@@ -34,36 +34,22 @@ _MAX_HOT_SIZE: int = 32768            # int16 slot index limit
 _MAX_POSITIONS: int = (1 << 28) - 1   # disjoint from s_hash_vals tag bits 28..30
 
 _EMPTY_KEY: StaticKey = canonicalize_key()
+_FN_CACHE: dict[tuple[str, int], Any] = register_kernel_cache({})
+
+
+def _get_fn(op: str, device_index: int) -> Any:
+    cache_key = (op, device_index)
+    fn = _FN_CACHE.get(cache_key)
+    if fn is None:
+        fn = require_aot_kernel(op, _EMPTY_KEY, device_index=device_index)
+        _FN_CACHE[cache_key] = fn
+    return fn
 
 
 def _check_int(op: str, name: str, val: object, lo: int, hi: int) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val < lo or val > hi:
         raise ValueError(f"{op}: {name} must be an int in [{lo}, {hi}], got {val!r}")
     return val
-
-
-def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
-    start = t.data_ptr()
-    max_off = sum((sz - 1) * st for sz, st in zip(t.shape, t.stride()))
-    return start, start + (max_off + 1) * t.element_size()
-
-
-def _check_non_overlapping(
-    op: str, outputs: Sequence[torch.Tensor], inputs: Sequence[torch.Tensor]
-) -> None:
-    out_spans = [_tensor_byte_span(o) if o.numel() > 0 else None for o in outputs]
-    inp_spans = [_tensor_byte_span(x) if x.numel() > 0 else None for x in inputs]
-    for i, si in enumerate(out_spans):
-        if si is None:
-            continue
-        a0, a1 = si
-        for j in range(i + 1, len(out_spans)):
-            sj = out_spans[j]
-            if sj is not None and a0 < sj[1] and sj[0] < a1:
-                raise ValueError(f"{op}: output tensors must not overlap each other")
-        for sx in inp_spans:
-            if sx is not None and a0 < sx[1] and sx[0] < a1:
-                raise ValueError(f"{op}: output tensor must not alias input tensor")
 
 
 def _check_cuda_2d_i32(
@@ -124,14 +110,12 @@ def _prepare_out_2d_i32(
     dev: torch.device,
     rows: int,
     cols: int,
-    outputs: list[torch.Tensor],
 ) -> torch.Tensor:
     if buf is None:
         return torch.empty((rows, cols), dtype=torch.int32, device=dev)
     t = _check_cuda_2d_i32(op, name, buf, dev, rows=rows, cols=cols)
     if rows > 1 and t.stride(0) < cols:
         raise ValueError(f"{op}: {name} rows must not overlap")
-    outputs.append(t)
     return t
 
 
@@ -141,13 +125,10 @@ def _prepare_out_1d_i32(
     buf: Optional[torch.Tensor],
     dev: torch.device,
     length: int,
-    outputs: list[torch.Tensor],
 ) -> torch.Tensor:
     if buf is None:
         return torch.empty((length,), dtype=torch.int32, device=dev)
-    t = _check_cuda_1d_contig(op, name, buf, dev, torch.int32, length=length)
-    outputs.append(t)
-    return t
+    return _check_cuda_1d_contig(op, name, buf, dev, torch.int32, length=length)
 
 
 def _as_u8_host_2d(op: str, host_cache: object) -> tuple[torch.Tensor, int, int]:
@@ -260,15 +241,6 @@ def hisparse_resolve_residency(
     if (tail_min_page is None) != (tail_gpu_blocks is None):
         raise ValueError(f"{op}: tail_min_page and tail_gpu_blocks must be provided together")
 
-    inputs: list[torch.Tensor] = [logical_topk, req_slots, host_block_table, hot_block_table]
-    dummy_1d: Optional[torch.Tensor] = None
-
-    def _get_dummy_1d() -> torch.Tensor:
-        nonlocal dummy_1d
-        if dummy_1d is None:
-            dummy_1d = get_typed_workspace("hisparse_dummy_i32_1d", 1, torch.int32, dev)
-        return dummy_1d
-
     if tail_min_page is not None and tail_gpu_blocks is not None:
         tail_min_arg = _check_cuda_1d_contig(
             op, "tail_min_page", tail_min_page, dev, torch.int32, length=max_reqs
@@ -277,39 +249,35 @@ def hisparse_resolve_residency(
             op, "tail_gpu_blocks", tail_gpu_blocks, dev, rows=max_reqs, min_cols=1
         )
         has_tail = 1
-        inputs.extend((tail_min_arg, tail_blk_arg))
     else:
-        d1 = _get_dummy_1d()
-        tail_min_arg, tail_blk_arg, has_tail = d1, d1.view(1, 1), 0
+        tail_min_arg = get_dummy_tensor(dev, torch.int32)
+        tail_blk_arg = get_dummy_tensor(dev, torch.int32, (1, 1))
+        has_tail = 0
 
     if resident_block_table is not None:
         res_bt_arg = _check_cuda_2d_i32(
             op, "resident_block_table", resident_block_table, dev, rows=max_reqs
         )
         has_resident = 1
-        inputs.append(res_bt_arg)
     else:
-        res_bt_arg, has_resident = _get_dummy_1d().view(1, 1), 0
+        res_bt_arg, has_resident = get_dummy_tensor(dev, torch.int32, (1, 1)), 0
 
     if valid_tokens is not None:
         vt_arg = _check_cuda_1d_contig(op, "valid_tokens", valid_tokens, dev, torch.int32, length=1)
         has_vt = 1
-        inputs.append(vt_arg)
     else:
-        vt_arg, has_vt = _get_dummy_1d(), 0
+        vt_arg, has_vt = get_dummy_tensor(dev, torch.int32), 0
 
     if max_union_rows is None:
         eff_max_union = min(max(1, num_tokens * top_k), hot_size)
     else:
         eff_max_union = _check_int(op, "max_union_rows", max_union_rows, 1, hot_size)
 
-    outputs: list[torch.Tensor] = [device_global_indices, lru_slots]
-
-    out_phys_buf = _prepare_out_2d_i32(op, "out_physical_topk", out_physical_topk, dev, num_tokens, top_k, outputs)
-    out_vc_buf = _prepare_out_1d_i32(op, "out_valid_counts", out_valid_counts, dev, num_tokens, outputs)
-    out_mh_buf = _prepare_out_2d_i32(op, "out_miss_host_rows", out_miss_host_rows, dev, num_tokens, top_k, outputs)
-    out_mg_buf = _prepare_out_2d_i32(op, "out_miss_gpu_rows", out_miss_gpu_rows, dev, num_tokens, top_k, outputs)
-    out_mc_buf = _prepare_out_1d_i32(op, "out_miss_counts", out_miss_counts, dev, num_tokens, outputs)
+    out_phys_buf = _prepare_out_2d_i32(op, "out_physical_topk", out_physical_topk, dev, num_tokens, top_k)
+    out_vc_buf = _prepare_out_1d_i32(op, "out_valid_counts", out_valid_counts, dev, num_tokens)
+    out_mh_buf = _prepare_out_2d_i32(op, "out_miss_host_rows", out_miss_host_rows, dev, num_tokens, top_k)
+    out_mg_buf = _prepare_out_2d_i32(op, "out_miss_gpu_rows", out_miss_gpu_rows, dev, num_tokens, top_k)
+    out_mc_buf = _prepare_out_1d_i32(op, "out_miss_counts", out_miss_counts, dev, num_tokens)
 
     if out_stats is not None:
         if (
@@ -326,14 +294,11 @@ def hisparse_resolve_residency(
             )
         stats_arg = out_stats.view(torch.int64) if out_stats.dtype == torch.uint64 else out_stats
         has_stats = 1
-        outputs.append(out_stats)
     else:
-        stats_arg = get_typed_workspace("hisparse_dummy_i64_stats", 2, torch.int64, dev)
+        stats_arg = get_dummy_tensor(dev, torch.int64, (2,))
         has_stats = 0
 
-    _check_non_overlapping(op, outputs, inputs)
-
-    fn = require_aot_kernel(op, _EMPTY_KEY, device_index=dev.index)
+    fn = _get_fn(op, dev.index)
     if num_tokens == 0:
         return out_phys_buf, out_vc_buf, out_mh_buf, out_mg_buf, out_mc_buf
 
@@ -422,7 +387,7 @@ def hisparse_gather_compact(
         op, "miss_counts", miss_counts, dev, torch.int32, length=num_rows
     )
 
-    fn = require_aot_kernel(op, _EMPTY_KEY, device_index=dev.index)
+    fn = _get_fn(op, dev.index)
     fn(host_u8, gpu_u8, miss_host_rows, miss_gpu_rows, miss_counts, bs, eff_stride)
 
 
@@ -522,7 +487,7 @@ def hisparse_gather_plan(
         )
     mask_arg = miss_mask.view(torch.uint8) if miss_mask.dtype == torch.bool else miss_mask
 
-    fn = require_aot_kernel(op, _EMPTY_KEY, device_index=dev.index)
+    fn = _get_fn(op, dev.index)
     fn(host_u8, gpu_u8, mask_arg, host_rows, dst_rows, eff_bs, eff_stride)
 
 
@@ -552,10 +517,10 @@ def hisparse_invalidate_written_slots(
         )
         has_vw = 1
     else:
-        vw_arg = get_typed_workspace("hisparse_dummy_valid_written", 1, torch.int32, dev)
+        vw_arg = get_dummy_tensor(dev, torch.int32)
         has_vw = 0
 
-    fn = require_aot_kernel(op, _EMPTY_KEY, device_index=dev.index)
+    fn = _get_fn(op, dev.index)
     if dgi_ptrs.size(0) == 0 or written_host_slots.size(0) == 0 or numel == 0:
         return
 

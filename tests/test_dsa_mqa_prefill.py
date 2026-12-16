@@ -566,14 +566,6 @@ def test_fail_fast_contracts() -> None:
         ),
         "unsupported out_dtype fp16",
     )
-    _assert_raises(
-        ValueError,
-        lambda: dsa_indexer_mqa_logits_prefill(
-            q4, k4, k4_sf, w4, ks, ke, q_scales=q4_sf, kv_format=KVCacheFormat.MXFP4,
-            out=w4,  # aliases input weights!
-        ),
-        "out aliases weights",
-    )
     print("[PASS] test_fail_fast_contracts")
 
 

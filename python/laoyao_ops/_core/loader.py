@@ -27,6 +27,14 @@ class LoadedArchBundle:
 
 
 _BUNDLE_CACHE: dict[str, Optional[LoadedArchBundle]] = {}
+_KERNEL_CACHE: dict[tuple[str, StaticKey, Optional[int]], Any] = {}
+_EXTRA_CACHES: list[dict[Any, Any]] = []
+
+
+def register_kernel_cache(cache: dict[Any, Any]) -> dict[Any, Any]:
+    """Register a module-local AOT kernel cache so `clear_loader_cache()` clears it."""
+    _EXTRA_CACHES.append(cache)
+    return cache
 
 
 def _compiled_root() -> Path:
@@ -81,6 +89,10 @@ def require_aot_kernel(
     device_index: Optional[int] = None,
 ) -> Any:
     """Resolve a precompiled AOT TVM-FFI kernel or fail fast with a clear RuntimeError."""
+    cache_key = (op_name, static_key, device_index)
+    fn = _KERNEL_CACHE.get(cache_key)
+    if fn is not None:
+        return fn
     tag = get_arch_tag(device_index)
     bundle = load_arch_bundle(tag)
     mkey = key_to_manifest_str(op_name, static_key)
@@ -97,6 +109,7 @@ def require_aot_kernel(
             f"AOT kernel {mkey!r} is not compiled in {bundle.lib_path} (arch={tag}). "
             f"Available kernels: {avail}"
         )
+    _KERNEL_CACHE[cache_key] = fn
     return fn
 
 
@@ -125,3 +138,6 @@ def aot_status(device_index: Optional[int] = None) -> dict[str, Any]:
 
 def clear_loader_cache() -> None:
     _BUNDLE_CACHE.clear()
+    _KERNEL_CACHE.clear()
+    for cache in _EXTRA_CACHES:
+        cache.clear()

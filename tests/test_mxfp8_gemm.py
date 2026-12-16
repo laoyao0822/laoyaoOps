@@ -500,14 +500,6 @@ def test_fail_fast_contracts() -> None:
         ),
         "N % 16 != 0",
     )
-    res_buf = torch.randn((16, 80), dtype=torch.bfloat16, device=dev)
-    _assert_raises(
-        ValueError,
-        lambda: mxfp8_gemm(
-            a_q, a_sf, b_q, b_sf, residual=res_buf[:, :64], out=res_buf[:, 4:68]
-        ),
-        "shifted out/residual overlap",
-    )
 
     prev = os.environ.get("LAOYAO_OPS_COMPILED_DIR")
     os.environ["LAOYAO_OPS_COMPILED_DIR"] = "/nonexistent/laoyao_ops_compiled"

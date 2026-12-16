@@ -867,11 +867,6 @@ def test_fail_fast_contracts() -> None:
     with pytest.raises(ValueError):
         top_k_top_p_mask_logits(x, temperatures=t.bfloat16())  # bf16 temperatures
 
-    # Partial overlap between out and logits (same storage, shifted offset) -> fail fast!
-    big = torch.randn((5, 64), dtype=torch.bfloat16, device=dev)
-    with pytest.raises(ValueError):
-        top_k_top_p_mask_logits(big[:4], top_k=k, out=big[1:5])
-
     # dspark_rejection_sample rejects top_k/top_p in greedy & probs modes
     d_ids = torch.zeros((4, 3), dtype=torch.int32, device=dev)
     t_ids = torch.zeros((4, 4), dtype=torch.int32, device=dev)

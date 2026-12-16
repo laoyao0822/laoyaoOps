@@ -613,24 +613,6 @@ def test_fail_fast_contracts() -> None:
             torch.randn((8, 2, 48), dtype=torch.bfloat16, device=dev),
             torch.ones((48,), dtype=torch.bfloat16, device=dev),
         )
-    with pytest.raises(ValueError, match="overlap"):
-        buf = torch.randn((16, 4, 128), dtype=torch.bfloat16, device=dev)
-        fused_rmsnorm_gated_mxfp8_quant(
-            buf,
-            g,
-            w,
-            swizzled=False,
-            out_q=buf[:8].view(torch.uint8).view(16, 4, 128).view(torch.float8_e4m3fn),
-        )
-    with pytest.raises(ValueError, match="overlap"):
-        buf = torch.randn((16, 512), dtype=torch.bfloat16, device=dev)
-        fused_rmsnorm_gated_mxfp8_quant(
-            buf,
-            torch.randn_like(buf),
-            w,
-            swizzled=False,
-            out_q=buf[:8, :].view(torch.uint8).view(16, 512).view(torch.float8_e4m3fn),
-        )
 
     # mla_output_gate_mxfp8_quant contracts
     xm = torch.randn((16, 256), dtype=torch.bfloat16, device=dev)
@@ -644,10 +626,6 @@ def test_fail_fast_contracts() -> None:
     with pytest.raises(ValueError, match="16-byte aligned"):
         unaligned = torch.randn((16, 264), dtype=torch.bfloat16, device=dev)[:, 1:257]
         mla_output_gate_mxfp8_quant(unaligned, gm)
-    with pytest.raises(ValueError, match="overlap"):
-        mla_output_gate_mxfp8_quant(
-            xm, gm, swizzled=False, out_q=xm[:8, :].view(torch.uint8).view(16, 256).view(torch.float8_e4m3fn)
-        )
 
 
 # ---------------------------------------------------------------------------

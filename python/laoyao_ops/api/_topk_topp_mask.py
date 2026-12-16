@@ -2,39 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_typed_workspace, get_workspace
+from laoyao_ops._core.workspace import get_dummy_tensor, get_workspace
 from laoyao_ops.kernels.sm100.basic.topk_topp_mask import topk_topp_mask_workspace_bytes
 
 _INT32_MAX = (1 << 31) - 1
 _KEY_BF16: StaticKey = canonicalize_key(dtype="bf16")
 _KEY_FP32: StaticKey = canonicalize_key(dtype="fp32")
-
-
-def _dummy(dtype: torch.dtype, shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
-    numel = 1
-    for dim in shape:
-        numel *= dim
-    return get_typed_workspace(f"topk_mask_dummy_{dtype}", numel, dtype, device).view(shape)
-
-
-def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
-    start = t.data_ptr()
-    max_off = sum((sz - 1) * st for sz, st in zip(t.shape, t.stride()))
-    return start, start + (max_off + 1) * t.element_size()
-
-
-def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a.numel() == 0 or b.numel() == 0:
-        return False
-    a_start, a_end = _tensor_byte_span(a)
-    b_start, b_end = _tensor_byte_span(b)
-    return a_start < b_end and b_start < a_end
+_FN_CACHE: dict[tuple[StaticKey, int], Any] = register_kernel_cache({})
 
 
 def _same_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -109,28 +89,24 @@ def top_k_top_p_mask_logits(
         raise ValueError(f"{op}: supports at most {_INT32_MAX} total rows, got B*S={n}")
 
     dev = logits.device
-    param_inps: list[torch.Tensor] = []
 
     if top_k is not None:
         _validate_1d_param(op, "top_k", top_k, b, torch.int32, dev)
         top_k_arg, has_top_k = top_k, 1
-        param_inps.append(top_k)
     else:
-        top_k_arg, has_top_k = _dummy(torch.int32, (1,), dev), 0
+        top_k_arg, has_top_k = get_dummy_tensor(dev, torch.int32), 0
 
     if top_p is not None:
         _validate_1d_param(op, "top_p", top_p, b, torch.float32, dev)
         top_p_arg, has_top_p = top_p, 1
-        param_inps.append(top_p)
     else:
-        top_p_arg, has_top_p = _dummy(torch.float32, (1,), dev), 0
+        top_p_arg, has_top_p = get_dummy_tensor(dev, torch.float32), 0
 
     if temperatures is not None:
         _validate_1d_param(op, "temperatures", temperatures, b, torch.float32, dev)
         temp_arg, has_temp = temperatures, 1
-        param_inps.append(temperatures)
     else:
-        temp_arg, has_temp = _dummy(torch.float32, (1,), dev), 0
+        temp_arg, has_temp = get_dummy_tensor(dev, torch.float32), 0
 
     if out is None:
         out_buf = torch.empty(logits.shape, dtype=logits.dtype, device=dev)
@@ -150,18 +126,14 @@ def top_k_top_p_mask_logits(
             )
         if any(st <= 0 for sz, st in zip(out.shape, out.stride()) if sz > 1):
             raise ValueError(f"{op}: out must have positive strides on all non-singleton dimensions")
-        if _same_layout(out, logits):
-            in_place = True
-        elif _buffers_overlap(out, logits):
-            raise ValueError(f"{op}: out must either identically alias logits or not overlap it")
-        else:
-            in_place = False
-        for inp in param_inps:
-            if _buffers_overlap(out, inp):
-                raise ValueError(f"{op}: out must not overlap top_k, top_p, or temperatures")
+        in_place = _same_layout(out, logits)
         out_buf = out
 
-    aot_fn = require_aot_kernel(op, key, device_index=dev.index)
+    fn_key = (key, dev.index)
+    aot_fn = _FN_CACHE.get(fn_key)
+    if aot_fn is None:
+        aot_fn = require_aot_kernel(op, key, device_index=dev.index)
+        _FN_CACHE[fn_key] = aot_fn
     if n == 0:
         return out_buf
 
@@ -169,7 +141,7 @@ def top_k_top_p_mask_logits(
     ws = (
         get_workspace("topk_topp_mask_logits", ws_bytes, dev)
         if ws_bytes > 0
-        else _dummy(torch.uint8, (1,), dev)
+        else get_dummy_tensor(dev, torch.uint8)
     )
     aot_fn(
         logits,

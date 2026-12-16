@@ -549,18 +549,9 @@ def test_fail_fast_contracts() -> None:
             base,
         )
 
-    # Partial overlap between out_draft_logits and base_logits
-    big = torch.randn((b + 1, v), dtype=torch.bfloat16, device=dev)
-    with pytest.raises(ValueError):
-        dspark_markov_sample_step(prev, w1, w2, big[:b], out_draft_logits=big[1:])
-
     # Overlapping rows in out_draft_logits (broadcast)
     with pytest.raises(ValueError):
         dspark_markov_sample_step(prev, w1, w2, base, out_draft_logits=base[:1].expand(b, v))
-
-    # out_token_ids overlapping prev_token_ids
-    with pytest.raises(ValueError):
-        dspark_markov_sample_step(prev, w1, w2, base, out_token_ids=prev)
 
     # Wrong dtype for base_logits
     with pytest.raises(ValueError):

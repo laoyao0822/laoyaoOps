@@ -513,18 +513,6 @@ def test_fail_fast_contracts() -> None:
     with pytest.raises(ValueError, match="16-byte aligned"):
         osf_bad = torch.empty((pt * pg + 1,), dtype=torch.uint8, device=dev)[1:].view(pt, pg)
         mla_value_gate(lat, w, w_uv_transposed=True, out_mxfp8=True, swizzled=True, out_sf=osf_bad)
-    with pytest.raises(ValueError, match="overlap"):
-        mla_value_gate(
-            lat, w, w_uv_transposed=True, out_mxfp8=True, swizzled=False,
-            out_q=lat.view(torch.uint8).view(-1)[: t * h * v].view(t, h * v).view(torch.float8_e4m3fn),
-        )
-    with pytest.raises(ValueError, match="overlap"):
-        shared = torch.empty((t * h * v + pt * pg,), dtype=torch.uint8, device=dev)
-        mla_value_gate(
-            lat, w, w_uv_transposed=True, out_mxfp8=True, swizzled=True,
-            out_q=shared[: t * h * v].view(t, h * v).view(torch.float8_e4m3fn),
-            out_sf=shared[: pt * pg].view(pt, pg),
-        )
 
 
 # ---------------------------------------------------------------------------

@@ -16,15 +16,14 @@ zero silent fallback, zero `cutlass` runtime import, zero `.item()` calls, and
 
 from __future__ import annotations
 
-import math
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import torch
 
 from laoyao_ops._core.dtypes import KVCacheFormat
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_typed_workspace, get_workspace
+from laoyao_ops._core.workspace import get_dummy_tensor, get_workspace
 from laoyao_ops.kernels.sm100.mla_dsa.dense_mla import dense_mla_split_config
 from laoyao_ops.kernels.sm100.mla_dsa.sparse_mla_fp8_ds import sparse_mla_fp8_ds_split_config
 
@@ -50,6 +49,16 @@ _MERGE_KEYS: dict[torch.dtype, StaticKey] = {
 }
 
 _SM_COUNT_CACHE: dict[int, int] = {}
+_FN_CACHE: dict[tuple[str, StaticKey, Optional[int]], Any] = register_kernel_cache({})
+
+
+def _get_fn(op: str, key: StaticKey, dev_idx: Optional[int]) -> Any:
+    ck = (op, key, dev_idx)
+    fn = _FN_CACHE.get(ck)
+    if fn is None:
+        fn = require_aot_kernel(op, key, device_index=dev_idx)
+        _FN_CACHE[ck] = fn
+    return fn
 
 
 def _get_sm_count(dev: torch.device) -> int:
@@ -70,10 +79,13 @@ def _check_same_cuda(op: str, dev: torch.device, *tensors: torch.Tensor) -> None
 
 
 def _check_f32_scalar(op: str, name: str, val: object) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if type(val) is float:
+        f = val
+    elif isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{op}: {name} must be a finite float, got {val!r}")
-    f = float(val)
-    if not math.isfinite(f) or abs(f) > _FLT32_MAX:
+    else:
+        f = float(val)
+    if not (-_FLT32_MAX <= f <= _FLT32_MAX):
         raise ValueError(f"{op}: {name} must be a finite FP32 value, got {val!r}")
     return f
 
@@ -243,25 +255,20 @@ def sparse_mla_fwd_fp8_ds(
         lse_t = None
         has_lse = 0
 
-    fn = require_aot_kernel(op, _SPARSE_DS_KEY, device_index=dev.index)
+    fn = _get_fn(op, _SPARSE_DS_KEY, dev.index)
     if t_total == 0:
         return (out_t, lse_t) if return_lse else out_t
 
-    _check_align16(op, "q", q)
-    _check_align16(op, "kv_cache", kv_u8)
-    _check_align16(op, "out", out_t)
+    if ((q.data_ptr() | kv_u8.data_ptr() | out_t.data_ptr()) & 15) != 0:
+        raise ValueError(f"{op}: q, kv_cache, and out must be 16-byte aligned")
 
-    vc_arg = valid_counts if has_vc else get_typed_workspace("_mla_ds_dummy_i32", 1, torch.int32, dev)
-    lse_arg = (
-        lse_t
-        if has_lse
-        else get_typed_workspace("_mla_ds_dummy_f32", 1, torch.float32, dev).view(1, 1)
-    )
+    vc_arg = valid_counts if has_vc else get_dummy_tensor(dev, torch.int32, (1,))
+    lse_arg = lse_t if has_lse else get_dummy_tensor(dev, torch.float32, (1, 1))
     num_splits, ws_bytes = sparse_mla_fp8_ds_split_config(t_total, num_heads, k_topk, _get_sm_count(dev))
     ws = (
         get_workspace("sparse_mla_fp8_ds", ws_bytes, dev)
         if ws_bytes > 0
-        else get_typed_workspace("_mla_ds_dummy_u8", 1, torch.uint8, dev)
+        else get_dummy_tensor(dev, torch.uint8, (1,))
     )
 
     fn(
@@ -506,22 +513,16 @@ def dense_mla_fwd(
         lse_t = None
         has_lse = 0
 
-    fn = require_aot_kernel(op, static_key, device_index=dev.index)
+    fn = _get_fn(op, static_key, dev.index)
     if b_size == 0 or q_len == 0:
         return (out_t, lse_t) if return_lse else out_t
 
-    _check_align16(op, "q", q_arg)
-    _check_align16(op, "kv_cache", kv_arg)
-    _check_align16(op, "out", out_t)
+    if ((q_arg.data_ptr() | kv_arg.data_ptr() | out_t.data_ptr()) & 15) != 0:
+        raise ValueError(f"{op}: q, kv_cache, and out must be 16-byte aligned")
 
-    dummy_f32 = (
-        None
-        if (has_qs and has_ks and has_lse)
-        else get_typed_workspace("_mla_ds_dummy_f32", 1, torch.float32, dev)
-    )
-    qs_arg = q_scale if has_qs else dummy_f32
-    ks_arg = k_scale if has_ks else dummy_f32
-    lse_arg = lse_t if has_lse else dummy_f32.view(1, 1)
+    qs_arg = q_scale if has_qs else get_dummy_tensor(dev, torch.float32, (1,))
+    ks_arg = k_scale if has_ks else get_dummy_tensor(dev, torch.float32, (1,))
+    lse_arg = lse_t if has_lse else get_dummy_tensor(dev, torch.float32, (1, 1))
 
     num_splits, ws_bytes = dense_mla_split_config(
         b_size, q_len, num_heads, max_blocks, block_size, _get_sm_count(dev)
@@ -529,7 +530,7 @@ def dense_mla_fwd(
     ws = (
         get_workspace("dense_mla_fwd", ws_bytes, dev)
         if ws_bytes > 0
-        else get_typed_workspace("_mla_ds_dummy_u8", 1, torch.uint8, dev)
+        else get_dummy_tensor(dev, torch.uint8, (1,))
     )
 
     fn(
@@ -656,22 +657,22 @@ def merge_attn_states(
         lse_t = None
         has_lse = 0
 
-    fn = require_aot_kernel(op, static_key, device_index=dev.index)
+    fn = _get_fn(op, static_key, dev.index)
     if t_total == 0:
         return (out_t, lse_t) if return_lse else out_t
 
-    lse_arg = (
-        lse_t
-        if has_lse
-        else get_typed_workspace("_mla_ds_dummy_f32", 1, torch.float32, dev).view(1, 1)
-    )
+    lse_arg = lse_t if has_lse else get_dummy_tensor(dev, torch.float32, (1, 1))
 
-    for name, t in (("prefix_output", prefix_output), ("suffix_output", suffix_output), ("out", out_t)):
-        _check_align16(op, name, t)
-        if t_total > 1 and ((t.stride(0) * elem_bytes) & 15) != 0:
-            raise ValueError(f"{op}: {name}.stride(0) must be 16-byte aligned")
-        if num_heads > 1 and ((t.stride(1) * elem_bytes) & 15) != 0:
-            raise ValueError(f"{op}: {name}.stride(1) must be 16-byte aligned")
+    if ((prefix_output.data_ptr() | suffix_output.data_ptr() | out_t.data_ptr()) & 15) != 0:
+        raise ValueError(f"{op}: prefix_output, suffix_output, and out must be 16-byte aligned")
+    if t_total > 1 and (
+        ((prefix_output.stride(0) | suffix_output.stride(0) | out_t.stride(0)) * elem_bytes) & 15
+    ) != 0:
+        raise ValueError(f"{op}: stride(0) must be 16-byte aligned")
+    if num_heads > 1 and (
+        ((prefix_output.stride(1) | suffix_output.stride(1) | out_t.stride(1)) * elem_bytes) & 15
+    ) != 0:
+        raise ValueError(f"{op}: stride(1) must be 16-byte aligned")
 
     fn(prefix_output, prefix_lse, suffix_output, suffix_lse, out_t, lse_arg, has_lse)
     return (out_t, lse_t) if return_lse else out_t

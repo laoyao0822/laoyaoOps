@@ -142,13 +142,6 @@ def test_lamport_ag_mxfp8_fail_fast_contracts() -> None:
     with pytest.raises(ValueError, match="16-byte aligned"):
         lamport_all_gather_mxfp8(x_q, x_sf, buf, swizzled=True, out_sf=unaligned_sf)
 
-    big_q = torch.zeros((32, 128), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
-    with pytest.raises(ValueError, match="overlap"):
-        lamport_all_gather_mxfp8(big_q[:4], x_sf, buf, out_q=big_q)
-    big_sf = torch.zeros((128, 4), dtype=torch.uint8, device=dev)
-    with pytest.raises(ValueError, match="overlap"):
-        lamport_all_gather_mxfp8(x_q, big_sf[:4], buf, swizzled=True, out_sf=big_sf)
-
     # Bad dst_row_indices
     with pytest.raises(ValueError, match="CUDA tensor"):
         lamport_all_gather_mxfp8(x_q, x_sf, buf, dst_row_indices=torch.arange(32, dtype=torch.int32))
@@ -164,10 +157,6 @@ def test_lamport_ag_mxfp8_fail_fast_contracts() -> None:
         lamport_all_gather_mxfp8(
             x_q, x_sf, buf, dst_row_indices=torch.arange(16, dtype=torch.int32, device=dev)
         )
-    out_q_ov = torch.empty((32, 128), dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
-    idx_ov = out_q_ov.view(torch.int32).view(-1)[:32]
-    with pytest.raises(ValueError, match="overlap"):
-        lamport_all_gather_mxfp8(x_q, x_sf, buf, out_q=out_q_ov, dst_row_indices=idx_ov)
 
     # Tiny stage_bytes too small to hold 1 MXFP8 row per rank
     tiny_buf = _dummy_buf(dev, world_size=8, stage_bytes=256)

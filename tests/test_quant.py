@@ -248,12 +248,6 @@ def test_fail_fast_and_cuda_graph() -> None:
     _assert_raises(ValueError, lambda: ops.situ_and_mul_mxfp8_quant(gu, beta=True), "situ bool beta")  # type: ignore[arg-type]
     _assert_raises(ValueError, lambda: ops.silu_and_mul_mxfp8_quant(gu[:, :480]), "silu D%32!=0")
 
-    # Regression (P1-1): strided tensor span overlap beyond data_ptr + numel()*elem_size must be rejected
-    strided_buf = torch.randn((16, 256), dtype=torch.bfloat16, device=dev)
-    strided_in = strided_buf[:, :64]  # stride=(256,1), spans rows 0..15 (> 2048 B)
-    overlap_q = strided_buf[8:10, :].view(torch.float8_e4m3fn).view(16, 64)
-    _assert_raises(ValueError, lambda: ops.mxfp8_quant(strided_in, out_q=overlap_q), "strided overlap")
-
     # Regression (P1-3): 1-row slice with non-8-aligned stride(0) must succeed cleanly
     row1_mx = torch.randn((4, 36), dtype=torch.bfloat16, device=dev)[:1, :32]
     q1, s1 = ops.mxfp8_quant(row1_mx, swizzled=False)

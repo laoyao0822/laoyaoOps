@@ -342,20 +342,6 @@ def test_fail_fast_contracts() -> None:
     a_misaligned = torch.randn((4, 136), dtype=torch.bfloat16, device=dev)[:, 1:129]
     _assert_raises(ValueError, lambda: skinny_bf16_gemm(a_misaligned, b), "a misaligned ptr")
 
-    # Aliasing contracts: out overlapping a/b or shifted overlap with residual must fail fast
-    a_sq = torch.randn((4, 128), dtype=torch.bfloat16, device=dev)
-    b_sq = torch.randn((128, 128), dtype=torch.bfloat16, device=dev)
-    _assert_raises(ValueError, lambda: skinny_bf16_gemm(a_sq, b_sq, out=a_sq), "out aliases a")
-
-    res_buf = torch.randn((4, 136), dtype=torch.bfloat16, device=dev)
-    _assert_raises(
-        ValueError,
-        lambda: skinny_bf16_gemm(
-            a_sq, b_sq, residual=res_buf[:, :128], out=res_buf[:, 4:132]
-        ),
-        "shifted out/residual overlap",
-    )
-
     # Missing AOT bundle must fail fast with RuntimeError (zero silent fallback)
     prev = os.environ.get("LAOYAO_OPS_COMPILED_DIR")
     os.environ["LAOYAO_OPS_COMPILED_DIR"] = "/nonexistent/laoyao_ops_compiled"

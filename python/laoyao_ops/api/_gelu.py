@@ -6,17 +6,17 @@ fail-fast validation, zero silent fallback, and 100% CUDA Graph compatibility.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops.api.norm import _buffers_overlap, _same_layout, _strided_2d_overlap
 
 __all__ = ["gelu"]
 
 _GELU_BF16_KEY: StaticKey = canonicalize_key(dtype="bf16")
+_FN_CACHE: dict[int, Any] = register_kernel_cache({})
 
 
 def gelu(
@@ -62,10 +62,8 @@ def gelu(
         out_buf = out
 
     if x.is_contiguous() and out_buf.is_contiguous():
-        if _buffers_overlap(out_buf, x) and out_buf.data_ptr() != x.data_ptr():
-            raise ValueError("gelu: out may only alias x with identical layout (in-place)")
-        x_arg = x.view(-1)
-        out_arg = out_buf.view(-1)
+        x_arg = x if x.ndim == 1 else x.view(-1)
+        out_arg = out_buf if out_buf.ndim == 1 else out_buf.view(-1)
     elif x.ndim == 2:
         if x.stride(1) != 1 or x.stride(0) < 0:
             raise ValueError(
@@ -79,8 +77,6 @@ def gelu(
             raise ValueError(
                 f"gelu: out rows must not overlap (out.stride(0)={out_buf.stride(0)} < N={x.shape[1]})"
             )
-        if _strided_2d_overlap(out_buf, x) and not _same_layout(out_buf, x):
-            raise ValueError("gelu: out may only alias x with identical layout (in-place)")
         x_arg = x
         out_arg = out_buf
     else:
@@ -89,7 +85,11 @@ def gelu(
             f"(got x.ndim={x.ndim}, x.stride={x.stride()}, out.stride={out_buf.stride()})"
         )
 
-    aot_fn = require_aot_kernel("gelu", _GELU_BF16_KEY, device_index=dev.index)
+    dev_idx = dev.index
+    aot_fn = _FN_CACHE.get(dev_idx)
+    if aot_fn is None:
+        aot_fn = require_aot_kernel("gelu", _GELU_BF16_KEY, device_index=dev_idx)
+        _FN_CACHE[dev_idx] = aot_fn
     if x.numel() == 0:
         return out_buf
 

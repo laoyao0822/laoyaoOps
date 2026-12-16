@@ -514,15 +514,6 @@ def test_fail_fast_and_cuda_graph() -> None:
     _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p, b, cw, ow, nvb=2, swizzled=1), "int swizzled")  # type: ignore[arg-type]
     _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p, b, cw, ow, nvb=2, return_bf16=1), "int return_bf16")  # type: ignore[arg-type]
     _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p, b, cw, ow, nvb=2, phase="invalid"), "bad phase")
-    _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p, b, cw, ow, nvb=2, out_bf16=p), "out_bf16 aliases prefix")
-    _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p, b, cw, ow, nvb=2, aux_out=p), "aux_out aliases prefix")
-    _assert_raises(
-        ValueError,
-        lambda: attn_residual_mxfp8_quant(
-            p, b, cw, ow, nvb=2, out_q=p.view(torch.uint8)[:, :128].view(torch.float8_e4m3fn)
-        ),
-        "out_q aliases prefix",
-    )
     bad_s = torch.empty((8, 4), dtype=torch.uint8, device=dev)
     _assert_raises(ValueError, lambda: attn_residual_mxfp8_quant(p, b, cw, ow, nvb=2, swizzled=True, out_scale=bad_s), "bad swizzled scale shape")
 

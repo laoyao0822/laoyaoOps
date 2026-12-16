@@ -7,12 +7,11 @@ CUDA Graph compatibility.
 
 from __future__ import annotations
 
-import math
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 from laoyao_ops._core.workspace import get_typed_workspace, get_workspace
 from laoyao_ops.api.activation import silu_and_mul_mxfp8_quant, situ_and_mul_mxfp8_quant
@@ -89,32 +88,16 @@ _MOE_ACTIVATIONS: dict[str, StaticKey] = {
     "situ": canonicalize_key(activation="situ"),
     "silu": canonicalize_key(activation="silu"),
 }
+_FN_CACHE: dict[tuple[str, StaticKey, int], Any] = register_kernel_cache({})
 
 
-def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
-    start = t.data_ptr()
-    max_off = sum((sz - 1) * st for sz, st in zip(t.shape, t.stride()))
-    return start, start + (max_off + 1) * t.element_size()
-
-
-def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a.numel() == 0 or b.numel() == 0:
-        return False
-    a_start, a_end = _tensor_byte_span(a)
-    b_start, b_end = _tensor_byte_span(b)
-    return a_start < b_end and b_start < a_end
-
-
-def _check_non_overlapping(
-    op_name: str, outputs: list[torch.Tensor], inputs: list[torch.Tensor]
-) -> None:
-    for i, out_i in enumerate(outputs):
-        for j in range(i + 1, len(outputs)):
-            if _buffers_overlap(out_i, outputs[j]):
-                raise ValueError(f"{op_name}: output tensors must not overlap each other")
-        for inp in inputs:
-            if _buffers_overlap(out_i, inp):
-                raise ValueError(f"{op_name}: output tensor must not alias input tensor")
+def _get_fn(op_name: str, key: StaticKey, device_index: int) -> Any:
+    cache_key = (op_name, key, device_index)
+    fn = _FN_CACHE.get(cache_key)
+    if fn is None:
+        fn = require_aot_kernel(op_name, key, device_index=device_index)
+        _FN_CACHE[cache_key] = fn
+    return fn
 
 
 def _check_int(name: str, val: object, *, lo: Optional[int] = None, hi: Optional[int] = None) -> int:
@@ -131,7 +114,7 @@ def _check_f32_scalar(name: str, val: object, *, positive: bool = False) -> floa
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{name} must be a finite float, got {val!r}")
     f = float(val)
-    if not math.isfinite(f) or abs(f) > _FLT32_MAX:
+    if not (-_FLT32_MAX <= f <= _FLT32_MAX):
         raise ValueError(f"{name} must be a finite FP32 value, got {val!r}")
     if positive and f < _FLT32_MIN_POS:
         raise ValueError(f"{name} must be >= {_FLT32_MIN_POS} for FP32 stability, got {val!r}")
@@ -302,68 +285,64 @@ def moe_router_gemm(
                 f"moe_router_gemm: out must be CUDA float32 {(m, n)}, got {getattr(out, 'shape', type(out))}"
             )
         _check_row_major_2d("moe_router_gemm", "out", out, align_bytes=4, is_output=True)
-        inputs = [x, weight] if weight_bf16x2 is None else [x, weight, weight_bf16x2]
-        _check_non_overlapping("moe_router_gemm", [out], inputs)
 
+    dev_idx = x.device.index
     x_tma_ok = m <= 1 or x.stride(0) >= k
     w_tma_ok = n <= 1 or weight.stride(0) >= k
 
     if m == 0 or n == 0:
-        require_aot_kernel("moe_router_gemm", _ROUTER_GEMM_KEYS[weight.dtype], device_index=x.device.index)
+        _get_fn("moe_router_gemm", _ROUTER_GEMM_KEYS[weight.dtype], dev_idx)
         return out
     if k == 0:
-        require_aot_kernel("moe_router_gemm", _ROUTER_GEMM_KEYS[weight.dtype], device_index=x.device.index)
+        _get_fn("moe_router_gemm", _ROUTER_GEMM_KEYS[weight.dtype], dev_idx)
         out.zero_()
         return out
 
-    def _run_tcgen05(w_arg: torch.Tensor, mode: int) -> torch.Tensor:
-        dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
-        sm_count = _ROUTER_GEMM_SM_COUNTS.get(dev_idx)
-        if sm_count is None:
-            sm_count = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
-            _ROUTER_GEMM_SM_COUNTS[dev_idx] = sm_count
-        k_tiles = (k + 63) // 64
-
-        # Tight upper bound on [split_k, M, N] FP32 partials (0 when split_k == 1).
-        max_sk = min(56, k_tiles // 2) if k_tiles >= 4 else 1
-        if mode == 2:
-            min_base = ((n + 127) // 128) * (1 if m <= 128 else (m + 159) // 160)
-        elif m <= 64:
-            min_base = (n + 63) // 64
-        elif m <= 128:
-            min_base = ((n + 127) // 128) * 2
-        else:
-            min_base = min(
-                ((n + 127) // 128) * 2 * ((m + 159) // 160),
-                ((m + 255) // 256) * 2 * ((n + 255) // 256),
-            )
-
-        fn_tc = require_aot_kernel("moe_router_gemm", _ROUTER_GEMM_TCGEN05_KEY, device_index=dev_idx)
-        sk_upper = min(max_sk, sm_count // min_base) if (max_sk >= 2 and min_base * 2 <= sm_count) else 1
-        if sk_upper >= 2:
-            partials = get_typed_workspace(
-                "moe_router_gemm_partials", sk_upper * m * n, torch.float32, x.device
-            )
-            fn_tc(x, w_arg, out, partials, mode)
-        else:
-            fn_tc(x, w_arg, out, out, mode)
-        return out
-
     if x_tma_ok:
+        tc_w: Optional[torch.Tensor] = None
+        tc_mode = -1
         if weight.dtype == torch.bfloat16 and w_tma_ok:
             if m > 32:
-                require_aot_kernel("moe_router_gemm", _ROUTER_GEMM_TCGEN05_KEY, device_index=x.device.index)
+                _get_fn("moe_router_gemm", _ROUTER_GEMM_TCGEN05_KEY, dev_idx)
                 torch.mm(x, weight.t(), out_dtype=torch.float32, out=out)
                 return out
             if m > 16:
-                return _run_tcgen05(weight, 0)
-        if weight.dtype == torch.float32 and m > 16:
+                tc_w, tc_mode = weight, 0
+        elif weight.dtype == torch.float32 and m > 16:
             if weight_bf16x2 is not None:
-                return _run_tcgen05(weight_bf16x2, 1)
-            if w_tma_ok:
-                return _run_tcgen05(weight, 2)
+                tc_w, tc_mode = weight_bf16x2, 1
+            elif w_tma_ok:
+                tc_w, tc_mode = weight, 2
+        if tc_w is not None:
+            sm_count = _ROUTER_GEMM_SM_COUNTS.get(dev_idx)
+            if sm_count is None:
+                sm_count = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
+                _ROUTER_GEMM_SM_COUNTS[dev_idx] = sm_count
+            k_tiles = (k + 63) // 64
+            max_sk = min(56, k_tiles // 2) if k_tiles >= 4 else 1
+            if tc_mode == 2:
+                min_base = ((n + 127) // 128) * (1 if m <= 128 else (m + 159) // 160)
+            elif m <= 64:
+                min_base = (n + 63) // 64
+            elif m <= 128:
+                min_base = ((n + 127) // 128) * 2
+            else:
+                min_base = min(
+                    ((n + 127) // 128) * 2 * ((m + 159) // 160),
+                    ((m + 255) // 256) * 2 * ((n + 255) // 256),
+                )
+            fn_tc = _get_fn("moe_router_gemm", _ROUTER_GEMM_TCGEN05_KEY, dev_idx)
+            sk_upper = min(max_sk, sm_count // min_base) if (max_sk >= 2 and min_base * 2 <= sm_count) else 1
+            if sk_upper >= 2:
+                partials = get_typed_workspace(
+                    "moe_router_gemm_partials", sk_upper * m * n, torch.float32, x.device
+                )
+                fn_tc(x, tc_w, out, partials, tc_mode)
+            else:
+                fn_tc(x, tc_w, out, out, tc_mode)
+            return out
 
-    fn = require_aot_kernel("moe_router_gemm", _ROUTER_GEMM_KEYS[weight.dtype], device_index=x.device.index)
+    fn = _get_fn("moe_router_gemm", _ROUTER_GEMM_KEYS[weight.dtype], dev_idx)
     fn(x, weight, out)
     return out
 
@@ -473,13 +452,6 @@ def moe_topk_routing(
     ):
         raise ValueError(f"moe_topk_routing: out_ids must be contiguous CUDA int32 {(t, top_k)}")
 
-    inputs = [router_logits]
-    if bias is not None:
-        inputs.append(bias)
-    if is_padding is not None:
-        inputs.append(is_padding)
-    _check_non_overlapping("moe_topk_routing", [out_weights, out_ids], inputs)
-
     logits_align = 16 if router_logits.dtype == torch.float32 else 8
     use_k3_fast = (
         e == _K3_NUM_EXPERTS
@@ -498,36 +470,24 @@ def moe_topk_routing(
         if use_k3_fast
         else _ROUTING_GENERAL_KEYS[(router_logits.dtype, None if bias is None else bias.dtype, has_pad)]
     )
-    fn = require_aot_kernel("moe_topk_routing", key, device_index=dev.index)
+    fn = _get_fn("moe_topk_routing", key, dev.index)
 
     if t == 0:
         return out_weights, out_ids
 
     scoring_mode = _SCORING_MODES[scoring_func]
     renorm_i32 = 1 if renormalize else 0
-    call_args: list[object] = [router_logits]
-    if bias is not None:
-        call_args.append(bias)
     if has_pad:
-        assert is_padding is not None
         pad_u8 = is_padding if is_padding.dtype == torch.uint8 else is_padding.view(torch.uint8)
-        call_args.append(pad_u8)
-    call_args.extend(
-        (
-            out_weights,
-            out_ids,
-            top_k,
-            scoring_mode,
-            renorm_i32,
-            scale_f,
-            num_expert_group,
-            topk_group,
-        )
-    )
-    if has_pad:
-        assert is_padding is not None
-        call_args.append(is_padding.element_size())
-    fn(*call_args)
+        pad_elem_sz = is_padding.element_size()
+        if bias is not None:
+            fn(router_logits, bias, pad_u8, out_weights, out_ids, top_k, scoring_mode, renorm_i32, scale_f, num_expert_group, topk_group, pad_elem_sz)
+        else:
+            fn(router_logits, pad_u8, out_weights, out_ids, top_k, scoring_mode, renorm_i32, scale_f, num_expert_group, topk_group, pad_elem_sz)
+    elif bias is not None:
+        fn(router_logits, bias, out_weights, out_ids, top_k, scoring_mode, renorm_i32, scale_f, num_expert_group, topk_group)
+    else:
+        fn(router_logits, out_weights, out_ids, top_k, scoring_mode, renorm_i32, scale_f, num_expert_group, topk_group)
     return out_weights, out_ids
 
 
@@ -663,18 +623,12 @@ def moe_align_permute_mxfp8(
     ):
         raise ValueError("moe_align_permute_mxfp8: out_num_padded must be contiguous int32 (1,)")
 
-    _check_non_overlapping(
-        "moe_align_permute_mxfp8",
-        [out_x_fp8, out_x_sf, out_m_indices, out_expert_offsets, out_token_map, out_num_padded],
-        [x, topk_ids],
-    )
-
     ws = get_typed_workspace("moe_permute_ws", m_max + 2 * num_local_experts, torch.int32, dev)
     ws_src = ws[:m_max]
     ws_counts = ws[m_max : m_max + num_local_experts]
     ws_cursors = ws[m_max + num_local_experts : m_max + 2 * num_local_experts]
 
-    fn = require_aot_kernel("moe_align_permute_mxfp8", _PERMUTE_KEYS[swizzled], device_index=dev.index)
+    fn = _get_fn("moe_align_permute_mxfp8", _PERMUTE_KEYS[swizzled], dev.index)
     fn(
         x,
         topk_ids,
@@ -708,7 +662,6 @@ def _validate_combine_tail(
     residual: Optional[torch.Tensor],
     routed_scaling_factor: float,
     out: Optional[torch.Tensor],
-    extra_inputs: list[torch.Tensor],
 ) -> tuple[float, torch.Tensor]:
     if (
         not isinstance(topk_weights, torch.Tensor)
@@ -745,13 +698,6 @@ def _validate_combine_tail(
         ):
             raise ValueError(f"{op_name}: out must be CUDA bfloat16 {(t, h)}")
         _check_row_major_2d(op_name, "out", out, align_bytes=16, stride_div=8, is_output=True)
-        for inp in [topk_weights, *extra_inputs]:
-            if _buffers_overlap(out, inp):
-                raise ValueError(f"{op_name}: out must not alias input tensors")
-        if residual is not None and _buffers_overlap(out, residual):
-            exact_inplace = out.data_ptr() == residual.data_ptr() and out.stride() == residual.stride()
-            if not exact_inplace:
-                raise ValueError(f"{op_name}: partial overlap between out and residual is forbidden")
         out_t = out
     return scale_f, out_t
 
@@ -805,7 +751,6 @@ def moe_unpermute_combine(
             f"moe_unpermute_combine: direct mode requires expert_out rows ({m_slots}) >= T*K ({t * k})"
         )
 
-    extra_inputs: list[torch.Tensor] = [expert_2d]
     if token_map is not None:
         if (
             not isinstance(token_map, torch.Tensor)
@@ -816,7 +761,6 @@ def moe_unpermute_combine(
             or not token_map.is_contiguous()
         ):
             raise ValueError(f"moe_unpermute_combine: token_map must be contiguous CUDA int32 {(t, k)}")
-        extra_inputs.append(token_map)
 
     scale_f, out_t = _validate_combine_tail(
         "moe_unpermute_combine",
@@ -828,15 +772,14 @@ def moe_unpermute_combine(
         residual,
         routed_scaling_factor,
         out,
-        extra_inputs,
     )
 
     has_map = token_map is not None
     has_res = residual is not None
-    fn = require_aot_kernel(
+    fn = _get_fn(
         "moe_unpermute_combine",
         _COMBINE_KEYS[(has_map, has_res, topk_weights.dtype)],
-        device_index=dev.index,
+        dev.index,
     )
     if t == 0:
         return out_t
@@ -954,13 +897,19 @@ def mxfp4_grouped_gemm_prefill(
             or (m_total > 0 and (out.data_ptr() & 15) != 0)
         ):
             raise ValueError(f"mxfp4_grouped_gemm_prefill: out must be 16B-aligned contiguous bf16 {(m_total, n)}")
-        _check_non_overlapping("mxfp4_grouped_gemm_prefill", [out], [x_fp8, x_sf, w_fp4, w_sf, m_indices])
 
     bn = 256 if (n % 256) == 0 else 128
-    fn = require_aot_kernel("mxfp4_grouped_gemm_prefill", _PREFILL_GEMM_KEYS[bn], device_index=dev.index)
+    fn = _get_fn("mxfp4_grouped_gemm_prefill", _PREFILL_GEMM_KEYS[bn], dev.index)
     if m_total == 0:
         return out
-    fn(x_fp8.view(torch.uint8), x_sf.view(-1), w_fp4, w_sf.view(-1), m_indices, out)
+    fn(
+        x_fp8.view(torch.uint8),
+        x_sf if x_sf.ndim == 1 else x_sf.view(-1),
+        w_fp4,
+        w_sf if w_sf.ndim == 1 else w_sf.view(-1),
+        m_indices,
+        out,
+    )
     return out
 
 
@@ -1107,21 +1056,21 @@ def mxfp4_moe_prefill(
         residual,
         routed_scaling_factor,
         out,
-        [x, topk_ids, w13_q, w13_sf, w2_q, w2_sf],
     )
 
     if t == 0:
         # Fail fast if any required AOT symbol in the prefill chain is missing even at T == 0.
-        require_aot_kernel("moe_align_permute_mxfp8", _PERMUTE_KEYS[True], device_index=dev.index)
-        require_aot_kernel(
+        dev_idx = dev.index
+        _get_fn("moe_align_permute_mxfp8", _PERMUTE_KEYS[True], dev_idx)
+        _get_fn(
             "mxfp4_grouped_gemm_prefill",
             _PREFILL_GEMM_KEYS[256 if ((2 * inter) % 256) == 0 else 128],
-            device_index=dev.index,
+            dev_idx,
         )
-        require_aot_kernel(
+        _get_fn(
             "mxfp4_grouped_gemm_prefill",
             _PREFILL_GEMM_KEYS[256 if (h % 256) == 0 else 128],
-            device_index=dev.index,
+            dev_idx,
         )
         act_op = "situ_and_mul_mxfp8_quant" if activation == "situ" else "silu_and_mul_mxfp8_quant"
         act_key = (
@@ -1134,11 +1083,11 @@ def mxfp4_moe_prefill(
             if activation == "situ"
             else canonicalize_key(dtype="bf16", swizzled=True, has_valid_rows=True)
         )
-        require_aot_kernel(act_op, act_key, device_index=dev.index)
-        require_aot_kernel(
+        _get_fn(act_op, act_key, dev_idx)
+        _get_fn(
             "moe_unpermute_combine",
             _COMBINE_KEYS[(True, residual is not None, topk_weights.dtype)],
-            device_index=dev.index,
+            dev_idx,
         )
         return out_t
 
@@ -1314,9 +1263,6 @@ def mxfp4_moe_decode(
 
     out_t: Optional[torch.Tensor] = None
     if combine:
-        extra_inputs = [x, topk_ids, w13_q, w13_sf, w2_q, w2_sf]
-        if x_sf is not None:
-            extra_inputs.append(x_sf)
         _, out_t = _validate_combine_tail(
             "mxfp4_moe_decode",
             dev,
@@ -1327,10 +1273,9 @@ def mxfp4_moe_decode(
             residual,
             routed_scaling_factor,
             out,
-            extra_inputs,
         )
 
-    fn = require_aot_kernel("mxfp4_moe_decode", _MOE_ACTIVATIONS[activation], device_index=dev.index)
+    fn = _get_fn("mxfp4_moe_decode", _MOE_ACTIVATIONS[activation], dev.index)
 
     if t == 0:
         if combine:

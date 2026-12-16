@@ -419,15 +419,9 @@ def test_fail_fast_validation_and_zero_cutlass_import() -> None:
     with pytest.raises(ValueError, match="H_q % H_kv"):
         varlen_mha_fwd(q, torch.empty((32, 3, 128), dtype=torch.bfloat16, device=dev),
                        torch.empty((32, 3, 128), dtype=torch.bfloat16, device=dev), cu)
-    with pytest.raises(ValueError, match="overlap"):
-        varlen_mha_fwd(q, k, v, cu, out=q)
     with pytest.raises(ValueError, match="positive"):
         bad_out = torch.empty((1, 8, 128), dtype=torch.bfloat16, device=dev).expand(32, 8, 128)
         varlen_mha_fwd(q, k, v, cu, out=bad_out)
-    with pytest.raises(ValueError, match="self-overlapping"):
-        raw = torch.empty((32 * 8 * 128,), dtype=torch.bfloat16, device=dev)
-        bad_out2 = raw.as_strided((32, 8, 128), (64, 128, 1))
-        varlen_mha_fwd(q, k, v, cu, out=bad_out2)
     with pytest.raises(ValueError, match="8-element"):
         bad_q = torch.empty((32, 8, 130), dtype=torch.bfloat16, device=dev)[:, :, :128]
         varlen_mha_fwd(bad_q, k, v, cu)

@@ -764,11 +764,6 @@ def test_fail_fast_contracts() -> None:
         lambda: sparse_mla_fwd_fp8(q_f8, kv_f8, ptopk, sm_scale=float("nan")),
         "nan sm_scale",
     )
-    _assert_raises(
-        ValueError,
-        lambda: sparse_mla_fwd_bf16(q_b16, kv_b16, ptopk, out=q_b16[:, :, :512]),
-        "overlapping out/q",
-    )
     print("[PASS] test_fail_fast_contracts")
 
 

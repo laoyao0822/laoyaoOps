@@ -8,15 +8,16 @@ with strict Fail-Fast validation, zero silent fallback, and zero-copy
 from __future__ import annotations
 
 import math
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 
 _INT32_MAX = (1 << 31) - 1
 _FLT32_MAX = 3.4028234e38
+_FN_CACHE: dict[tuple[str, StaticKey, int], Any] = register_kernel_cache({})
 
 _MXFP8_KEYS: dict[tuple[torch.dtype, bool], StaticKey] = {
     (torch.bfloat16, False): canonicalize_key(in_dtype="bf16", swizzled=False),
@@ -45,18 +46,13 @@ _MXFP4_KEYS: dict[torch.dtype, StaticKey] = {
 }
 
 
-def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
-    start = t.data_ptr()
-    max_off = sum((sz - 1) * st for sz, st in zip(t.shape, t.stride()))
-    return start, start + (max_off + 1) * t.element_size()
-
-
-def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a.numel() == 0 or b.numel() == 0:
-        return False
-    a_start, a_end = _tensor_byte_span(a)
-    b_start, b_end = _tensor_byte_span(b)
-    return a_start < b_end and b_start < a_end
+def _get_fn(op_name: str, key: StaticKey, device_index: int) -> Any:
+    cache_key = (op_name, key, device_index)
+    fn = _FN_CACHE.get(cache_key)
+    if fn is None:
+        fn = require_aot_kernel(op_name, key, device_index=device_index)
+        _FN_CACHE[cache_key] = fn
+    return fn
 
 
 def mxfp8_swizzled_scale_shape(rows: int, k: int) -> tuple[int, int]:
@@ -188,7 +184,7 @@ def mxfp8_quant(
                     f"({padded_m}, {padded_g}) or ({expected_numel},) on {dev}"
                 )
             out_scale_buf = out_scale
-        out_scale_arg = out_scale_buf.view(-1)
+        out_scale_arg = out_scale_buf if out_scale_buf.ndim == 1 else out_scale_buf.view(-1)
     else:
         scale_shape = (*x.shape[:-1], num_groups)
         if out_scale is None:
@@ -207,10 +203,7 @@ def mxfp8_quant(
                     f"{scale_shape} on {dev}"
                 )
             out_scale_buf = out_scale
-        out_scale_arg = out_scale_buf.view(m, num_groups)
-
-    if _buffers_overlap(out_q_buf, x) or _buffers_overlap(out_scale_buf, x) or _buffers_overlap(out_q_buf, out_scale_buf):
-        raise ValueError("mxfp8_quant: out_q, out_scale, and x must not alias or overlap")
+        out_scale_arg = out_scale_buf if out_scale_buf.ndim == 2 else out_scale_buf.view(m, num_groups)
 
     if m > 0:
         if (out_q_buf.data_ptr() & 15) != 0:
@@ -218,11 +211,13 @@ def mxfp8_quant(
         if swizzled and (out_scale_buf.data_ptr() & 15) != 0:
             raise ValueError("mxfp8_quant (swizzled=True) requires 16-byte aligned out_scale")
 
-    aot_fn = require_aot_kernel("mxfp8_quant", _MXFP8_KEYS[(x.dtype, swizzled)], device_index=dev.index)
+    aot_fn = _get_fn("mxfp8_quant", _MXFP8_KEYS[(x.dtype, swizzled)], dev.index)
     if m == 0:
         return out_q_buf, out_scale_buf
 
-    out_q_u8 = out_q_buf.view(torch.uint8).view(m, k)
+    out_q_u8 = out_q_buf.view(torch.uint8)
+    if out_q_u8.ndim != 2:
+        out_q_u8 = out_q_u8.view(m, k)
     aot_fn(x_2d, out_q_u8, out_scale_arg)
     return out_q_buf, out_scale_buf
 
@@ -308,24 +303,23 @@ def fp8_quant(
             )
         out_scale_buf = out_scale
 
-    if _buffers_overlap(out_q_buf, x) or _buffers_overlap(out_scale_buf, x) or _buffers_overlap(out_q_buf, out_scale_buf):
-        raise ValueError("fp8_quant: out_q, out_scale, and x must not alias or overlap")
-
     if m > 0:
         if (out_q_buf.data_ptr() & 15) != 0:
             raise ValueError("fp8_quant requires 16-byte aligned out_q")
         if (out_scale_buf.data_ptr() & 3) != 0:
             raise ValueError("fp8_quant requires 4-byte aligned out_scale")
 
-    aot_fn = require_aot_kernel("fp8_quant", _FP8_KEYS[(x.dtype, mode)], device_index=dev.index)
+    aot_fn = _get_fn("fp8_quant", _FP8_KEYS[(x.dtype, mode)], dev.index)
     if m == 0:
         return out_q_buf, out_scale_buf
 
-    out_q_u8 = out_q_buf.view(torch.uint8).view(m, k)
-    out_scale_2d = out_scale_buf.view(m, num_groups)
+    out_q_u8 = out_q_buf.view(torch.uint8)
+    if out_q_u8.ndim != 2:
+        out_q_u8 = out_q_u8.view(m, k)
+    out_scale_2d = out_scale_buf if out_scale_buf.ndim == 2 else out_scale_buf.view(m, num_groups)
     ue8m0_flag = 1 if scale_ue8m0 else 0
     if mode == "group":
-        aot_fn(x_2d, out_q_u8, out_scale_2d, int(group_size), ue8m0_flag)  # type: ignore[arg-type]
+        aot_fn(x_2d, out_q_u8, out_scale_2d, group_size, ue8m0_flag)  # type: ignore[arg-type]
     else:
         aot_fn(x_2d, out_q_u8, out_scale_2d, ue8m0_flag)
     return out_q_buf, out_scale_buf
@@ -431,19 +425,16 @@ def fp8_static_quant(
             )
         out_buf = out
 
-    if _buffers_overlap(out_buf, x) or (scale_t is not None and _buffers_overlap(out_buf, scale_t)):
-        raise ValueError("fp8_static_quant: out must not alias or overlap x or scale")
-
     if m > 0 and (out_buf.data_ptr() & (vec - 1)) != 0:
         raise ValueError(f"fp8_static_quant requires {vec}-byte aligned out")
 
-    aot_fn = require_aot_kernel(
-        "fp8_static_quant", _FP8_STATIC_KEYS[(x.dtype, scale_mode)], device_index=dev.index
-    )
+    aot_fn = _get_fn("fp8_static_quant", _FP8_STATIC_KEYS[(x.dtype, scale_mode)], dev.index)
     if m == 0:
         return out_buf
 
-    out_q_u8 = out_buf.view(torch.uint8).view(m, k)
+    out_q_u8 = out_buf.view(torch.uint8)
+    if out_q_u8.ndim != 2:
+        out_q_u8 = out_q_u8.view(m, k)
     if scale_mode == "tensor":
         aot_fn(x_2d, scale_t, out_q_u8)
     else:
@@ -530,28 +521,22 @@ def mxfp4_quant(
             )
         out_scale_buf = out_scale
 
-    if (
-        _buffers_overlap(out_q_buf, x)
-        or _buffers_overlap(out_scale_buf, x)
-        or _buffers_overlap(out_q_buf, out_scale_buf)
-    ):
-        raise ValueError("mxfp4_quant: out_q, out_scale, and x must not alias or overlap")
-
     if m > 0:
         if (out_q_buf.data_ptr() & 15) != 0:
             raise ValueError("mxfp4_quant requires 16-byte aligned out_q")
         if pack_scale_int32 and (out_scale_buf.data_ptr() & 3) != 0:
             raise ValueError("mxfp4_quant (pack_scale_int32=True) requires 4-byte aligned out_scale")
 
-    aot_fn = require_aot_kernel("mxfp4_quant", _MXFP4_KEYS[x.dtype], device_index=dev.index)
+    aot_fn = _get_fn("mxfp4_quant", _MXFP4_KEYS[x.dtype], dev.index)
     if m == 0:
         return out_q_buf, out_scale_buf
 
-    out_q_2d = out_q_buf.view(m, k // 2)
-    out_scale_u8 = (
-        out_scale_buf.view(torch.uint8).view(m, num_groups)
-        if pack_scale_int32
-        else out_scale_buf.view(m, num_groups)
-    )
+    out_q_2d = out_q_buf if out_q_buf.ndim == 2 else out_q_buf.view(m, k // 2)
+    if pack_scale_int32:
+        out_scale_u8 = out_scale_buf.view(torch.uint8)
+        if out_scale_u8.ndim != 2:
+            out_scale_u8 = out_scale_u8.view(m, num_groups)
+    else:
+        out_scale_u8 = out_scale_buf if out_scale_buf.ndim == 2 else out_scale_buf.view(m, num_groups)
     aot_fn(x_2d, out_q_2d, out_scale_u8)
     return out_q_buf, out_scale_buf

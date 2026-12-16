@@ -8,12 +8,11 @@ zero `cutlass` runtime import, zero `.item()` calls, and 100% CUDA Graph compati
 
 from __future__ import annotations
 
-import math
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 from laoyao_ops._core.workspace import get_workspace
 from laoyao_ops.kernels.sm100.full_attn.paged_gqa import paged_gqa_launch_config
@@ -30,6 +29,16 @@ _PAGED_GQA_KEYS: dict[tuple[str, int], StaticKey] = {
 }
 _SM_COUNT_CACHE: dict[int, int] = {}
 _DUMMY_TENSORS: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_FN_CACHE: dict[tuple[StaticKey, Optional[int]], Any] = register_kernel_cache({})
+
+
+def _get_fn(static_key: StaticKey, dev_idx: Optional[int]) -> Any:
+    ck = (static_key, dev_idx)
+    fn = _FN_CACHE.get(ck)
+    if fn is None:
+        fn = require_aot_kernel("paged_gqa_fwd", static_key, device_index=dev_idx)
+        _FN_CACHE[ck] = fn
+    return fn
 
 
 def _get_dummies(dev: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -70,10 +79,13 @@ def _check_int_arg(op: str, name: str, val: object) -> int:
 
 
 def _check_f32_scalar(op: str, name: str, val: object) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if type(val) is float:
+        f = val
+    elif isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{op}: {name} must be a finite float, got {val!r}")
-    f = float(val)
-    if not math.isfinite(f) or abs(f) > _FLT32_MAX:
+    else:
+        f = float(val)
+    if not (-_FLT32_MAX <= f <= _FLT32_MAX):
         raise ValueError(f"{op}: {name} must be a finite FP32 value, got {val!r}")
     return f
 
@@ -427,14 +439,12 @@ def paged_gqa_fwd(
         else ()
     )
 
-    fn = require_aot_kernel(op, static_key, device_index=dev.index)
+    fn = _get_fn(static_key, dev.index)
     if b_size == 0 or t_total == 0:
         return (out_t, lse_t) if return_lse else out_t
 
-    _check_align16(op, "q", q)
-    _check_align16(op, "k_cache", k_view)
-    _check_align16(op, "v_cache", v_view)
-    _check_align16(op, "out", out_t)
+    if ((q.data_ptr() | k_view.data_ptr() | v_view.data_ptr() | out_t.data_ptr()) & 15) != 0:
+        raise ValueError(f"{op}: q, k_cache, v_cache, and out must be 16-byte aligned")
 
     cu_arg = cu_seqlens_q if is_varlen else d_i32
     lse_arg = lse_t if has_lse else d_f32_2d

@@ -437,8 +437,6 @@ def test_fail_fast_and_cuda_graph() -> None:
     _assert_raises(ValueError, lambda: rmsnorm_mxfp8_quant(x, w, swizzled=1), "int swizzled")  # type: ignore[arg-type]
     _assert_raises(ValueError, lambda: rmsnorm_mxfp8_quant(x, w, return_bf16=1), "int return_bf16")  # type: ignore[arg-type]
     _assert_raises(ValueError, lambda: fused_add_rmsnorm_mxfp8_quant(x, None, w), "fused_add residual=None")  # type: ignore[arg-type]
-    _assert_raises(ValueError, lambda: rmsnorm_mxfp8_quant(x, w, residual=r, out_bf16=r), "out_bf16 aliases residual")
-    _assert_raises(ValueError, lambda: rmsnorm_mxfp8_quant(x, w, out_q=x.view(torch.uint8)[:, :256].view(torch.float8_e4m3fn)), "out_q aliases x")
     _assert_raises(ValueError, lambda: rmsnorm_mxfp8_quant(x[:, 1:257] if False else x.t(), w), "transposed x")
     bcast = torch.empty((1, 256), dtype=torch.bfloat16, device=dev).expand(16, 256)
     _assert_raises(ValueError, lambda: rmsnorm_mxfp8_quant(x, w, out_bf16=bcast), "broadcast out_bf16")

@@ -302,18 +302,11 @@ def test_fail_fast_contracts() -> None:
     _assert_raises(ValueError, lambda: gelu(x, out=torch.empty_like(x, device="cpu")), "out cpu")
     _assert_raises(ValueError, lambda: gelu(x, out=torch.empty((32, 8), dtype=torch.bfloat16, device=dev).t()), "out col-major")
 
-    # Self-overlapping out & partial overlap out vs x
+    # Self-overlapping broadcast out
     bcast_o = torch.empty((1, 32), dtype=torch.bfloat16, device=dev).expand(8, 32)
     _assert_raises(ValueError, lambda: gelu(x, out=bcast_o), "self-overlapping broadcast out")
 
-    buf1d = torch.randn((48,), dtype=torch.bfloat16, device=dev)
-    _assert_raises(ValueError, lambda: gelu(buf1d[:32], out=buf1d[16:48]), "1D partial overlap")
-
-    buf2d = torch.randn((8, 64), dtype=torch.bfloat16, device=dev)
-    _assert_raises(ValueError, lambda: gelu(buf2d[:, :32], out=buf2d[:, 16:48]), "2D partial col overlap")
-    _assert_raises(ValueError, lambda: gelu(buf2d[:-1, :32], out=buf2d[1:, :32]), "2D shifted row overlap")
-
-    print("[PASS] fail-fast contracts (approximate, dtype, device, 0D, layout, overlap)")
+    print("[PASS] fail-fast contracts (approximate, dtype, device, 0D, layout)")
 
 
 def test_cuda_graph() -> None:

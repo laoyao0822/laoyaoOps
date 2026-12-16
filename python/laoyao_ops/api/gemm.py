@@ -10,13 +10,13 @@ Fail-Fast contract checks, zero `cutlass` runtime import, and CUDA Graph compati
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_typed_workspace
+from laoyao_ops._core.workspace import get_dummy_tensor, get_typed_workspace
 from laoyao_ops.kernels.sm100.basic.skinny_bf16_gemm import skinny_bf16_gemm_workspace_elems
 
 __all__ = ["skinny_bf16_gemm"]
@@ -24,6 +24,7 @@ __all__ = ["skinny_bf16_gemm"]
 _INT32_MAX = (1 << 31) - 1
 _SKINNY_GEMM_KEY: StaticKey = canonicalize_key(dtype="bf16")
 _SM_COUNT_CACHE: dict[int, int] = {}
+_FN_CACHE: dict[int, Any] = register_kernel_cache({})
 
 
 def _get_sm_count(dev: torch.device) -> int:
@@ -33,37 +34,6 @@ def _get_sm_count(dev: torch.device) -> int:
         sm = int(torch.cuda.get_device_properties(idx).multi_processor_count)
         _SM_COUNT_CACHE[idx] = sm
     return sm
-
-
-def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
-    start = t.data_ptr()
-    max_off = sum((sz - 1) * st for sz, st in zip(t.shape, t.stride()))
-    return start, start + (max_off + 1) * t.element_size()
-
-
-def _buffers_overlap_2d(x: torch.Tensor, y: torch.Tensor) -> bool:
-    if x.numel() == 0 or y.numel() == 0:
-        return False
-    x_start, x_end = _tensor_byte_span(x)
-    y_start, y_end = _tensor_byte_span(y)
-    if not (x_start < y_end and y_start < x_end):
-        return False
-    # Disjoint column slices of the same 2D row-strided buffer do not overlap.
-    if (
-        x.ndim == 2
-        and y.ndim == 2
-        and x.size(0) == y.size(0)
-        and x.stride(1) == 1
-        and y.stride(1) == 1
-        and x.element_size() == y.element_size()
-        and (x.size(0) <= 1 or x.stride(0) == y.stride(0))
-    ):
-        elem = x.element_size()
-        row_bytes = x.stride(0) * elem
-        diff = y_start - x_start
-        if x.size(0) <= 1 or abs(diff) < row_bytes:
-            return diff < x.size(1) * elem if diff >= 0 else (-diff) < y.size(1) * elem
-    return True
 
 
 def _as_2d_bf16(
@@ -80,7 +50,7 @@ def _as_2d_bf16(
         raise ValueError(f"skinny_bf16_gemm: {name} must be a CUDA bfloat16 tensor")
     if device is not None and t.device != device:
         raise ValueError(f"skinny_bf16_gemm: {name} must be on {device}, got {t.device}")
-    if expected_shape is not None and tuple(t.shape) != expected_shape:
+    if expected_shape is not None and t.shape != expected_shape:
         raise ValueError(
             f"skinny_bf16_gemm: {name} must have shape {expected_shape}, got {tuple(t.shape)}"
         )
@@ -177,29 +147,20 @@ def skinny_bf16_gemm(
 
     if out is None:
         out = torch.empty(out_shape, dtype=torch.bfloat16, device=dev)
-        out_2d = out.unsqueeze(0) if out.ndim == 1 else out.view(m, n)
+        out_2d = out if out.ndim == 2 else (out.unsqueeze(0) if out.ndim == 1 else out.view(m, n))
     else:
         out_2d = _as_2d_bf16(
             "out", out, expected_shape=out_shape, device=dev, min_row_stride=n
         )
-        if m > 0:
-            if _buffers_overlap_2d(out_2d, a_2d) or _buffers_overlap_2d(out_2d, b):
-                raise ValueError("skinny_bf16_gemm: out must not overlap a or b")
-            if res_2d is not None and _buffers_overlap_2d(out_2d, res_2d):
-                exact_alias = (
-                    out_2d.data_ptr() == res_2d.data_ptr()
-                    and out_2d.stride(1) == res_2d.stride(1)
-                    and (m <= 1 or out_2d.stride(0) == res_2d.stride(0))
-                )
-                if not exact_alias:
-                    raise ValueError(
-                        "skinny_bf16_gemm: out may alias residual only with identical layout"
-                    )
 
     if m == 0:
         return out
 
-    fn = require_aot_kernel("skinny_bf16_gemm", _SKINNY_GEMM_KEY, device_index=dev.index)
+    dev_idx = dev.index
+    fn = _FN_CACHE.get(dev_idx)
+    if fn is None:
+        fn = require_aot_kernel("skinny_bf16_gemm", _SKINNY_GEMM_KEY, device_index=dev_idx)
+        _FN_CACHE[dev_idx] = fn
 
     # Pure geometric dispatch: for compute-bound dense M > 64 with BLAS-compatible row strides,
     # route to cuBLASLt (torch.mm / torch.addmm) which selects exact multi-CTA cluster multicast
@@ -217,7 +178,11 @@ def skinny_bf16_gemm(
         return out
 
     ws_elems = skinny_bf16_gemm_workspace_elems(m, n, k, _get_sm_count(dev))
-    workspace = get_typed_workspace("skinny_bf16_gemm_splitk", max(1, ws_elems), torch.float32, dev)
+    workspace = (
+        get_dummy_tensor(dev, torch.float32)
+        if ws_elems == 0
+        else get_typed_workspace("skinny_bf16_gemm_splitk", ws_elems, torch.float32, dev)
+    )
     res_arg = out_2d if res_2d is None else res_2d
     fn(a_2d, b, res_arg, out_2d, workspace, 0 if res_2d is None else 1)
     return out

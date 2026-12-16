@@ -7,18 +7,19 @@ validation, zero silent fallback, zero `cutlass` runtime import, and 100% CUDA G
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_typed_workspace, get_workspace
+from laoyao_ops._core.workspace import get_dummy_tensor, get_workspace
 from laoyao_ops.kernels.sm100.basic.dspark_markov import dspark_markov_workspace_bytes
 
 _INT32_MAX = (1 << 31) - 1
 _MARKOV_KEY: StaticKey = canonicalize_key(dtype="bf16")
 _SM_COUNT_CACHE: dict[int, int] = {}
+_FN_CACHE: dict[int, Any] = register_kernel_cache({})
 
 
 def _get_sm_count(dev: torch.device) -> int:
@@ -28,44 +29,6 @@ def _get_sm_count(dev: torch.device) -> int:
         sm = int(torch.cuda.get_device_properties(idx).multi_processor_count)
         _SM_COUNT_CACHE[idx] = sm
     return sm
-
-
-def _dummy(dtype: torch.dtype, shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
-    numel = 1
-    for dim in shape:
-        numel *= dim
-    return get_typed_workspace(f"dspark_markov_dummy_{dtype}", numel, dtype, device).view(shape)
-
-
-def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
-    start = t.data_ptr()
-    max_off = sum((sz - 1) * st for sz, st in zip(t.shape, t.stride()))
-    return start, start + (max_off + 1) * t.element_size()
-
-
-def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a.numel() == 0 or b.numel() == 0:
-        return False
-    a_start, a_end = _tensor_byte_span(a)
-    b_start, b_end = _tensor_byte_span(b)
-    if not (a_start < b_end and b_start < a_end):
-        return False
-    # Disjoint slices within the same 2D row-strided buffer (e.g. cache[:, step_a, :] vs cache[:, step_b, :]).
-    if (
-        a.ndim == 2
-        and b.ndim == 2
-        and a.size(0) == b.size(0)
-        and a.stride(1) == 1
-        and b.stride(1) == 1
-        and a.element_size() == b.element_size()
-        and (a.size(0) <= 1 or a.stride(0) == b.stride(0))
-    ):
-        elem = a.element_size()
-        row_bytes = a.stride(0) * elem
-        diff = b_start - a_start
-        if a.size(0) <= 1 or abs(diff) < row_bytes:
-            return diff < a.size(1) * elem if diff >= 0 else (-diff) < b.size(1) * elem
-    return True
 
 
 def _validate_1d(
@@ -185,18 +148,14 @@ def dspark_markov_sample_step(
         require_contiguous=False,
     )
 
-    inps: list[torch.Tensor] = [prev_token_ids, markov_w1, markov_w2, base_logits]
-
     if temperatures is None:
         if seeds is not None:
             _validate_1d(op, "seeds", seeds, b, (torch.int64,), dev)
-            inps.append(seeds)
         if pos is not None:
             _validate_1d(op, "pos", pos, b, (torch.int32, torch.int64), dev)
-            inps.append(pos)
-        temp_arg = _dummy(torch.float32, (1,), dev)
-        seeds_arg = _dummy(torch.int64, (1,), dev)
-        pos_arg = _dummy(torch.int64, (1,), dev)
+        temp_arg = get_dummy_tensor(dev, torch.float32)
+        seeds_arg = get_dummy_tensor(dev, torch.int64)
+        pos_arg = seeds_arg
         has_temp = 0
     else:
         _validate_1d(op, "temperatures", temperatures, b, (torch.float32,), dev)
@@ -205,20 +164,15 @@ def dspark_markov_sample_step(
         _validate_1d(op, "seeds", seeds, b, (torch.int64,), dev)
         _validate_1d(op, "pos", pos, b, (torch.int32, torch.int64), dev)
         temp_arg, seeds_arg, pos_arg, has_temp = temperatures, seeds, pos, 1
-        inps.extend((temperatures, seeds, pos))
 
     if out_token_ids is None:
         out_tok = torch.empty((b,), dtype=torch.int32, device=dev)
     else:
         _validate_1d(op, "out_token_ids", out_token_ids, b, (torch.int32,), dev)
-        if b > 0:
-            for inp in inps:
-                if _buffers_overlap(out_token_ids, inp):
-                    raise ValueError(f"{op}: out_token_ids must not alias or overlap input tensors")
         out_tok = out_token_ids
 
     if out_draft_logits is None:
-        out_logits_arg = _dummy(torch.bfloat16, (1, 1), dev)
+        out_logits_arg = get_dummy_tensor(dev, torch.bfloat16, (1, 1))
         has_out_logits = 0
     else:
         if (
@@ -235,29 +189,14 @@ def dspark_markov_sample_step(
                 f"{op}: out_draft_logits must be 2D CUDA bfloat16 ({b}, {v}) with stride(1)==1 "
                 f"and non-overlapping rows (stride(0) >= {v} when B > 1)"
             )
-        if b > 0:
-            if _buffers_overlap(out_draft_logits, out_tok):
-                raise ValueError(f"{op}: out_draft_logits must not overlap out_token_ids")
-            for inp in inps:
-                if inp is base_logits:
-                    if _buffers_overlap(out_draft_logits, base_logits):
-                        exact_alias = (
-                            out_draft_logits.data_ptr() == base_logits.data_ptr()
-                            and out_draft_logits.stride(1) == base_logits.stride(1)
-                            and (b <= 1 or out_draft_logits.stride(0) == base_logits.stride(0))
-                        )
-                        if not exact_alias:
-                            raise ValueError(
-                                f"{op}: out_draft_logits may alias base_logits only with identical layout"
-                            )
-                elif _buffers_overlap(out_draft_logits, inp):
-                    raise ValueError(
-                        f"{op}: out_draft_logits must not alias or overlap non-base_logits input tensors"
-                    )
         out_logits_arg = out_draft_logits
         has_out_logits = 1
 
-    aot_fn = require_aot_kernel(op, _MARKOV_KEY, device_index=dev.index)
+    dev_idx = dev.index
+    aot_fn = _FN_CACHE.get(dev_idx)
+    if aot_fn is None:
+        aot_fn = require_aot_kernel(op, _MARKOV_KEY, device_index=dev_idx)
+        _FN_CACHE[dev_idx] = aot_fn
     if b == 0:
         return out_tok
 
@@ -265,7 +204,7 @@ def dspark_markov_sample_step(
     ws = (
         get_workspace("dspark_markov_sample_step", ws_bytes, dev)
         if ws_bytes > 0
-        else _dummy(torch.uint8, (1,), dev)
+        else get_dummy_tensor(dev, torch.uint8)
     )
     aot_fn(
         prev_token_ids,

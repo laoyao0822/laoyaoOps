@@ -511,13 +511,6 @@ def test_resolve_residency_fail_fast():
             block_size=16, host_num_rows=host_num_rows, gpu_block_stride_rows=8,
         )
 
-    # Overlapping output / input
-    with pytest.raises(ValueError, match="alias"):
-        hisparse_resolve_residency(
-            topk, req_slots, host_bt, hot_bt, dgi, lru,
-            block_size=16, host_num_rows=host_num_rows, out_physical_topk=topk,
-        )
-
 
 # ---------------------------------------------------------------------------
 # 2. hisparse_gather_compact Tests

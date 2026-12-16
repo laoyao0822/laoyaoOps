@@ -14,15 +14,15 @@ import weakref
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops.api.comm import LamportCommBuffer, _buffers_overlap
+from laoyao_ops.api.comm import LamportCommBuffer
 
 __all__ = ["gemm_reduce_scatter"]
 
 _INT32_MAX = (1 << 31) - 1
 _GEMM_RS_KEY: StaticKey = canonicalize_key(dtype="bf16")
-_AOT_FN_CACHE: dict[int, Any] = {}
+_AOT_FN_CACHE: dict[int, Any] = register_kernel_cache({})
 _STATE_CACHE: dict[int, torch.Tensor] = {}
 _LOCAL_STATE_WORDS = 128
 
@@ -137,12 +137,10 @@ def gemm_reduce_scatter(
         out_buf = torch.empty(out_shape, dtype=torch.bfloat16, device=dev)
     else:
         out_buf = _check_2d_tensor(op_name, "out", out, torch.bfloat16, dev)
-        if tuple(out_buf.shape) != out_shape:
+        if out_buf.shape != out_shape:
             raise ValueError(
                 f"{op_name}: out must be shape {out_shape}, got {tuple(out_buf.shape)}"
             )
-        if _buffers_overlap(out_buf, a) or _buffers_overlap(out_buf, b):
-            raise ValueError(f"{op_name}: out must not overlap a or b")
 
     min_row_slice = ((n * 2 + 255) // 256) * 256
     min_req_bytes = (

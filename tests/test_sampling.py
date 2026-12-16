@@ -184,7 +184,6 @@ def test_fail_fast_and_cuda_graph() -> None:
 
     _assert_raises(ValueError, lambda: ops.argmax_sample(x.half()), "fp16")
     _assert_raises(ValueError, lambda: ops.top_p_sample(x, 1.0, p, u), "scalar temp")  # type: ignore[arg-type]
-    _assert_raises(ValueError, lambda: ops.argmax_sample(x, out=x.view(-1).view(torch.int32)[:4]), "out overlap")
 
     # CUDA Graph capture & 2 mutated replays for both Split-V (B=4) and Single-CTA (B=64)
     for b in (4, 64):

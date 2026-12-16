@@ -7,15 +7,13 @@ runtime import, zero silent fallback) to the precompiled standalone CUDA AOT TVM
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_workspace
-from laoyao_ops.api.norm import _tensor_byte_span
-from laoyao_ops.api.quant import mxfp8_swizzled_scale_shape
+from laoyao_ops._core.workspace import get_dummy_tensor, get_workspace
 from laoyao_ops.kernels.sm100.basic.mxfp8_gemm import mxfp8_gemm_workspace_bytes
 
 __all__ = ["mxfp8_gemm"]
@@ -23,6 +21,7 @@ __all__ = ["mxfp8_gemm"]
 _INT32_MAX = (1 << 31) - 1
 _MXFP8_GEMM_KEY: StaticKey = canonicalize_key(dtype="mxfp8")
 _SM_COUNT_CACHE: dict[int, int] = {}
+_FN_CACHE: dict[Optional[int], Any] = register_kernel_cache({})
 _VALID_SF_DTYPES = (
     (torch.uint8, torch.float8_e8m0fnu)
     if hasattr(torch, "float8_e8m0fnu")
@@ -30,8 +29,16 @@ _VALID_SF_DTYPES = (
 )
 
 
-def _get_sm_count(dev: torch.device) -> int:
-    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+def _get_fn(dev_idx: Optional[int]) -> Any:
+    fn = _FN_CACHE.get(dev_idx)
+    if fn is None:
+        fn = require_aot_kernel("mxfp8_gemm", _MXFP8_GEMM_KEY, device_index=dev_idx)
+        _FN_CACHE[dev_idx] = fn
+    return fn
+
+
+def _get_sm_count(dev_idx: Optional[int]) -> int:
+    idx = dev_idx if dev_idx is not None else torch.cuda.current_device()
     sm = _SM_COUNT_CACHE.get(idx)
     if sm is None:
         sm = int(torch.cuda.get_device_properties(idx).multi_processor_count)
@@ -39,90 +46,46 @@ def _get_sm_count(dev: torch.device) -> int:
     return sm
 
 
-def _buffers_overlap_2d(x: torch.Tensor, y: torch.Tensor) -> bool:
-    if x.numel() == 0 or y.numel() == 0:
-        return False
-    x_start, x_end = _tensor_byte_span(x)
-    y_start, y_end = _tensor_byte_span(y)
-    if not (x_start < y_end and y_start < x_end):
-        return False
-    if (
-        x.ndim == 2
-        and y.ndim == 2
-        and x.size(0) == y.size(0)
-        and x.stride(1) == 1
-        and y.stride(1) == 1
-        and x.element_size() == y.element_size()
-        and (x.size(0) <= 1 or x.stride(0) == y.stride(0))
-    ):
-        elem = x.element_size()
-        row_bytes = x.stride(0) * elem
-        diff = y_start - x_start
-        if x.size(0) <= 1 or abs(diff) < row_bytes:
-            return diff < x.size(1) * elem if diff >= 0 else (-diff) < y.size(1) * elem
-    return True
-
-
-def _check_fp8_2d(name: str, t: object, dev: Optional[torch.device]) -> torch.Tensor:
-    if not isinstance(t, torch.Tensor) or not t.is_cuda or t.dtype != torch.float8_e4m3fn:
-        raise ValueError(f"mxfp8_gemm: {name} must be a CUDA float8_e4m3fn tensor")
-    if dev is not None and t.device != dev:
-        raise ValueError(f"mxfp8_gemm: {name} must be on {dev}, got {t.device}")
-    if t.ndim != 2 or not t.is_contiguous():
-        raise ValueError(
-            f"mxfp8_gemm: {name} must be contiguous 2D, "
-            f"got shape={tuple(t.shape)}, contiguous={t.is_contiguous()}"
-        )
-    if t.numel() > 0 and (t.data_ptr() & 15) != 0:
-        raise ValueError(f"mxfp8_gemm: {name} must be 16-byte aligned")
-    return t
-
-
-def _check_sf(name: str, t: object, rows: int, k: int, dev: torch.device) -> torch.Tensor:
-    if not isinstance(t, torch.Tensor) or not t.is_cuda or t.dtype not in _VALID_SF_DTYPES:
-        raise ValueError(
-            f"mxfp8_gemm: {name} must be a CUDA uint8 or float8_e8m0fnu tensor"
-        )
-    if t.device != dev:
-        raise ValueError(f"mxfp8_gemm: {name} must be on {dev}, got {t.device}")
+def _check_sf(name: str, t: torch.Tensor, rows: int, padded_g: int, dev: torch.device) -> torch.Tensor:
+    dt = t.dtype
+    if (dt is not torch.uint8 and dt not in _VALID_SF_DTYPES) or t.device != dev:
+        raise ValueError(f"mxfp8_gemm: {name} must be a CUDA uint8 or float8_e8m0fnu tensor on {dev}")
     if not t.is_contiguous():
         raise ValueError(f"mxfp8_gemm: {name} must be contiguous")
-    padded_r, padded_g = mxfp8_swizzled_scale_shape(rows, k)
+    padded_r = (rows + 127) & ~127
     expected_numel = padded_r * padded_g
-    if tuple(t.shape) not in ((padded_r, padded_g), (expected_numel,)):
+    nd = t.ndim
+    if not (
+        (nd == 2 and t.shape[0] == padded_r and t.shape[1] == padded_g)
+        or (nd == 1 and t.shape[0] == expected_numel)
+    ):
         raise ValueError(
             f"mxfp8_gemm: {name} must have SWIZZLE_32_4_4 shape ({padded_r}, {padded_g}) "
             f"or ({expected_numel},), got {tuple(t.shape)}"
         )
-    if expected_numel > 0 and (t.data_ptr() & 15) != 0:
-        raise ValueError(f"mxfp8_gemm: {name} must be 16-byte aligned")
-    return t.view(torch.uint8).view(-1)
+    if dt is not torch.uint8:
+        t = t.view(torch.uint8)
+    return t if nd == 1 else t.view(-1)
 
 
 def _check_bf16_2d(
     name: str,
-    t: object,
-    expected_shape: tuple[int, int],
+    t: torch.Tensor,
+    m: int,
+    n: int,
     dev: torch.device,
-    *,
-    min_row_stride: Optional[int] = None,
+    min_row_stride: int = 0,
 ) -> torch.Tensor:
-    if not isinstance(t, torch.Tensor) or not t.is_cuda or t.dtype != torch.bfloat16:
-        raise ValueError(f"mxfp8_gemm: {name} must be a CUDA bfloat16 tensor")
-    if t.device != dev:
-        raise ValueError(f"mxfp8_gemm: {name} must be on {dev}, got {t.device}")
-    if t.ndim != 2 or tuple(t.shape) != expected_shape:
+    if t.dtype is not torch.bfloat16 or t.device != dev:
+        raise ValueError(f"mxfp8_gemm: {name} must be a CUDA bfloat16 tensor on {dev}")
+    if t.ndim != 2 or t.shape[0] != m or t.shape[1] != n:
+        raise ValueError(f"mxfp8_gemm: {name} must be 2D of shape {(m, n)}, got {tuple(t.shape)}")
+    s0, s1 = t.stride()
+    if s1 != 1 or s0 < 0:
+        raise ValueError(f"mxfp8_gemm: 2D {name} must have stride(1)==1 and stride(0)>=0, got {(s0, s1)}")
+    if min_row_stride > 0 and m > 1 and s0 < min_row_stride:
         raise ValueError(
-            f"mxfp8_gemm: {name} must be 2D of shape {expected_shape}, got {tuple(t.shape)}"
-        )
-    if t.stride(1) != 1 or t.stride(0) < 0:
-        raise ValueError(
-            f"mxfp8_gemm: 2D {name} must have stride(1)==1 and stride(0)>=0, "
-            f"got stride={t.stride()}"
-        )
-    if min_row_stride is not None and t.size(0) > 1 and t.stride(0) < min_row_stride:
-        raise ValueError(
-            f"mxfp8_gemm: {name} has overlapping rows (stride(0)={t.stride(0)} < {min_row_stride})"
+            f"mxfp8_gemm: {name} has overlapping rows (stride(0)={s0} < {min_row_stride})"
         )
     return t
 
@@ -157,71 +120,57 @@ def mxfp8_gemm(
     Returns:
         Output BF16 tensor of shape `[M, N]`.
     """
-    a_q = _check_fp8_2d("a_q", a_q, None)
+    if not a_q.is_cuda or a_q.dtype is not torch.float8_e4m3fn or a_q.ndim != 2 or not a_q.is_contiguous():
+        raise ValueError("mxfp8_gemm: a_q must be contiguous 2D CUDA float8_e4m3fn")
     dev = a_q.device
     m, k = a_q.shape
-    if m > _INT32_MAX:
-        raise ValueError(f"mxfp8_gemm: M={m} exceeds supported limit {_INT32_MAX}")
-    if k < 32 or (k % 32) != 0 or k > _INT32_MAX:
+    if m > _INT32_MAX or k < 32 or (k & 31) != 0 or k > _INT32_MAX:
         raise ValueError(
-            f"mxfp8_gemm: K must be a multiple of 32 in [32, {_INT32_MAX}], got K={k}"
+            f"mxfp8_gemm: invalid a_q shape {(m, k)} (K must be multiple of 32 in [32, {_INT32_MAX}])"
         )
-
-    b_q = _check_fp8_2d("b_q", b_q, dev)
+    if (
+        b_q.dtype is not torch.float8_e4m3fn
+        or b_q.device != dev
+        or b_q.ndim != 2
+        or not b_q.is_contiguous()
+    ):
+        raise ValueError(f"mxfp8_gemm: b_q must be contiguous 2D CUDA float8_e4m3fn on {dev}")
     n, kb = b_q.shape
-    if n < 16 or (n % 16) != 0 or n > _INT32_MAX:
+    if n < 16 or (n & 15) != 0 or n > _INT32_MAX or kb != k:
         raise ValueError(
-            f"mxfp8_gemm: N must be a multiple of 16 in [16, {_INT32_MAX}], got N={n}"
+            f"mxfp8_gemm: invalid b_q shape {(n, kb)} for K={k} (N must be multiple of 16)"
         )
-    if kb != k:
-        raise ValueError(
-            f"mxfp8_gemm: K mismatch between a_q={tuple(a_q.shape)} and b_q={tuple(b_q.shape)}"
-        )
+    padded_g = ((k >> 5) + 3) & ~3
+    a_sf_u8 = _check_sf("a_sf", a_sf, m, padded_g, dev)
+    b_sf_u8 = _check_sf("b_sf", b_sf, n, padded_g, dev)
+    if m > 0:
+        if ((a_q.data_ptr() | b_q.data_ptr() | a_sf.data_ptr() | b_sf.data_ptr()) & 15) != 0:
+            raise ValueError("mxfp8_gemm: a_q, b_q, a_sf, and b_sf must be 16-byte aligned")
+    elif (b_sf.data_ptr() & 15) != 0:
+        raise ValueError("mxfp8_gemm: b_sf must be 16-byte aligned")
 
-    a_sf_u8 = _check_sf("a_sf", a_sf, m, k, dev)
-    b_sf_u8 = _check_sf("b_sf", b_sf, n, k, dev)
-
-    out_shape = (m, n)
-    res_2d: Optional[torch.Tensor] = None
-    if residual is not None:
-        res_2d = _check_bf16_2d("residual", residual, out_shape, dev)
-
+    res_2d = _check_bf16_2d("residual", residual, m, n, dev) if residual is not None else None
     if out is None:
-        out_2d = torch.empty(out_shape, dtype=torch.bfloat16, device=dev)
+        out_2d = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
     else:
-        out_2d = _check_bf16_2d("out", out, out_shape, dev, min_row_stride=n)
-        if m > 0:
-            if (
-                _buffers_overlap_2d(out_2d, a_q)
-                or _buffers_overlap_2d(out_2d, b_q)
-                or _buffers_overlap_2d(out_2d, a_sf_u8)
-                or _buffers_overlap_2d(out_2d, b_sf_u8)
-            ):
-                raise ValueError("mxfp8_gemm: out must not overlap a_q, a_sf, b_q, or b_sf")
-            if res_2d is not None and _buffers_overlap_2d(out_2d, res_2d):
-                exact_alias = (
-                    out_2d.data_ptr() == res_2d.data_ptr()
-                    and out_2d.stride(1) == res_2d.stride(1)
-                    and (m <= 1 or out_2d.stride(0) == res_2d.stride(0))
-                )
-                if not exact_alias:
-                    raise ValueError(
-                        "mxfp8_gemm: out may alias residual only with identical layout"
-                    )
+        out_2d = _check_bf16_2d("out", out, m, n, dev, min_row_stride=n)
 
-    fn = require_aot_kernel("mxfp8_gemm", _MXFP8_GEMM_KEY, device_index=dev.index)
+    fn = _get_fn(dev.index)
     if m == 0:
         return out_2d
 
-    ws_bytes = mxfp8_gemm_workspace_bytes(m, n, k, _get_sm_count(dev))
-    workspace = get_workspace("mxfp8_gemm_sk_part", ws_bytes, dev, zero_init=False)
-    res_arg = out_2d if res_2d is None else res_2d
+    ws_bytes = mxfp8_gemm_workspace_bytes(m, n, k, _get_sm_count(dev.index))
+    workspace = (
+        get_dummy_tensor(dev, torch.uint8, (256,))
+        if ws_bytes <= 256
+        else get_workspace("mxfp8_gemm_sk_part", ws_bytes, dev, zero_init=False)
+    )
     fn(
         a_q.view(torch.uint8),
         a_sf_u8,
         b_q.view(torch.uint8),
         b_sf_u8,
-        res_arg,
+        out_2d if res_2d is None else res_2d,
         out_2d,
         workspace,
         0 if res_2d is None else 1,

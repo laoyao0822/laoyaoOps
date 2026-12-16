@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import torch
 
 from laoyao_ops._core.dtypes import KVCacheFormat
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import canonicalize_key
 from laoyao_ops.api._dense_and_ds_mla import (
     dense_mla_fwd,
@@ -45,6 +45,7 @@ __all__ = [
 _INT32_MAX = (1 << 31) - 1
 _MLA_GATE_MAX_NUMEL = _INT32_MAX * 256 * 8
 _MLA_GATE_BF16_KEY = canonicalize_key(dtype="bf16")
+_GATE_FN_CACHE: dict[Optional[int], Any] = register_kernel_cache({})
 
 
 def mla_output_gate(
@@ -56,37 +57,38 @@ def mla_output_gate(
 
     Always executes the precompiled CuTe DSL AOT `.so` kernel (fail-fast, zero silent fallback).
     """
-    if not x.is_cuda or not gate.is_cuda:
-        raise ValueError("mla_output_gate requires CUDA tensors")
-    if x.shape != gate.shape or x.dtype != gate.dtype or x.device != gate.device:
-        raise ValueError("x and gate must match in shape, dtype, and device")
-    if x.dtype != torch.bfloat16:
-        raise ValueError(f"mla_output_gate only supports torch.bfloat16, got {x.dtype}")
+    if not x.is_cuda or gate.device != x.device:
+        raise ValueError("mla_output_gate requires CUDA tensors on the same device")
+    if x.dtype is not torch.bfloat16 or gate.dtype is not torch.bfloat16 or x.shape != gate.shape:
+        raise ValueError("x and gate must be bfloat16 with matching shape")
     if not (x.is_contiguous() and gate.is_contiguous()):
         raise ValueError("mla_output_gate requires contiguous x and gate tensors")
 
     numel = x.numel()
-    if numel % 8 != 0:
-        raise ValueError(f"mla_output_gate requires numel divisible by 8, got {numel}")
-    if numel > _MLA_GATE_MAX_NUMEL:
-        raise ValueError(f"mla_output_gate numel={numel} exceeds launch grid limit {_MLA_GATE_MAX_NUMEL}")
+    if (numel & 7) != 0 or numel > _MLA_GATE_MAX_NUMEL:
+        raise ValueError(f"mla_output_gate requires numel divisible by 8 and <= {_MLA_GATE_MAX_NUMEL}, got {numel}")
 
     if out is None:
         out = torch.empty_like(x)
     else:
-        if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
-            raise ValueError("out must match x in shape, dtype, and device")
-        if not out.is_contiguous():
-            raise ValueError("mla_output_gate requires a contiguous out tensor")
+        if out.shape != x.shape or out.dtype is not torch.bfloat16 or out.device != x.device or not out.is_contiguous():
+            raise ValueError("out must be contiguous bfloat16 matching x in shape and device")
 
-    aot_fn = require_aot_kernel("mla_output_gate", _MLA_GATE_BF16_KEY, device_index=x.device.index)
+    dev_idx = x.device.index
+    aot_fn = _GATE_FN_CACHE.get(dev_idx)
+    if aot_fn is None:
+        aot_fn = require_aot_kernel("mla_output_gate", _MLA_GATE_BF16_KEY, device_index=dev_idx)
+        _GATE_FN_CACHE[dev_idx] = aot_fn
     if numel == 0:
         return out
 
-    if (x.data_ptr() & 15) != 0 or (gate.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0:
+    if ((x.data_ptr() | gate.data_ptr() | out.data_ptr()) & 15) != 0:
         raise ValueError("mla_output_gate requires 16-byte aligned x, gate, and out tensors")
 
-    aot_fn(x.view(-1), gate.view(-1), out.view(-1))
+    if x.ndim == 1:
+        aot_fn(x, gate, out)
+    else:
+        aot_fn(x.view(-1), gate.view(-1), out.view(-1))
     return out
 
 

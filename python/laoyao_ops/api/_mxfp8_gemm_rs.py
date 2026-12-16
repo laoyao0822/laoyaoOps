@@ -15,17 +15,17 @@ from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 from laoyao_ops.api._gemm_rs import _check_2d_tensor, _get_local_state
-from laoyao_ops.api.comm import LamportCommBuffer, _buffers_overlap
+from laoyao_ops.api.comm import LamportCommBuffer
 from laoyao_ops.api.quant import mxfp8_swizzled_scale_shape
 
 __all__ = ["mxfp8_gemm_reduce_scatter"]
 
 _INT32_MAX = (1 << 31) - 1
 _MXFP8_GEMM_RS_KEY: StaticKey = canonicalize_key(dtype="mxfp8")
-_AOT_FN_CACHE: dict[int, Any] = {}
+_AOT_FN_CACHE: dict[int, Any] = register_kernel_cache({})
 
 _SF_DTYPES: frozenset[torch.dtype] = frozenset(
     dt for dt in (torch.uint8, getattr(torch, "float8_e8m0fnu", None)) if dt is not None
@@ -142,13 +142,6 @@ def mxfp8_gemm_reduce_scatter(
             raise ValueError(
                 f"{op_name}: out must be shape {out_shape}, got {tuple(out_buf.shape)}"
             )
-        if (
-            _buffers_overlap(out_buf, a_q)
-            or _buffers_overlap(out_buf, a_sf)
-            or _buffers_overlap(out_buf, b_q)
-            or _buffers_overlap(out_buf, b_sf)
-        ):
-            raise ValueError(f"{op_name}: out must not overlap a_q, a_sf, b_q, or b_sf")
 
     num_stages = comm_buf.num_stages
     if num_stages not in (2, 3):

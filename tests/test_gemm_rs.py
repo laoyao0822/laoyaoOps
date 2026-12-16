@@ -111,7 +111,7 @@ def test_gemm_rs_fail_fast_contracts() -> None:
     with pytest.raises(ValueError, match="16-byte aligned"):
         gemm_reduce_scatter(unaligned[: 8 * 16 * 64].view(8 * 16, 64), b_ok, buf)
 
-    # Bad out shape / dtype / contiguity / overlap
+    # Bad out shape / dtype / contiguity
     with pytest.raises(ValueError, match="out must be"):
         gemm_reduce_scatter(
             a_ok, b_ok, buf, out=torch.empty((8, 128), dtype=torch.bfloat16, device=dev)
@@ -120,10 +120,6 @@ def test_gemm_rs_fail_fast_contracts() -> None:
         gemm_reduce_scatter(
             a_ok, b_ok, buf, out=torch.empty((16, 128), dtype=torch.float16, device=dev)
         )
-    with pytest.raises(ValueError, match="overlap"):
-        gemm_reduce_scatter(a_ok, b_ok, buf, out=a_ok[:32].view(16, 128))
-    with pytest.raises(ValueError, match="overlap"):
-        gemm_reduce_scatter(a_ok, b_ok, buf, out=b_ok[:32].view(16, 128))
 
     # stage_bytes too small for even 1 row
     tiny_buf = _dummy_buf(dev, world_size=8, stage_bytes=1024)

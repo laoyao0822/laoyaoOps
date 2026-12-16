@@ -7,8 +7,9 @@ from typing import Optional
 import torch
 
 from laoyao_ops._core.dtypes import KVCacheFormat
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
+from laoyao_ops._core.workspace import get_dummy_tensor
 
 __all__ = ["dsa_indexer_mqa_logits_paged"]
 
@@ -19,8 +20,7 @@ _FORMAT_KEYS: dict[KVCacheFormat, StaticKey] = {
     KVCacheFormat.FP8_E4M3: canonicalize_key(kv_format="fp8_e4m3"),
     KVCacheFormat.MXFP4: canonicalize_key(kv_format="mxfp4"),
 }
-_FN_CACHE: dict[tuple[KVCacheFormat, int], object] = {}
-_DUMMY_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_FN_CACHE: dict[tuple[KVCacheFormat, int], object] = register_kernel_cache({})
 
 
 def _get_cached_fn(fmt: KVCacheFormat, dev_idx: int):
@@ -30,18 +30,6 @@ def _get_cached_fn(fmt: KVCacheFormat, dev_idx: int):
         fn = require_aot_kernel(_OP_NAME, _FORMAT_KEYS[fmt], device_index=dev_idx)
         _FN_CACHE[key] = fn
     return fn
-
-
-def _get_cached_dummies(dev: torch.device, dev_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-    pair = _DUMMY_CACHE.get(dev_idx)
-    if pair is None:
-        pair = (
-            torch.empty((1,), dtype=torch.int32, device=dev),
-            torch.empty((1,), dtype=torch.int16, device=dev),
-        )
-        if not torch.cuda.is_current_stream_capturing():
-            _DUMMY_CACHE[dev_idx] = pair
-    return pair
 
 
 def _resolve_kv_format(
@@ -79,24 +67,6 @@ def _split_bq(t: torch.Tensor, b_size: int, q_len: int) -> torch.Tensor:
         (q_len * s0, s0, *st[1:]),
         storage_offset=t.storage_offset(),
     )
-
-
-def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
-    start = t.data_ptr()
-    max_off = 0
-    for sz, st in zip(t.shape, t.stride()):
-        max_off += (sz - 1) * st
-    return start, start + (max_off + 1) * t.element_size()
-
-
-def _buffers_overlap(a: torch.Tensor, b: torch.Tensor, a_stor: int) -> bool:
-    if a.numel() == 0 or b.numel() == 0:
-        return False
-    if a_stor != b.untyped_storage().data_ptr():
-        return False
-    a_start, a_end = _tensor_byte_span(a)
-    b_start, b_end = _tensor_byte_span(b)
-    return a_start < b_end and b_start < a_end
 
 
 def dsa_indexer_mqa_logits_paged(
@@ -304,7 +274,8 @@ def dsa_indexer_mqa_logits_paged(
     if num_heads > 1 and w_3d.stride(2) != 1:
         raise ValueError(f"{_OP_NAME}: weights innermost stride must be 1, got {w_3d.stride()}")
 
-    dummy_i32, dummy_i16 = _get_cached_dummies(q.device, dev_idx)
+    dev = q.device
+    dummy_i32 = get_dummy_tensor(dev, torch.int32, (1,))
 
     # Normalize q_scales to 3D [B, Q, H] int32 for MXFP4.
     if is_fp4:
@@ -430,7 +401,7 @@ def dsa_indexer_mqa_logits_paged(
         tops_arg = out_tops.view(torch.int16)
         has_tops = 1
     else:
-        tops_arg = dummy_i16
+        tops_arg = get_dummy_tensor(dev, torch.int16, (1,))
         has_tops = 0
 
     if skip_short_threshold < 0:
@@ -448,31 +419,6 @@ def dsa_indexer_mqa_logits_paged(
         or (out_tops is not None and out_tops.get_device() != dev_idx)
     ):
         raise ValueError(f"{_OP_NAME}: all tensors must be on cuda:{dev_idx}")
-
-    if out is not None:
-        out_stor = out_buf.untyped_storage().data_ptr()
-        if (
-            _buffers_overlap(out_buf, q_u8_4d, out_stor)
-            or _buffers_overlap(out_buf, kv_view, out_stor)
-            or _buffers_overlap(out_buf, w_3d, out_stor)
-            or _buffers_overlap(out_buf, block_table, out_stor)
-            or _buffers_overlap(out_buf, len_arg, out_stor)
-            or (is_fp4 and _buffers_overlap(out_buf, qsc_3d, out_stor))
-        ):
-            raise ValueError(f"{_OP_NAME}: out must not alias input tensors")
-    if out_tops is not None:
-        tops_stor = out_tops.untyped_storage().data_ptr()
-        if _buffers_overlap(out_tops, out_buf, tops_stor):
-            raise ValueError(f"{_OP_NAME}: out_tops must not overlap out")
-        if (
-            _buffers_overlap(out_tops, q_u8_4d, tops_stor)
-            or _buffers_overlap(out_tops, kv_view, tops_stor)
-            or _buffers_overlap(out_tops, w_3d, tops_stor)
-            or _buffers_overlap(out_tops, block_table, tops_stor)
-            or _buffers_overlap(out_tops, len_arg, tops_stor)
-            or (is_fp4 and _buffers_overlap(out_tops, qsc_3d, tops_stor))
-        ):
-            raise ValueError(f"{_OP_NAME}: out_tops must not alias input tensors")
 
     fn = _get_cached_fn(fmt, dev_idx)
     if b_size == 0 or max_logits_len == 0:

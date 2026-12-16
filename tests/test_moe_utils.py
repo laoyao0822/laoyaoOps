@@ -270,13 +270,6 @@ def test_moe_align_permute_mxfp8() -> None:
     assert (off_m == 0).all()
     assert (m_idx_m == -1).all()
     assert (tmap_m == -1).all()
-
-    # Fail-fast: aliasing out_token_map with topk_ids must be rejected
-    _assert_raises(
-        ValueError,
-        lambda: ops.moe_align_permute_mxfp8(x_miss, ids_miss, 112, expert_offset=112, out_token_map=ids_miss),
-        "alias out_token_map=topk_ids",
-    )
     print("[PASS] test_moe_align_permute_mxfp8")
 
 

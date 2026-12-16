@@ -26,9 +26,9 @@ from typing import Any, Optional, Sequence
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_workspace
+from laoyao_ops._core.workspace import get_dummy_tensor, get_workspace
 from laoyao_ops.kernels.sm100.kda.prefill.chunk_kda import kda_chunk_prefill_workspace_bytes
 
 _KDA_HEAD_DIM: int = 128
@@ -58,8 +58,26 @@ _CONV_STATE_DTYPE_KEYS: dict[torch.dtype, StaticKey] = {
 
 _STATE_COPY_KEY: StaticKey = canonicalize_key(mode="multi_layer")
 
-_DUMMY_CACHE: dict[tuple[torch.dtype, tuple[int, ...], Optional[int]], torch.Tensor] = {}
-_FN_CACHE: dict[tuple[str, StaticKey, Optional[int]], Any] = {}
+_FN_CACHE: dict[tuple[str, StaticKey, Optional[int]], Any] = register_kernel_cache({})
+_UNIFORM_QSL_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
+_is_capturing = getattr(torch._C, "_cuda_isCurrentStreamCapturing", torch.cuda.is_current_stream_capturing)
+
+
+def _get_uniform_qsl(dev: torch.device, b_size: int, q_uniform: int) -> torch.Tensor:
+    dev_idx = dev.index
+    if dev_idx is None:
+        dev_idx = torch.cuda.current_device()
+    key = (dev_idx, b_size, q_uniform)
+    qsl = _UNIFORM_QSL_CACHE.get(key)
+    if qsl is not None:
+        return qsl
+    if q_uniform == 0:
+        qsl = torch.zeros((b_size + 1,), dtype=torch.int32, device=dev)
+    else:
+        qsl = torch.arange(0, b_size * q_uniform + 1, q_uniform, dtype=torch.int32, device=dev)
+    if not _is_capturing() and len(_UNIFORM_QSL_CACHE) < 128:
+        _UNIFORM_QSL_CACHE[key] = qsl
+    return qsl
 
 
 # ---------------------------------------------------------------------------
@@ -67,59 +85,13 @@ _FN_CACHE: dict[tuple[str, StaticKey, Optional[int]], Any] = {}
 # ---------------------------------------------------------------------------
 
 
-def _get_fn(op_name: str, key: StaticKey, dev: torch.device) -> Any:
-    cache_key = (op_name, key, dev.index)
+def _get_fn(op_name: str, key: StaticKey, dev_idx: Optional[int]) -> Any:
+    cache_key = (op_name, key, dev_idx)
     fn = _FN_CACHE.get(cache_key)
     if fn is None:
-        fn = require_aot_kernel(op_name, key, device_index=dev.index)
+        fn = require_aot_kernel(op_name, key, device_index=dev_idx)
         _FN_CACHE[cache_key] = fn
     return fn
-
-
-def _dummy(dtype: torch.dtype, shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
-    """Return a read-only dummy tensor with zero steady-state CUDA API overhead (CUDA Graph safe)."""
-    key = (dtype, shape, device.index)
-    t = _DUMMY_CACHE.get(key)
-    if t is not None:
-        return t
-    t = torch.empty(shape, dtype=dtype, device=device)
-    if not torch.cuda.is_current_stream_capturing():
-        _DUMMY_CACHE[key] = t
-    return t
-
-
-def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
-    start = t.data_ptr()
-    max_off = sum((sz - 1) * st for sz, st in zip(t.shape, t.stride()))
-    return start, start + (max_off + 1) * t.element_size()
-
-
-def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a.numel() == 0 or b.numel() == 0:
-        return False
-    a_start, a_end = _tensor_byte_span(a)
-    b_start, b_end = _tensor_byte_span(b)
-    return a_start < b_end and b_start < a_end
-
-
-def _check_non_overlapping(
-    op_name: str, outputs: Sequence[torch.Tensor], inputs: Sequence[torch.Tensor]
-) -> None:
-    for i, out_i in enumerate(outputs):
-        for j in range(i + 1, len(outputs)):
-            if _buffers_overlap(out_i, outputs[j]):
-                raise ValueError(f"{op_name}: output tensors must not overlap each other")
-        for inp in inputs:
-            if _buffers_overlap(out_i, inp):
-                raise ValueError(f"{op_name}: output tensor must not alias input tensor")
-
-
-def _check_same_cuda(op_name: str, dev: torch.device, *tensors: torch.Tensor) -> None:
-    if dev.type != "cuda":
-        raise ValueError(f"{op_name}: expected CUDA tensors, got device={dev}")
-    for t in tensors:
-        if t.device != dev:
-            raise ValueError(f"{op_name}: all tensors must be on {dev}, got {t.device}")
 
 
 def _check_align16(op_name: str, name: str, t: torch.Tensor) -> None:
@@ -130,10 +102,13 @@ def _check_align16(op_name: str, name: str, t: torch.Tensor) -> None:
 def _check_f32_scalar(
     op_name: str, name: str, val: object, *, positive: bool = False
 ) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if type(val) is float:
+        f = val
+    elif isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{op_name}: {name} must be a finite float, got {val!r}")
-    f = float(val)
-    if not math.isfinite(f) or abs(f) > _FLT32_MAX:
+    else:
+        f = float(val)
+    if not (-_FLT32_MAX <= f <= _FLT32_MAX):
         raise ValueError(f"{op_name}: {name} must be a finite FP32 value, got {val!r}")
     if positive and f < _FLT32_MIN_POS:
         raise ValueError(f"{op_name}: {name} must be >= {_FLT32_MIN_POS}, got {val!r}")
@@ -143,6 +118,8 @@ def _check_f32_scalar(
 def _check_lower_bound(op_name: str, lower_bound: Optional[float]) -> tuple[int, float]:
     if lower_bound is None:
         return 0, 0.0
+    if type(lower_bound) is float and -_FLT32_MAX <= lower_bound <= 0.0:
+        return 1, lower_bound
     lb = _check_f32_scalar(op_name, "lower_bound", lower_bound)
     if lb > 0.0:
         raise ValueError(f"{op_name}: lower_bound must be <= 0.0 or None, got {lb}")
@@ -150,21 +127,28 @@ def _check_lower_bound(op_name: str, lower_bound: Optional[float]) -> tuple[int,
 
 
 def _normalize_conv_weight(op_name: str, conv_weight: torch.Tensor, dim3: int) -> torch.Tensor:
-    if conv_weight.dtype != torch.float32 or not conv_weight.is_contiguous():
+    if conv_weight.dtype is not torch.float32 or not conv_weight.is_contiguous():
         raise ValueError(
             f"{op_name}: conv_weight must be contiguous float32, "
             f"got dtype={conv_weight.dtype}, contiguous={conv_weight.is_contiguous()}"
         )
-    if conv_weight.shape == (dim3, _KDA_CONV_WIDTH):
+    nd = conv_weight.ndim
+    if nd == 2 and conv_weight.shape[0] == dim3 and conv_weight.shape[1] == _KDA_CONV_WIDTH:
         w = conv_weight
-    elif conv_weight.shape == (dim3, 1, _KDA_CONV_WIDTH):
-        w = conv_weight.reshape(dim3, _KDA_CONV_WIDTH)
+    elif (
+        nd == 3
+        and conv_weight.shape[0] == dim3
+        and conv_weight.shape[1] == 1
+        and conv_weight.shape[2] == _KDA_CONV_WIDTH
+    ):
+        w = conv_weight.view(dim3, _KDA_CONV_WIDTH)
     else:
         raise ValueError(
             f"{op_name}: conv_weight must have shape ({dim3}, 4) or ({dim3}, 1, 4), "
             f"got {tuple(conv_weight.shape)}"
         )
-    _check_align16(op_name, "conv_weight", w)
+    if (w.data_ptr() & 15) != 0:
+        raise ValueError(f"{op_name}: conv_weight must be 16-byte aligned")
     return w
 
 
@@ -177,29 +161,26 @@ def _normalize_conv_state(
     min_state_len: int = 3,
 ) -> tuple[torch.Tensor, int]:
     """Normalize SD `[slots, L, dim3]` or DS `[slots, dim3, L]` to logical `[slots, dim3, L]`."""
-    if conv_state.ndim != 3 or conv_state.size(0) < 1:
+    if conv_state.ndim != 3 or conv_state.shape[0] < 1:
         raise ValueError(
             f"{op_name}: conv_state must be 3D with num_slots >= 1, got shape={tuple(conv_state.shape)}"
         )
-    if conv_state.dtype not in (torch.bfloat16, torch.float32):
-        raise ValueError(
-            f"{op_name}: conv_state dtype must be bfloat16 or float32, got {conv_state.dtype}"
-        )
+    dt = conv_state.dtype
+    if dt is not torch.bfloat16 and dt is not torch.float32:
+        raise ValueError(f"{op_name}: conv_state dtype must be bfloat16 or float32, got {dt}")
     if conv_layout == "SD":
-        if conv_state.size(2) != dim3 or conv_state.stride(2) != 1:
+        if conv_state.shape[2] != dim3 or conv_state.stride(2) != 1:
             raise ValueError(
-                f"{op_name}: SD conv_state must have shape [slots, >={min_state_len}, {dim3}] "
-                f"with stride(2)==1, got shape={tuple(conv_state.shape)}, stride={conv_state.stride()}"
+                f"{op_name}: SD conv_state must have shape [slots, >={min_state_len}, {dim3}] with stride(2)==1"
             )
-        state_len = conv_state.size(1)
-        view = conv_state.transpose(1, 2)  # [slots, dim3, L], stride(1)==1
+        state_len = conv_state.shape[1]
+        view = conv_state.transpose(1, 2)
     elif conv_layout == "DS":
-        if conv_state.size(1) != dim3 or conv_state.stride(2) != 1:
+        if conv_state.shape[1] != dim3 or conv_state.stride(2) != 1:
             raise ValueError(
-                f"{op_name}: DS conv_state must have shape [slots, {dim3}, >={min_state_len}] "
-                f"with stride(2)==1, got shape={tuple(conv_state.shape)}, stride={conv_state.stride()}"
+                f"{op_name}: DS conv_state must have shape [slots, {dim3}, >={min_state_len}] with stride(2)==1"
             )
-        state_len = conv_state.size(2)
+        state_len = conv_state.shape[2]
         view = conv_state
     else:
         raise ValueError(f"{op_name}: conv_layout must be 'SD' or 'DS', got {conv_layout!r}")
@@ -209,7 +190,7 @@ def _normalize_conv_state(
 
 
 def _check_index_1d(op_name: str, name: str, t: torch.Tensor, expected_len: int) -> None:
-    if t.ndim != 1 or t.dtype != torch.int32 or not t.is_contiguous() or t.size(0) != expected_len:
+    if t.ndim != 1 or t.dtype is not torch.int32 or t.shape[0] != expected_len or not t.is_contiguous():
         raise ValueError(
             f"{op_name}: {name} must be contiguous int32 [{expected_len}], "
             f"got shape={tuple(t.shape)}, dtype={t.dtype}, contiguous={t.is_contiguous()}"
@@ -220,34 +201,33 @@ def _check_has_init(
     op_name: str, has_initial_state: Optional[torch.Tensor], expected_len: int, dev: torch.device
 ) -> tuple[torch.Tensor, int]:
     if has_initial_state is None:
-        return _dummy(torch.uint8, (1,), dev), 0
+        return get_dummy_tensor(dev, torch.uint8, (1,)), 0
+    dt = has_initial_state.dtype
     if (
         has_initial_state.ndim != 1
-        or has_initial_state.dtype not in (torch.bool, torch.uint8)
+        or (dt is not torch.bool and dt is not torch.uint8)
+        or has_initial_state.shape[0] != expected_len
         or not has_initial_state.is_contiguous()
-        or has_initial_state.size(0) != expected_len
     ):
         raise ValueError(
             f"{op_name}: has_initial_state must be contiguous bool/uint8 [{expected_len}], "
-            f"got shape={tuple(has_initial_state.shape)}, dtype={has_initial_state.dtype}"
+            f"got shape={tuple(has_initial_state.shape)}, dtype={dt}"
         )
-    if has_initial_state.device != dev:
-        raise ValueError(f"{op_name}: has_initial_state must be on {dev}, got {has_initial_state.device}")
-    u8 = has_initial_state.view(torch.uint8) if has_initial_state.dtype == torch.bool else has_initial_state
+    u8 = has_initial_state.view(torch.uint8) if dt is torch.bool else has_initial_state
     return u8, 1
 
 
 def _check_dt_bias(op_name: str, dt_bias: torch.Tensor, num_heads: int) -> None:
     d_proj = num_heads * _KDA_HEAD_DIM
-    if dt_bias.dtype != torch.float32 or not dt_bias.is_contiguous():
+    if dt_bias.dtype is not torch.float32 or not dt_bias.is_contiguous():
+        raise ValueError(f"{op_name}: dt_bias must be contiguous float32")
+    nd = dt_bias.ndim
+    if not (
+        (nd == 1 and dt_bias.shape[0] == d_proj)
+        or (nd == 2 and dt_bias.shape[0] == num_heads and dt_bias.shape[1] == _KDA_HEAD_DIM)
+    ):
         raise ValueError(
-            f"{op_name}: dt_bias must be contiguous float32, "
-            f"got dtype={dt_bias.dtype}, contiguous={dt_bias.is_contiguous()}"
-        )
-    if dt_bias.shape not in ((num_heads, _KDA_HEAD_DIM), (d_proj,)):
-        raise ValueError(
-            f"{op_name}: dt_bias must have shape ({num_heads}, 128) or ({d_proj},), "
-            f"got {tuple(dt_bias.shape)}"
+            f"{op_name}: dt_bias must have shape ({num_heads}, 128) or ({d_proj},), got {tuple(dt_bias.shape)}"
         )
 
 
@@ -257,41 +237,31 @@ def _check_ssm_state(
     num_heads: int,
     *,
     allow_strided_head: bool = False,
-    slot_elem_div: Optional[int] = None,
+    slot_elem_div: int = 0,
 ) -> StaticKey:
-    if ssm_state.ndim != 4 or ssm_state.size(0) < 1:
+    if ssm_state.ndim != 4 or ssm_state.shape[0] < 1:
         raise ValueError(
             f"{op_name}: ssm_state must be 4D [slots>=1, H, 128, 128], got {tuple(ssm_state.shape)}"
         )
     key = _STATE_DTYPE_KEYS.get(ssm_state.dtype)
     if key is None:
         raise ValueError(f"{op_name}: ssm_state dtype must be float32 or bfloat16, got {ssm_state.dtype}")
-    if ssm_state.shape[1:] != (num_heads, _KDA_HEAD_DIM, _KDA_HEAD_DIM):
+    if ssm_state.shape[1] != num_heads or ssm_state.shape[2] != _KDA_HEAD_DIM or ssm_state.shape[3] != _KDA_HEAD_DIM:
         raise ValueError(
-            f"{op_name}: ssm_state shape must be [slots, {num_heads}, 128, 128], "
-            f"got {tuple(ssm_state.shape)}"
+            f"{op_name}: ssm_state shape must be [slots, {num_heads}, 128, 128], got {tuple(ssm_state.shape)}"
         )
-    if ssm_state.stride(3) != 1 or ssm_state.stride(2) != _KDA_HEAD_DIM:
-        raise ValueError(
-            f"{op_name}: ssm_state inner strides must be (..., 128, 1), got {ssm_state.stride()}"
-        )
-    if not allow_strided_head and num_heads > 1 and ssm_state.stride(1) != _KDA_HEAD_DIM * _KDA_HEAD_DIM:
-        raise ValueError(
-            f"{op_name}: ssm_state.stride(1) must be 16384, got {ssm_state.stride(1)}"
-        )
-    _check_align16(op_name, "ssm_state", ssm_state)
-    if ((ssm_state.stride(0) * ssm_state.element_size()) & 15) != 0:
-        raise ValueError(
-            f"{op_name}: ssm_state.stride(0) ({ssm_state.stride(0)}) must be 16-byte aligned"
-        )
-    if slot_elem_div is not None and (ssm_state.stride(0) % slot_elem_div) != 0:
-        raise ValueError(
-            f"{op_name}: ssm_state.stride(0) ({ssm_state.stride(0)}) must be divisible by {slot_elem_div}"
-        )
-    if allow_strided_head and ((ssm_state.stride(1) * ssm_state.element_size()) & 15) != 0:
-        raise ValueError(
-            f"{op_name}: ssm_state.stride(1) ({ssm_state.stride(1)}) must be 16-byte aligned"
-        )
+    s0, s1, s2, s3 = ssm_state.stride()
+    if s3 != 1 or s2 != _KDA_HEAD_DIM:
+        raise ValueError(f"{op_name}: ssm_state inner strides must be (..., 128, 1), got {(s0, s1, s2, s3)}")
+    if not allow_strided_head and num_heads > 1 and s1 != 16384:
+        raise ValueError(f"{op_name}: ssm_state.stride(1) must be 16384, got {s1}")
+    es = ssm_state.element_size()
+    if (ssm_state.data_ptr() & 15) != 0 or ((s0 * es) & 15) != 0:
+        raise ValueError(f"{op_name}: ssm_state base and stride(0) must be 16-byte aligned")
+    if slot_elem_div and (s0 % slot_elem_div) != 0:
+        raise ValueError(f"{op_name}: ssm_state.stride(0) ({s0}) must be divisible by {slot_elem_div}")
+    if allow_strided_head and ((s1 * es) & 15) != 0:
+        raise ValueError(f"{op_name}: ssm_state.stride(1) ({s1}) must be 16-byte aligned")
     return key
 
 
@@ -304,39 +274,41 @@ def _check_proj_2d_or_3d(
     *,
     require_contiguous_heads: bool = False,
 ) -> None:
-    d_proj = num_heads * _KDA_HEAD_DIM
-    if t.dtype != torch.bfloat16:
+    if t.dtype is not torch.bfloat16:
         raise ValueError(f"{op_name}: {name} must be bfloat16, got {t.dtype}")
-    if t.ndim == 3:
-        if t.shape != (rows, num_heads, _KDA_HEAD_DIM) or t.stride(2) != 1:
+    nd = t.ndim
+    if nd == 2:
+        if t.shape[0] != rows or t.shape[1] != num_heads * _KDA_HEAD_DIM or t.stride(1) != 1:
             raise ValueError(
-                f"{op_name}: {name} must have shape ({rows}, {num_heads}, 128) with stride(2)==1, "
-                f"got shape={tuple(t.shape)}, stride={t.stride()}"
+                f"{op_name}: {name} must have shape ({rows}, {num_heads * _KDA_HEAD_DIM}) with stride(1)==1"
+            )
+    elif nd == 3:
+        if (
+            t.shape[0] != rows
+            or t.shape[1] != num_heads
+            or t.shape[2] != _KDA_HEAD_DIM
+            or t.stride(2) != 1
+        ):
+            raise ValueError(
+                f"{op_name}: {name} must have shape ({rows}, {num_heads}, 128) with stride(2)==1"
             )
         if require_contiguous_heads and t.stride(1) != _KDA_HEAD_DIM:
-            raise ValueError(
-                f"{op_name}: 3D {name} must have stride(1)==128, got stride={t.stride()}"
-            )
-    elif t.ndim == 2:
-        if t.shape != (rows, d_proj) or t.stride(1) != 1:
-            raise ValueError(
-                f"{op_name}: {name} must have shape ({rows}, {d_proj}) with stride(1)==1, "
-                f"got shape={tuple(t.shape)}, stride={t.stride()}"
-            )
+            raise ValueError(f"{op_name}: 3D {name} must have stride(1)==128, got stride={t.stride()}")
     else:
-        raise ValueError(f"{op_name}: {name} must be 2D or 3D, got ndim={t.ndim}")
+        raise ValueError(f"{op_name}: {name} must be 2D or 3D, got ndim={nd}")
 
 
 def _check_norm_weight(op_name: str, norm_weight: torch.Tensor) -> None:
+    dt = norm_weight.dtype
     if (
         norm_weight.ndim != 1
-        or norm_weight.size(0) != _KDA_HEAD_DIM
-        or norm_weight.dtype not in (torch.bfloat16, torch.float32)
+        or norm_weight.shape[0] != _KDA_HEAD_DIM
+        or (dt is not torch.bfloat16 and dt is not torch.float32)
         or not norm_weight.is_contiguous()
     ):
         raise ValueError(
             f"{op_name}: norm_weight must be contiguous bf16/fp32 [128], "
-            f"got shape={tuple(norm_weight.shape)}, dtype={norm_weight.dtype}"
+            f"got shape={tuple(norm_weight.shape)}, dtype={dt}"
         )
 
 
@@ -352,27 +324,34 @@ def _check_gate_inputs(
     require_contiguous_heads: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Validate mutually exclusive `raw_g` vs `(f_a, f_b_weight)` gate inputs."""
-    has_raw_g = raw_g is not None
-    has_fb = (f_a is not None) or (f_b_weight is not None)
-    if has_raw_g == has_fb:
-        raise ValueError(f"{op_name}: specify exactly one of `raw_g` OR `(f_a, f_b_weight)`")
     if raw_g is not None:
+        if f_a is not None or f_b_weight is not None:
+            raise ValueError(f"{op_name}: specify exactly one of `raw_g` OR `(f_a, f_b_weight)`")
         _check_proj_2d_or_3d(
             op_name, "raw_g", raw_g, rows, num_heads, require_contiguous_heads=require_contiguous_heads
         )
-        return raw_g, _dummy(torch.bfloat16, (1, 1), dev), 0
+        return raw_g, get_dummy_tensor(dev, torch.bfloat16, (1, 1)), 0
     if f_a is None or f_b_weight is None:
-        raise ValueError(f"{op_name}: both f_a and f_b_weight are required when raw_g is None")
+        raise ValueError(f"{op_name}: specify exactly one of `raw_g` OR `(f_a, f_b_weight)`")
     d_proj = num_heads * _KDA_HEAD_DIM
-    if f_a.ndim != 2 or f_a.shape != (rows, _KDA_HEAD_DIM) or f_a.dtype != torch.bfloat16 or f_a.stride(1) != 1:
+    if (
+        f_a.ndim != 2
+        or f_a.shape[0] != rows
+        or f_a.shape[1] != _KDA_HEAD_DIM
+        or f_a.dtype is not torch.bfloat16
+        or f_a.stride(1) != 1
+    ):
         raise ValueError(f"{op_name}: f_a must be bfloat16 ({rows}, 128) with stride(1)==1")
     if (
-        f_b_weight.shape != (d_proj, _KDA_HEAD_DIM)
-        or f_b_weight.dtype != torch.bfloat16
+        f_b_weight.ndim != 2
+        or f_b_weight.shape[0] != d_proj
+        or f_b_weight.shape[1] != _KDA_HEAD_DIM
+        or f_b_weight.dtype is not torch.bfloat16
         or not f_b_weight.is_contiguous()
     ):
         raise ValueError(f"{op_name}: f_b_weight must be contiguous bfloat16 ({d_proj}, 128)")
-    _check_align16(op_name, "f_b_weight", f_b_weight)
+    if (f_b_weight.data_ptr() & 15) != 0:
+        raise ValueError(f"{op_name}: f_b_weight must be 16-byte aligned")
     return f_a, f_b_weight, 1
 
 
@@ -384,12 +363,11 @@ def _prepare_kda_mxfp8_outputs(
     dev: torch.device,
     out_q: Optional[torch.Tensor],
     out_sf: Optional[torch.Tensor],
-    inputs: Sequence[torch.Tensor],
     *,
     zero_init_unreferenced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Validate/allocate contiguous OCP MXFP8 `(out_q, out_sf)` outputs and zero-copy uint8 views."""
-    if not isinstance(swizzled, bool):
+    if type(swizzled) is not bool:
         raise ValueError(f"{op_name}: swizzled must be a bool, got {type(swizzled).__name__}")
 
     d_proj = num_heads * _KDA_HEAD_DIM
@@ -403,16 +381,15 @@ def _prepare_kda_mxfp8_outputs(
             out_q_buf = torch.empty((rows, d_proj), dtype=torch.float8_e4m3fn, device=dev)
     else:
         if (
-            not isinstance(out_q, torch.Tensor)
-            or not out_q.is_cuda
-            or out_q.device != dev
-            or out_q.dtype != torch.float8_e4m3fn
+            out_q.device != dev
+            or out_q.dtype is not torch.float8_e4m3fn
+            or out_q.ndim != 2
+            or out_q.shape[0] != rows
+            or out_q.shape[1] != d_proj
             or not out_q.is_contiguous()
-            or out_q.shape != (rows, d_proj)
         ):
             raise ValueError(
-                f"{op_name}: out_q must be contiguous CUDA float8_e4m3fn ({rows}, {d_proj}) on {dev}, "
-                f"got shape={getattr(out_q, 'shape', None)}, dtype={getattr(out_q, 'dtype', None)}"
+                f"{op_name}: out_q must be contiguous CUDA float8_e4m3fn ({rows}, {d_proj}) on {dev}"
             )
         out_q_buf = out_q
 
@@ -423,53 +400,59 @@ def _prepare_kda_mxfp8_outputs(
                 out_sf_buf = torch.zeros((padded_rows, num_groups), dtype=torch.uint8, device=dev)
             else:
                 out_sf_buf = torch.empty((padded_rows, num_groups), dtype=torch.uint8, device=dev)
+            out_sf_arg = out_sf_buf.view(-1)
         else:
+            sf_dt = out_sf.dtype
+            sf_nd = out_sf.ndim
+            sf_ok = (
+                (sf_nd == 2 and out_sf.shape[0] == padded_rows and out_sf.shape[1] == num_groups)
+                or (sf_nd == 1 and out_sf.shape[0] == expected_numel)
+            )
             if (
-                not isinstance(out_sf, torch.Tensor)
-                or not out_sf.is_cuda
-                or out_sf.device != dev
-                or out_sf.dtype not in _MXFP8_SF_DTYPES
+                out_sf.device != dev
+                or (sf_dt is not torch.uint8 and sf_dt not in _MXFP8_SF_DTYPES)
+                or not sf_ok
                 or not out_sf.is_contiguous()
-                or tuple(out_sf.shape) not in ((padded_rows, num_groups), (expected_numel,))
             ):
                 raise ValueError(
                     f"{op_name} (swizzled=True): out_sf must be contiguous CUDA uint8/float8_e8m0fnu on {dev} "
-                    f"of shape ({padded_rows}, {num_groups}) or ({expected_numel},), "
-                    f"got shape={getattr(out_sf, 'shape', None)}, dtype={getattr(out_sf, 'dtype', None)}"
+                    f"of shape ({padded_rows}, {num_groups}) or ({expected_numel},)"
                 )
             out_sf_buf = out_sf
-        out_sf_arg = out_sf_buf.view(torch.uint8).view(-1)
+            sf_u8 = out_sf_buf if sf_dt is torch.uint8 else out_sf_buf.view(torch.uint8)
+            out_sf_arg = sf_u8 if sf_nd == 1 else sf_u8.view(-1)
     else:
         if out_sf is None:
             if zero_init_unreferenced:
                 out_sf_buf = torch.zeros((rows, num_groups), dtype=torch.uint8, device=dev)
             else:
                 out_sf_buf = torch.empty((rows, num_groups), dtype=torch.uint8, device=dev)
+            out_sf_arg = out_sf_buf
         else:
+            sf_dt = out_sf.dtype
             if (
-                not isinstance(out_sf, torch.Tensor)
-                or not out_sf.is_cuda
-                or out_sf.device != dev
-                or out_sf.dtype not in _MXFP8_SF_DTYPES
+                out_sf.device != dev
+                or (sf_dt is not torch.uint8 and sf_dt not in _MXFP8_SF_DTYPES)
+                or out_sf.ndim != 2
+                or out_sf.shape[0] != rows
+                or out_sf.shape[1] != num_groups
                 or not out_sf.is_contiguous()
-                or out_sf.shape != (rows, num_groups)
             ):
                 raise ValueError(
                     f"{op_name} (swizzled=False): out_sf must be contiguous CUDA uint8/float8_e8m0fnu on {dev} "
-                    f"of shape ({rows}, {num_groups}), "
-                    f"got shape={getattr(out_sf, 'shape', None)}, dtype={getattr(out_sf, 'dtype', None)}"
+                    f"of shape ({rows}, {num_groups})"
                 )
             out_sf_buf = out_sf
-        out_sf_arg = out_sf_buf.view(torch.uint8).view(rows, num_groups)
+            out_sf_arg = out_sf_buf if sf_dt is torch.uint8 else out_sf_buf.view(torch.uint8)
 
     if rows > 0:
-        _check_align16(op_name, "out_q", out_q_buf)
+        ptr_or = out_q_buf.data_ptr()
         if swizzled:
-            _check_align16(op_name, "out_sf", out_sf_buf)
+            ptr_or |= out_sf_buf.data_ptr()
+        if (ptr_or & 15) != 0:
+            raise ValueError(f"{op_name}: out_q (and swizzled out_sf) must be 16-byte aligned")
 
-    _check_non_overlapping(op_name, [out_q_buf, out_sf_buf], inputs)
-    out_q_arg = out_q_buf.view(torch.uint8).view(rows, d_proj)
-    return out_q_buf, out_sf_buf, out_q_arg, out_sf_arg
+    return out_q_buf, out_sf_buf, out_q_buf.view(torch.uint8), out_sf_arg
 
 
 # ---------------------------------------------------------------------------
@@ -548,23 +531,22 @@ def kda_causal_conv1d_prefill(
         raise ValueError(f"{op}: T={t_total} must be 0 when num_seqs=0")
 
     dev = qkv.device
+    if dev.type != "cuda":
+        raise ValueError(f"{op}: expected CUDA tensors, got device={dev}")
     w = _normalize_conv_weight(op, conv_weight, dim3)
     cs_view, _ = _normalize_conv_state(op, conv_state, dim3, conv_layout)
     in_idx = out_state_indices if in_state_indices is None else in_state_indices
     _check_index_1d(op, "out_state_indices", out_state_indices, num_seqs)
     if in_idx is not out_state_indices:
         _check_index_1d(op, "in_state_indices", in_idx, num_seqs)
-    _check_same_cuda(op, dev, w, conv_state, cu_seqlens, in_idx, out_state_indices)
 
     if bias is not None:
-        if bias.ndim != 1 or bias.size(0) != dim3 or bias.dtype != torch.float32 or not bias.is_contiguous():
+        if bias.ndim != 1 or bias.shape[0] != dim3 or bias.dtype is not torch.float32 or not bias.is_contiguous():
             raise ValueError(f"{op}: bias must be contiguous float32 [{dim3}]")
-        if bias.device != dev:
-            raise ValueError(f"{op}: bias must be on {dev}, got {bias.device}")
         _check_align16(op, "bias", bias)
         bias_arg, has_bias = bias, 1
     else:
-        bias_arg, has_bias = _dummy(torch.float32, (1,), dev), 0
+        bias_arg, has_bias = get_dummy_tensor(dev, torch.float32, (1,)), 0
 
     has_init_arg, use_has_init = _check_has_init(op, has_initial_state, num_seqs, dev)
 
@@ -575,11 +557,9 @@ def kda_causal_conv1d_prefill(
     if checkpoint_offsets is not None and checkpoint_state_indices is not None:
         _check_index_1d(op, "checkpoint_offsets", checkpoint_offsets, num_seqs)
         _check_index_1d(op, "checkpoint_state_indices", checkpoint_state_indices, num_seqs)
-        if checkpoint_offsets.device != dev or checkpoint_state_indices.device != dev:
-            raise ValueError(f"{op}: checkpoint tensors must be on {dev}")
         ckpt_off_arg, ckpt_idx_arg, has_ckpts = checkpoint_offsets, checkpoint_state_indices, 1
     else:
-        ckpt_off_arg = _dummy(torch.int32, (1,), dev)
+        ckpt_off_arg = get_dummy_tensor(dev, torch.int32, (1,))
         ckpt_idx_arg = ckpt_off_arg
         has_ckpts = 0
 
@@ -588,33 +568,20 @@ def kda_causal_conv1d_prefill(
         packed = torch.empty((3, t_total, d_proj), dtype=torch.bfloat16, device=dev)
         oq, ok, ov = packed[0], packed[1], packed[2]
     else:
-        user_outs: list[torch.Tensor] = []
         outs: list[torch.Tensor] = []
         for name, o in (("out_q", out_q), ("out_k", out_k), ("out_v", out_v)):
             if o is None:
                 o = torch.empty((t_total, d_proj), dtype=torch.bfloat16, device=dev)
             else:
-                if o.shape != (t_total, d_proj) or o.dtype != torch.bfloat16 or not o.is_contiguous():
-                    raise ValueError(
-                        f"{op}: {name} must be contiguous bfloat16 ({t_total}, {d_proj}), "
-                        f"got shape={tuple(o.shape)}, dtype={o.dtype}, contiguous={o.is_contiguous()}"
-                    )
+                if o.ndim != 2 or o.shape[0] != t_total or o.shape[1] != d_proj or o.dtype is not torch.bfloat16 or not o.is_contiguous():
+                    raise ValueError(f"{op}: {name} must be contiguous bfloat16 ({t_total}, {d_proj})")
                 if o.device != dev:
                     raise ValueError(f"{op}: {name} must be on {dev}, got {o.device}")
                 _check_align16(op, name, o)
-                user_outs.append(o)
             outs.append(o)
         oq, ok, ov = outs[0], outs[1], outs[2]
-        inps = [qkv, w, conv_state, cu_seqlens, in_idx, out_state_indices]
-        if bias is not None:
-            inps.append(bias)
-        if checkpoint_offsets is not None:
-            inps.append(checkpoint_offsets)
-        if checkpoint_state_indices is not None:
-            inps.append(checkpoint_state_indices)
-        _check_non_overlapping(op, user_outs, inps)
 
-    fn = _get_fn(op, _CONV_STATE_DTYPE_KEYS[conv_state.dtype], dev)
+    fn = _get_fn(op, _CONV_STATE_DTYPE_KEYS[conv_state.dtype], dev.index)
     if t_total == 0 or num_seqs == 0:
         return oq, ok, ov
 
@@ -688,56 +655,55 @@ def kda_chunk_prefill(
             raise ValueError(f"{op}: {name} must be contiguous bfloat16 ({t_total}, {num_heads}, 128)")
 
     dev = q.device
+    if dev.type != "cuda":
+        raise ValueError(f"{op}: expected CUDA tensors, got device={dev}")
     has_raw_g = raw_g is not None
     has_fb = (f_a is not None) or (f_b_weight is not None)
     if has_raw_g == has_fb:
         raise ValueError(f"{op}: specify exactly one of `raw_g` OR `(f_a, f_b_weight)`")
     if raw_g is not None:
-        if raw_g.shape != (t_total, num_heads, _KDA_HEAD_DIM) or raw_g.dtype != torch.bfloat16 or not raw_g.is_contiguous():
+        if raw_g.shape != (t_total, num_heads, _KDA_HEAD_DIM) or raw_g.dtype is not torch.bfloat16 or not raw_g.is_contiguous():
             raise ValueError(f"{op}: raw_g must be contiguous bfloat16 ({t_total}, {num_heads}, 128)")
-        raw_g_or_fa, fb_w_arg, fuse_fb = raw_g, _dummy(torch.bfloat16, (1, 1), dev), 0
+        raw_g_or_fa, fb_w_arg, fuse_fb = raw_g, get_dummy_tensor(dev, torch.bfloat16, (1, 1)), 0
     else:
         if f_a is None or f_b_weight is None:
             raise ValueError(f"{op}: both f_a and f_b_weight are required when raw_g is None")
         d_proj = num_heads * _KDA_HEAD_DIM
-        if f_a.ndim != 2 or f_a.shape != (t_total, _KDA_HEAD_DIM) or f_a.dtype != torch.bfloat16 or f_a.stride(1) != 1:
+        if f_a.ndim != 2 or f_a.shape != (t_total, _KDA_HEAD_DIM) or f_a.dtype is not torch.bfloat16 or f_a.stride(1) != 1:
             raise ValueError(f"{op}: f_a must be bfloat16 ({t_total}, 128) with stride(1)==1")
         if (
             f_b_weight.shape != (d_proj, _KDA_HEAD_DIM)
-            or f_b_weight.dtype != torch.bfloat16
+            or f_b_weight.dtype is not torch.bfloat16
             or not f_b_weight.is_contiguous()
         ):
             raise ValueError(f"{op}: f_b_weight must be contiguous bfloat16 ({d_proj}, 128)")
         _check_align16(op, "f_b_weight", f_b_weight)
         raw_g_or_fa, fb_w_arg, fuse_fb = f_a, f_b_weight, 1
 
-    if raw_beta.shape != (t_total, num_heads) or raw_beta.dtype != torch.bfloat16:
+    if raw_beta.shape != (t_total, num_heads) or raw_beta.dtype is not torch.bfloat16:
         raise ValueError(f"{op}: raw_beta must be bfloat16 ({t_total}, {num_heads})")
-    if a_log.shape != (num_heads,) or a_log.dtype != torch.float32 or not a_log.is_contiguous():
+    if a_log.ndim != 1 or a_log.shape[0] != num_heads or a_log.dtype is not torch.float32 or not a_log.is_contiguous():
         raise ValueError(f"{op}: a_log must be contiguous float32 ({num_heads},)")
     _check_dt_bias(op, dt_bias, num_heads)
     state_key = _check_ssm_state(op, ssm_state, num_heads, slot_elem_div=16)
 
-    if cu_seqlens.ndim != 1 or cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
+    if cu_seqlens.ndim != 1 or cu_seqlens.dtype is not torch.int32 or not cu_seqlens.is_contiguous():
         raise ValueError(f"{op}: cu_seqlens must be contiguous 1D int32")
-    num_seqs = cu_seqlens.size(0) - 1
+    num_seqs = cu_seqlens.shape[0] - 1
     if num_seqs < 1:
-        raise ValueError(f"{op}: cu_seqlens must have length >= 2 (N >= 1), got {cu_seqlens.size(0)}")
+        raise ValueError(f"{op}: cu_seqlens must have length >= 2 (N >= 1), got {cu_seqlens.shape[0]}")
 
     in_idx = out_state_indices if in_state_indices is None else in_state_indices
     _check_index_1d(op, "out_state_indices", out_state_indices, num_seqs)
     if in_idx is not out_state_indices:
         _check_index_1d(op, "in_state_indices", in_idx, num_seqs)
-    _check_same_cuda(
-        op, dev, k, v, raw_g_or_fa, fb_w_arg, raw_beta, a_log, dt_bias, ssm_state, cu_seqlens, in_idx, out_state_indices
-    )
-    _check_align16(op, "dt_bias", dt_bias)
+    ptr_or = dt_bias.data_ptr()
     if t_total > 0:
-        _check_align16(op, "q", q)
-        _check_align16(op, "k", k)
-        _check_align16(op, "v", v)
+        ptr_or |= q.data_ptr() | k.data_ptr() | v.data_ptr()
         if fuse_fb == 0:
-            _check_align16(op, "raw_g", raw_g_or_fa)
+            ptr_or |= raw_g_or_fa.data_ptr()
+    if (ptr_or & 15) != 0:
+        raise ValueError(f"{op}: q, k, v, raw_g, dt_bias must be 16-byte aligned")
 
     has_init_arg, use_has_init = _check_has_init(op, has_initial_state, num_seqs, dev)
     use_lb, lb_val = _check_lower_bound(op, lower_bound)
@@ -750,31 +716,25 @@ def kda_chunk_prefill(
     if checkpoint_offsets is not None and checkpoint_state_indices is not None:
         _check_index_1d(op, "checkpoint_offsets", checkpoint_offsets, num_seqs)
         _check_index_1d(op, "checkpoint_state_indices", checkpoint_state_indices, num_seqs)
-        if checkpoint_offsets.device != dev or checkpoint_state_indices.device != dev:
-            raise ValueError(f"{op}: checkpoint tensors must be on {dev}")
         ckpt_off_arg, ckpt_idx_arg, has_ckpts = checkpoint_offsets, checkpoint_state_indices, 1
     else:
-        ckpt_off_arg = _dummy(torch.int32, (1,), dev)
+        ckpt_off_arg = get_dummy_tensor(dev, torch.int32, (1,))
         ckpt_idx_arg = ckpt_off_arg
         has_ckpts = 0
 
     if out is None:
         out_t = torch.empty((t_total, num_heads, _KDA_HEAD_DIM), dtype=torch.bfloat16, device=dev)
     else:
-        if out.shape != (t_total, num_heads, _KDA_HEAD_DIM) or out.dtype != torch.bfloat16 or not out.is_contiguous():
+        if out.shape != (t_total, num_heads, _KDA_HEAD_DIM) or out.dtype is not torch.bfloat16 or not out.is_contiguous():
             raise ValueError(f"{op}: out must be contiguous bfloat16 ({t_total}, {num_heads}, 128)")
         if out.device != dev:
             raise ValueError(f"{op}: out must be on {dev}, got {out.device}")
         _check_align16(op, "out", out)
-        inps = [q, k, v, raw_g_or_fa, raw_beta, ssm_state]
-        if fuse_fb != 0:
-            inps.append(fb_w_arg)
-        _check_non_overlapping(op, [out], inps)
         out_t = out
 
-    fn = _get_fn(op, state_key, dev)
+    fn = _get_fn(op, state_key, dev.index)
     ws_bytes = kda_chunk_prefill_workspace_bytes(t_total, num_heads, num_seqs)
-    ws = get_workspace("kda_chunk_prefill", ws_bytes, dev) if ws_bytes > 0 else _dummy(torch.uint8, (1,), dev)
+    ws = get_workspace("kda_chunk_prefill", ws_bytes, dev) if ws_bytes > 0 else get_dummy_tensor(dev, torch.uint8, (1,))
 
     fn(
         q,
@@ -838,34 +798,37 @@ def kda_fused_decode(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """1-token fully fused KDA decode (`[f_b_proj] + conv1d + gate + L2Norm + step + o_norm [+ MXFP8]`)."""
     op = "kda_fused_decode"
-    if not isinstance(out_mxfp8, bool):
+    if type(out_mxfp8) is not bool:
         raise ValueError(f"{op}: out_mxfp8 must be a bool, got {type(out_mxfp8).__name__}")
     if not out_mxfp8:
         if out_q is not None or out_sf is not None:
             raise ValueError(f"{op}: out_q and out_sf require out_mxfp8=True")
     elif out is not None:
         raise ValueError(f"{op}: out must be None when out_mxfp8=True; use out_q/out_sf")
-    if qkv.ndim != 2 or qkv.dtype != torch.bfloat16 or qkv.stride(1) != 1:
-        raise ValueError(
-            f"{op}: qkv must be 2D bfloat16 with stride(1)==1, "
-            f"got shape={tuple(qkv.shape)}, dtype={qkv.dtype}, stride={qkv.stride()}"
-        )
+    if qkv.ndim != 2 or qkv.dtype is not torch.bfloat16 or qkv.stride(1) != 1:
+        raise ValueError(f"{op}: qkv must be 2D bfloat16 with stride(1)==1")
     b_size, dim3 = qkv.shape
     if dim3 == 0 or (dim3 % (3 * _KDA_HEAD_DIM)) != 0:
         raise ValueError(f"{op}: qkv.size(1) must be 3*H*128, got {dim3}")
     num_heads = dim3 // (3 * _KDA_HEAD_DIM)
     dev = qkv.device
+    if dev.type != "cuda":
+        raise ValueError(f"{op}: expected CUDA tensors, got device={dev}")
     raw_g_or_fa, fb_w_arg, fuse_fb = _check_gate_inputs(
         op, b_size, num_heads, dev, raw_g, f_a, f_b_weight
     )
 
-    if raw_beta.shape != (b_size, num_heads) or raw_beta.dtype != torch.bfloat16 or (
-        num_heads > 1 and raw_beta.stride(1) != 1
+    if (
+        raw_beta.ndim != 2
+        or raw_beta.shape[0] != b_size
+        or raw_beta.shape[1] != num_heads
+        or raw_beta.dtype is not torch.bfloat16
+        or (num_heads > 1 and raw_beta.stride(1) != 1)
     ):
         raise ValueError(f"{op}: raw_beta must be bfloat16 ({b_size}, {num_heads}) with stride(1)==1")
     _check_proj_2d_or_3d(op, "o_gate", o_gate, b_size, num_heads)
     w = _normalize_conv_weight(op, conv_weight, dim3)
-    if a_log.shape != (num_heads,) or a_log.dtype != torch.float32 or not a_log.is_contiguous():
+    if a_log.ndim != 1 or a_log.shape[0] != num_heads or a_log.dtype is not torch.float32 or not a_log.is_contiguous():
         raise ValueError(f"{op}: a_log must be contiguous float32 ({num_heads},)")
     _check_dt_bias(op, dt_bias, num_heads)
     _check_norm_weight(op, norm_weight)
@@ -876,22 +839,6 @@ def kda_fused_decode(
     _check_index_1d(op, "out_state_indices", out_state_indices, b_size)
     if in_idx is not out_state_indices:
         _check_index_1d(op, "in_state_indices", in_idx, b_size)
-    _check_same_cuda(
-        op,
-        dev,
-        raw_g_or_fa,
-        fb_w_arg,
-        raw_beta,
-        o_gate,
-        w,
-        a_log,
-        dt_bias,
-        norm_weight,
-        conv_state,
-        ssm_state,
-        in_idx,
-        out_state_indices,
-    )
     has_init_arg, use_has_init = _check_has_init(op, has_initial_state, b_size, dev)
 
     use_lb, lb_val = _check_lower_bound(op, lower_bound)
@@ -899,28 +846,10 @@ def kda_fused_decode(
     eps = _check_f32_scalar(op, "norm_eps", norm_eps, positive=True)
 
     if out_mxfp8:
-        inps = [
-            qkv,
-            raw_g_or_fa,
-            raw_beta,
-            o_gate,
-            w,
-            a_log,
-            dt_bias,
-            norm_weight,
-            conv_state,
-            ssm_state,
-            in_idx,
-            out_state_indices,
-        ]
-        if fuse_fb != 0:
-            inps.append(fb_w_arg)
-        if use_has_init != 0:
-            inps.append(has_init_arg)
         out_q_buf, out_sf_buf, out_q_arg, out_sf_arg = _prepare_kda_mxfp8_outputs(
-            op, b_size, num_heads, swizzled, dev, out_q, out_sf, inps
+            op, b_size, num_heads, swizzled, dev, out_q, out_sf
         )
-        fn = _get_fn(op, _STATE_DTYPE_MXFP8_KEYS[ssm_state.dtype], dev)
+        fn = _get_fn(op, _STATE_DTYPE_MXFP8_KEYS[ssm_state.dtype], dev.index)
         if b_size == 0:
             return out_q_buf, out_sf_buf
         fn(
@@ -953,14 +882,20 @@ def kda_fused_decode(
     if out is None:
         out_t = torch.empty((b_size, num_heads, _KDA_HEAD_DIM), dtype=torch.bfloat16, device=dev)
     else:
-        if out.shape != (b_size, num_heads, _KDA_HEAD_DIM) or out.dtype != torch.bfloat16 or out.stride(2) != 1:
+        if (
+            out.ndim != 3
+            or out.shape[0] != b_size
+            or out.shape[1] != num_heads
+            or out.shape[2] != _KDA_HEAD_DIM
+            or out.dtype is not torch.bfloat16
+            or out.stride(2) != 1
+        ):
             raise ValueError(f"{op}: out must be bfloat16 ({b_size}, {num_heads}, 128) with stride(2)==1")
         if out.device != dev:
             raise ValueError(f"{op}: out must be on {dev}, got {out.device}")
-        _check_non_overlapping(op, [out], [qkv, raw_g_or_fa, raw_beta, o_gate, conv_state, ssm_state])
         out_t = out
 
-    fn = _get_fn(op, state_key, dev)
+    fn = _get_fn(op, state_key, dev.index)
     fn(
         qkv,
         raw_g_or_fa,
@@ -1054,66 +989,54 @@ def kda_recoverssm_verify(
     Requires `conv_state` length `>= max_Q + 2` (where `max_Q = correction_cache.size(2)`).
     """
     op = "kda_recoverssm_verify"
-    if not isinstance(out_mxfp8, bool):
+    if type(out_mxfp8) is not bool:
         raise ValueError(f"{op}: out_mxfp8 must be a bool, got {type(out_mxfp8).__name__}")
     if not out_mxfp8:
         if out_q is not None or out_sf is not None:
             raise ValueError(f"{op}: out_q and out_sf require out_mxfp8=True")
     elif out is not None:
         raise ValueError(f"{op}: out must be None when out_mxfp8=True; use out_q/out_sf")
-    if qkv.ndim != 2 or qkv.dtype != torch.bfloat16 or qkv.stride(1) != 1:
-        raise ValueError(
-            f"{op}: qkv must be 2D bfloat16 with stride(1)==1, "
-            f"got shape={tuple(qkv.shape)}, dtype={qkv.dtype}, stride={qkv.stride()}"
-        )
+    if qkv.ndim != 2 or qkv.dtype is not torch.bfloat16 or qkv.stride(1) != 1:
+        raise ValueError(f"{op}: qkv must be 2D bfloat16 with stride(1)==1")
     t_total, dim3 = qkv.shape
     if dim3 == 0 or (dim3 % (3 * _KDA_HEAD_DIM)) != 0:
         raise ValueError(f"{op}: qkv.size(1) must be 3*H*128, got {dim3}")
     num_heads = dim3 // (3 * _KDA_HEAD_DIM)
 
-    if state_indices.ndim != 1 or state_indices.dtype != torch.int32 or not state_indices.is_contiguous():
+    if state_indices.ndim != 1 or state_indices.dtype is not torch.int32 or not state_indices.is_contiguous():
         raise ValueError(f"{op}: state_indices must be contiguous 1D int32")
-    b_size = state_indices.size(0)
+    b_size = state_indices.shape[0]
     _check_index_1d(op, "record_rows", record_rows, b_size)
 
     dev = qkv.device
+    if dev.type != "cuda":
+        raise ValueError(f"{op}: expected CUDA tensors, got device={dev}")
     if token_indx is not None:
         if (
             token_indx.ndim != 1
-            or token_indx.dtype not in (torch.int32, torch.int64)
+            or (token_indx.dtype is not torch.int32 and token_indx.dtype is not torch.int64)
             or not token_indx.is_contiguous()
         ):
-            raise ValueError(
-                f"{op}: token_indx must be contiguous 1D int32 or int64, "
-                f"got shape={tuple(token_indx.shape)}, dtype={token_indx.dtype}, "
-                f"contiguous={token_indx.is_contiguous()}"
-            )
-        if token_indx.size(0) > t_total:
-            raise ValueError(
-                f"{op}: token_indx length ({token_indx.size(0)}) exceeds T_total ({t_total})"
-            )
+            raise ValueError(f"{op}: token_indx must be contiguous 1D int32 or int64")
+        n_logical = token_indx.shape[0]
+        if n_logical > t_total:
+            raise ValueError(f"{op}: token_indx length ({n_logical}) exceeds T_total ({t_total})")
         tok_idx_arg, has_token_indx = token_indx, 1
-        n_logical = token_indx.size(0)
     else:
-        tok_idx_arg, has_token_indx = _dummy(torch.int32, (1,), dev), 0
+        tok_idx_arg, has_token_indx = get_dummy_tensor(dev, torch.int32, (1,)), 0
         n_logical = t_total
 
     if query_start_loc is None:
         if b_size == 0:
             if n_logical != 0:
                 raise ValueError(f"{op}: logical tokens={n_logical} must be 0 when B=0")
-            qsl = torch.zeros((1,), dtype=torch.int32, device=dev)
+            qsl = _get_uniform_qsl(dev, 0, 0)
         else:
             if (n_logical % b_size) != 0:
                 raise ValueError(
-                    f"{op}: logical tokens={n_logical} must be divisible by B={b_size} "
-                    f"when query_start_loc is None"
+                    f"{op}: logical tokens={n_logical} must be divisible by B={b_size} when query_start_loc is None"
                 )
-            q_uniform = n_logical // b_size
-            if q_uniform == 0:
-                qsl = torch.zeros((b_size + 1,), dtype=torch.int32, device=dev)
-            else:
-                qsl = torch.arange(0, n_logical + 1, q_uniform, dtype=torch.int32, device=dev)
+            qsl = _get_uniform_qsl(dev, b_size, n_logical // b_size)
     else:
         _check_index_1d(op, "query_start_loc", query_start_loc, b_size + 1)
         qsl = query_start_loc
@@ -1130,48 +1053,50 @@ def kda_recoverssm_verify(
         _check_norm_weight(op, norm_weight)
         og_arg, nw_arg, fuse_onorm = o_gate, norm_weight, 1
     else:
-        og_arg = _dummy(torch.bfloat16, (1, 1), dev)
-        nw_arg = _dummy(torch.bfloat16, (1,), dev)
+        og_arg = get_dummy_tensor(dev, torch.bfloat16, (1, 1))
+        nw_arg = get_dummy_tensor(dev, torch.bfloat16, (1,))
         fuse_onorm = 0
 
     if pending_accepted is not None:
-        if (
-            pending_accepted.ndim != 1
-            or pending_accepted.dtype != torch.int32
-            or not pending_accepted.is_contiguous()
-        ):
+        if pending_accepted.ndim != 1 or pending_accepted.dtype is not torch.int32 or not pending_accepted.is_contiguous():
             raise ValueError(f"{op}: pending_accepted must be contiguous 1D int32")
         pend_arg, use_deferred = pending_accepted, 1
     else:
-        pend_arg, use_deferred = _dummy(torch.int32, (1,), dev), 0
+        pend_arg, use_deferred = get_dummy_tensor(dev, torch.int32, (1,)), 0
 
-    if raw_beta.shape != (t_total, num_heads) or raw_beta.dtype != torch.bfloat16 or raw_beta.stride(1) != 1:
+    if (
+        raw_beta.ndim != 2
+        or raw_beta.shape[0] != t_total
+        or raw_beta.shape[1] != num_heads
+        or raw_beta.dtype is not torch.bfloat16
+        or raw_beta.stride(1) != 1
+    ):
         raise ValueError(f"{op}: raw_beta must be bfloat16 ({t_total}, {num_heads}) with stride(1)==1")
     w = _normalize_conv_weight(op, conv_weight, dim3)
-    if a_log.shape != (num_heads,) or a_log.dtype != torch.float32 or not a_log.is_contiguous():
+    if a_log.ndim != 1 or a_log.shape[0] != num_heads or a_log.dtype is not torch.float32 or not a_log.is_contiguous():
         raise ValueError(f"{op}: a_log must be contiguous float32 ({num_heads},)")
     _check_dt_bias(op, dt_bias, num_heads)
 
     if (
         correction_cache.ndim != 4
-        or correction_cache.dtype != torch.float32
+        or correction_cache.dtype is not torch.float32
         or correction_cache.stride(3) != 1
-        or correction_cache.size(1) != num_heads
-        or correction_cache.size(3) != _KDA_HEAD_DIM
+        or correction_cache.shape[1] != num_heads
+        or correction_cache.shape[3] != _KDA_HEAD_DIM
     ):
         raise ValueError(
             f"{op}: correction_cache must be float32 [max_reqs, {num_heads}, max_Q, 128] with stride(3)==1"
         )
-    max_q = correction_cache.size(2)
+    max_q = correction_cache.shape[2]
     if max_q < 1 or max_q > 8:
         raise ValueError(f"{op}: correction_cache.size(2) (max_Q) must be in [1, 8], got {max_q}")
     if (
         key_gate_cache.ndim != 4
-        or key_gate_cache.dtype != torch.bfloat16
+        or key_gate_cache.dtype is not torch.bfloat16
         or key_gate_cache.stride(3) != 1
-        or key_gate_cache.size(1) != num_heads
-        or key_gate_cache.size(2) != max_q
-        or key_gate_cache.size(3) != 2 * _KDA_HEAD_DIM
+        or key_gate_cache.shape[1] != num_heads
+        or key_gate_cache.shape[2] != max_q
+        or key_gate_cache.shape[3] != 2 * _KDA_HEAD_DIM
     ):
         raise ValueError(
             f"{op}: key_gate_cache must be bfloat16 [max_reqs, {num_heads}, {max_q}, 256] with stride(3)==1"
@@ -1182,59 +1107,12 @@ def kda_recoverssm_verify(
     cs_view, _ = _normalize_conv_state(op, conv_state, dim3, conv_layout, min_state_len=max_q + 2)
     state_key = _check_ssm_state(op, ssm_state, num_heads, allow_strided_head=True)
 
-    _check_same_cuda(
-        op,
-        dev,
-        raw_g_or_fa,
-        fb_w_arg,
-        raw_beta,
-        og_arg,
-        w,
-        a_log,
-        dt_bias,
-        nw_arg,
-        conv_state,
-        ssm_state,
-        state_indices,
-        qsl,
-        record_rows,
-        pend_arg,
-        correction_cache,
-        key_gate_cache,
-        tok_idx_arg,
-    )
-
     use_lb, lb_val = _check_lower_bound(op, lower_bound)
     sc = (_KDA_HEAD_DIM ** -0.5) if scale is None else _check_f32_scalar(op, "scale", scale)
     eps = _check_f32_scalar(op, "norm_eps", norm_eps, positive=True)
 
     if out_mxfp8:
-        inps = [
-            qkv,
-            raw_g_or_fa,
-            raw_beta,
-            w,
-            a_log,
-            dt_bias,
-            conv_state,
-            ssm_state,
-            state_indices,
-            qsl,
-            record_rows,
-            correction_cache,
-            key_gate_cache,
-        ]
-        if fuse_fb != 0:
-            inps.append(fb_w_arg)
-        if o_gate is not None:
-            inps.append(o_gate)
-        if norm_weight is not None:
-            inps.append(norm_weight)
-        if pending_accepted is not None:
-            inps.append(pending_accepted)
-        if token_indx is not None:
-            inps.append(token_indx)
-        zero_unreferenced = token_indx is not None and token_indx.size(0) < t_total
+        zero_unreferenced = token_indx is not None and n_logical < t_total
         out_q_buf, out_sf_buf, out_q_arg, out_sf_arg = _prepare_kda_mxfp8_outputs(
             op,
             t_total,
@@ -1243,10 +1121,9 @@ def kda_recoverssm_verify(
             dev,
             out_q,
             out_sf,
-            inps,
             zero_init_unreferenced=zero_unreferenced,
         )
-        fn = _get_fn(op, _STATE_DTYPE_MXFP8_KEYS[ssm_state.dtype], dev)
+        fn = _get_fn(op, _STATE_DTYPE_MXFP8_KEYS[ssm_state.dtype], dev.index)
         if t_total == 0:
             return out_q_buf, out_sf_buf
         fn(
@@ -1283,7 +1160,7 @@ def kda_recoverssm_verify(
         return out_q_buf, out_sf_buf
 
     if out is None:
-        if token_indx is not None and token_indx.size(0) < t_total:
+        if token_indx is not None and n_logical < t_total:
             out_t = torch.zeros((t_total, num_heads, _KDA_HEAD_DIM), dtype=torch.bfloat16, device=dev)
         else:
             out_t = torch.empty((t_total, num_heads, _KDA_HEAD_DIM), dtype=torch.bfloat16, device=dev)
@@ -1291,15 +1168,9 @@ def kda_recoverssm_verify(
         _check_proj_2d_or_3d(op, "out", out, t_total, num_heads, require_contiguous_heads=True)
         if out.device != dev:
             raise ValueError(f"{op}: out must be on {dev}, got {out.device}")
-        inps = [qkv, raw_g_or_fa, raw_beta, conv_state, ssm_state, correction_cache, key_gate_cache]
-        if o_gate is not None:
-            inps.append(o_gate)
-        if token_indx is not None:
-            inps.append(token_indx)
-        _check_non_overlapping(op, [out], inps)
         out_t = out
 
-    fn = _get_fn(op, state_key, dev)
+    fn = _get_fn(op, state_key, dev.index)
     fn(
         qkv,
         raw_g_or_fa,
@@ -1432,7 +1303,8 @@ def pack_kda_recoverssm_commit_table(
         kg = key_gate_caches[l_idx]
         al = a_logs[l_idx]
         db = dt_biases[l_idx]
-        _check_same_cuda(op, dev, cs, ss, uc, kg, al, db)
+        if cs.device != dev or ss.device != dev or uc.device != dev or kg.device != dev or al.device != dev or db.device != dev:
+            raise ValueError(f"{op}: layer {l_idx} tensors must all be on {dev}")
         if ss.dtype != state_dtype:
             raise ValueError(f"{op}: ssm_states[{l_idx}] dtype {ss.dtype} != {state_dtype}")
         if cs.dtype != conv_dtype:
@@ -1570,7 +1442,6 @@ def kda_recoverssm_commit(
     _check_index_1d(op, "src_state_indices", src_state_indices, b_size)
     _check_index_1d(op, "final_state_indices", final_state_indices, b_size)
     _check_index_1d(op, "record_rows", record_rows, b_size)
-    _check_same_cuda(op, dev, src_state_indices, final_state_indices, record_rows, commit_lens)
 
     if (boundary_state_indices is None) != (boundary_recovery_lens is None):
         raise ValueError(
@@ -1579,16 +1450,14 @@ def kda_recoverssm_commit(
     if boundary_state_indices is not None and boundary_recovery_lens is not None:
         _check_index_1d(op, "boundary_state_indices", boundary_state_indices, b_size)
         _check_index_1d(op, "boundary_recovery_lens", boundary_recovery_lens, b_size)
-        if boundary_state_indices.device != dev or boundary_recovery_lens.device != dev:
-            raise ValueError(f"{op}: boundary tensors must be on {dev}")
         bnd_idx_arg, bnd_len_arg, has_boundary = boundary_state_indices, boundary_recovery_lens, 1
     else:
-        bnd_idx_arg = _dummy(torch.int32, (1,), dev)
+        bnd_idx_arg = get_dummy_tensor(dev, torch.int32, (1,))
         bnd_len_arg = bnd_idx_arg
         has_boundary = 0
 
     use_lb, lb_val = _check_lower_bound(op, lower_bound)
-    fn = _get_fn(op, _STATE_DTYPE_KEYS[tbl.state_dtype], dev)
+    fn = _get_fn(op, _STATE_DTYPE_KEYS[tbl.state_dtype], dev.index)
     fn(
         tbl.conv_ptrs,
         tbl.conv_slot_strides_elems,
@@ -1730,11 +1599,10 @@ def kda_state_copy(
     dev = tbl.device
     if src_indices.ndim != 1 or src_indices.dtype != torch.int32 or not src_indices.is_contiguous():
         raise ValueError(f"{op}: src_indices must be contiguous 1D int32")
-    num_pairs = src_indices.size(0)
+    num_pairs = src_indices.shape[0]
     _check_index_1d(op, "dst_indices", dst_indices, num_pairs)
-    _check_same_cuda(op, dev, src_indices, dst_indices)
 
-    fn = _get_fn(op, _STATE_COPY_KEY, dev)
+    fn = _get_fn(op, _STATE_COPY_KEY, dev.index)
     if num_pairs == 0:
         return
     fn(

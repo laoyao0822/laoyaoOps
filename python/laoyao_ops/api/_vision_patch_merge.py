@@ -7,18 +7,18 @@ kernel launch with strict fail-fast validation and zero silent fallback.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops.api.norm import _buffers_overlap
 
 __all__ = ["vision_patch_merge"]
 
 _INT32_MAX = (1 << 31) - 1
 _VISION_PATCH_MERGE_KEY: StaticKey = canonicalize_key(dtype="bf16")
+_FN_CACHE: dict[int, Any] = register_kernel_cache({})
 
 
 def vision_patch_merge(
@@ -163,15 +163,13 @@ def vision_patch_merge(
             )
         if n_merged > 0 and (out.data_ptr() & 15) != 0:
             raise ValueError(f"{op_name}: out must be 16-byte aligned")
-        if (
-            _buffers_overlap(out, x)
-            or _buffers_overlap(out, merge_idx)
-            or (counts is not None and _buffers_overlap(out, counts))
-        ):
-            raise ValueError(f"{op_name}: out must not overlap x, merge_idx, or counts")
         out_buf = out
 
-    aot_fn = require_aot_kernel(op_name, _VISION_PATCH_MERGE_KEY, device_index=dev.index)
+    dev_idx = dev.index
+    aot_fn = _FN_CACHE.get(dev_idx)
+    if aot_fn is None:
+        aot_fn = require_aot_kernel(op_name, _VISION_PATCH_MERGE_KEY, device_index=dev_idx)
+        _FN_CACHE[dev_idx] = aot_fn
     if n_merged == 0:
         return out_buf
 

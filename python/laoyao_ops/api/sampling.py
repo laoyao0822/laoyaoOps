@@ -7,13 +7,13 @@ workspaces (self-resetting counters, CUDA Graph safe).
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_typed_workspace, get_workspace
+from laoyao_ops._core.workspace import get_dummy_tensor, get_typed_workspace, get_workspace
 from laoyao_ops.api._dspark_markov import dspark_markov_sample_step
 from laoyao_ops.api._topk_topp_mask import top_k_top_p_mask_logits
 from laoyao_ops.kernels.sm100.basic.dspark_sampling import (
@@ -52,26 +52,16 @@ _KEY_FP32: StaticKey = canonicalize_key(dtype="fp32")
 _KEY_REJ_GREEDY: StaticKey = canonicalize_key(mode="greedy")
 _KEY_REJ_LOGITS: StaticKey = canonicalize_key(mode="logits")
 _KEY_REJ_PROBS: StaticKey = canonicalize_key(mode="probs")
-
-def _dummy(dtype: torch.dtype, shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
-    numel = 1
-    for dim in shape:
-        numel *= dim
-    return get_typed_workspace(f"sampling_dummy_{dtype}", numel, dtype, device).view(shape)
+_FN_CACHE: dict[tuple[str, StaticKey, int], Any] = register_kernel_cache({})
 
 
-def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
-    start = t.data_ptr()
-    max_off = sum((sz - 1) * st for sz, st in zip(t.shape, t.stride()))
-    return start, start + (max_off + 1) * t.element_size()
-
-
-def _buffers_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a.numel() == 0 or b.numel() == 0:
-        return False
-    a_start, a_end = _tensor_byte_span(a)
-    b_start, b_end = _tensor_byte_span(b)
-    return a_start < b_end and b_start < a_end
+def _get_fn(op_name: str, key: StaticKey, device_index: int) -> Any:
+    cache_key = (op_name, key, device_index)
+    fn = _FN_CACHE.get(cache_key)
+    if fn is None:
+        fn = require_aot_kernel(op_name, key, device_index=device_index)
+        _FN_CACHE[cache_key] = fn
+    return fn
 
 
 def _validate_logits(op_name: str, logits: torch.Tensor) -> tuple[StaticKey, int, int]:
@@ -127,12 +117,6 @@ def _validate_1d_param(
         raise ValueError(f"{op_name}: {name} must be 4-byte aligned")
 
 
-def _validate_out_non_overlap(op_name: str, out: torch.Tensor, *inputs: torch.Tensor) -> None:
-    for inp in inputs:
-        if _buffers_overlap(out, inp):
-            raise ValueError(f"{op_name}: out must not alias or overlap input tensors")
-
-
 def argmax_sample(
     logits: torch.Tensor,
     out: Optional[torch.Tensor] = None,
@@ -148,10 +132,9 @@ def argmax_sample(
         out_buf = torch.empty((b,), dtype=torch.int32, device=dev)
     else:
         _validate_1d_param("argmax_sample", "out", out, b, torch.int32, dev)
-        _validate_out_non_overlap("argmax_sample", out, logits)
         out_buf = out
 
-    aot_fn = require_aot_kernel("argmax_sample", key, device_index=dev.index)
+    aot_fn = _get_fn("argmax_sample", key, dev.index)
     if b == 0:
         return out_buf
 
@@ -187,10 +170,9 @@ def top_p_sample(
         out_buf = torch.empty((b,), dtype=torch.int32, device=dev)
     else:
         _validate_1d_param("top_p_sample", "out", out, b, torch.int32, dev)
-        _validate_out_non_overlap("top_p_sample", out, logits, temperatures, top_p, uniform_rand)
         out_buf = out
 
-    aot_fn = require_aot_kernel("top_p_sample", key, device_index=dev.index)
+    aot_fn = _get_fn("top_p_sample", key, dev.index)
     if b == 0:
         return out_buf
 
@@ -227,12 +209,9 @@ def top_k_top_p_sample(
         out_buf = torch.empty((b,), dtype=torch.int32, device=dev)
     else:
         _validate_1d_param("top_k_top_p_sample", "out", out, b, torch.int32, dev)
-        _validate_out_non_overlap(
-            "top_k_top_p_sample", out, logits, temperatures, top_p, top_k, uniform_rand
-        )
         out_buf = out
 
-    aot_fn = require_aot_kernel("top_k_top_p_sample", key, device_index=dev.index)
+    aot_fn = _get_fn("top_k_top_p_sample", key, dev.index)
     if b == 0:
         return out_buf
 
@@ -318,10 +297,9 @@ def gumbel_noised_argmax(
         out_buf = torch.empty((b,), dtype=torch.int32, device=dev)
     else:
         _validate_1d_param(op, "out", out, b, torch.int32, dev)
-        _validate_out_non_overlap(op, out, logits, temperatures, seeds, pos)
         out_buf = out
 
-    aot_fn = require_aot_kernel(op, key, device_index=dev.index)
+    aot_fn = _get_fn(op, key, dev.index)
     if b == 0:
         return out_buf
 
@@ -377,10 +355,9 @@ def _validate_uniform_rand(
     dev: torch.device,
     b: int,
     k_max: int,
-    inps: list[torch.Tensor],
 ) -> tuple[torch.Tensor, int]:
     if uniform_rand is None:
-        return _dummy(torch.float32, (1, 1), dev), 0
+        return get_dummy_tensor(dev, torch.float32, (1, 1)), 0
     if (
         not isinstance(uniform_rand, torch.Tensor)
         or not uniform_rand.is_cuda
@@ -389,7 +366,6 @@ def _validate_uniform_rand(
         or uniform_rand.shape != (b, k_max)
     ):
         raise ValueError(f"{op_name}: uniform_rand must be CUDA float32 ({b}, {k_max})")
-    inps.append(uniform_rand)
     return uniform_rand, 1
 
 
@@ -471,7 +447,7 @@ def dspark_rejection_sample(
         _validate_1d_param(op, "num_draft_tokens", num_draft_tokens, b, torch.int32, dev)
         num_draft_arg, has_num_draft = num_draft_tokens, 1
     else:
-        num_draft_arg, has_num_draft = _dummy(torch.int32, (1,), dev), 0
+        num_draft_arg, has_num_draft = get_dummy_tensor(dev, torch.int32), 0
 
     if bonus_token_ids is not None:
         _validate_1d_dtypes(
@@ -480,9 +456,8 @@ def dspark_rejection_sample(
         )
         bonus_arg, has_bonus = bonus_token_ids, 1
     else:
-        bonus_arg, has_bonus = _dummy(torch.int32, (1,), dev), 0
+        bonus_arg, has_bonus = get_dummy_tensor(dev, torch.int32), 0
 
-    user_outs: list[torch.Tensor] = []
     if out_token_ids is None:
         out_tok = torch.empty((b, k_max + 1), dtype=torch.int32, device=dev)
     else:
@@ -498,17 +473,12 @@ def dspark_rejection_sample(
                 f"{op}: out_token_ids must be CUDA int32 ({b}, {k_max + 1}) with stride(1)==1"
             )
         out_tok = out_token_ids
-        user_outs.append(out_tok)
 
     if out_accepted_counts is None:
         out_acc = torch.empty((b,), dtype=torch.int32, device=dev)
     else:
         _validate_1d_param(op, "out_accepted_counts", out_accepted_counts, b, torch.int32, dev)
         out_acc = out_accepted_counts
-        user_outs.append(out_acc)
-
-    if len(user_outs) == 2 and _buffers_overlap(out_tok, out_acc):
-        raise ValueError(f"{op}: out_token_ids and out_accepted_counts must not overlap")
 
     # Mode 1: Greedy token-ID verification
     if target_token_ids is not None:
@@ -543,15 +513,8 @@ def dspark_rejection_sample(
             raise ValueError(
                 f"{op}: target_token_ids.shape[1] ({target_token_ids.shape[1]}) must be in {valid_cols}"
             )
-        inps = [draft_token_ids, target_token_ids]
-        if bonus_token_ids is not None:
-            inps.append(bonus_token_ids)
-        if num_draft_tokens is not None:
-            inps.append(num_draft_tokens)
-        for uo in user_outs:
-            _validate_out_non_overlap(op, uo, *inps)
 
-        aot_fn = require_aot_kernel(op, _KEY_REJ_GREEDY, device_index=dev.index)
+        aot_fn = _get_fn(op, _KEY_REJ_GREEDY, dev.index)
         if b == 0:
             return out_tok, out_acc
         aot_fn(
@@ -573,13 +536,11 @@ def dspark_rejection_sample(
         valid_steps = (k_max, k_max + 1) if has_bonus else (k_max + 1,)
         v = _validate_3d_bf16_f32(op, "target_logits", target_logits, dev, b, valid_steps)
 
-        inps: list[torch.Tensor] = [draft_token_ids, target_logits]
         if draft_logits is not None:
             _validate_3d_bf16_f32(op, "draft_logits", draft_logits, dev, b, (k_max,), expected_v=v)
             draft_logits_arg, has_draft_logits = draft_logits, 1
-            inps.append(draft_logits)
         else:
-            draft_logits_arg, has_draft_logits = _dummy(torch.float32, (1, 1, 1), dev), 0
+            draft_logits_arg, has_draft_logits = get_dummy_tensor(dev, torch.float32, (1, 1, 1)), 0
 
         if temperatures is None:
             if (
@@ -591,9 +552,9 @@ def dspark_rejection_sample(
                 raise ValueError(
                     f"{op}: temperatures must be provided for stochastic logits verification"
                 )
-            temp_arg = _dummy(torch.float32, (1,), dev)
-            seeds_arg = _dummy(torch.int64, (1,), dev)
-            pos_arg = _dummy(torch.int64, (1,), dev)
+            temp_arg = get_dummy_tensor(dev, torch.float32)
+            seeds_arg = get_dummy_tensor(dev, torch.int64)
+            pos_arg = seeds_arg
             has_temperatures = 0
         else:
             _validate_1d_param(op, "temperatures", temperatures, b, torch.float32, dev)
@@ -602,31 +563,21 @@ def dspark_rejection_sample(
             _validate_1d_dtypes(op, "seeds", seeds, b, (torch.int64,), dev)
             _validate_1d_dtypes(op, "pos", pos, b, (torch.int64, torch.int32), dev)
             temp_arg, seeds_arg, pos_arg, has_temperatures = temperatures, seeds, pos, 1
-            inps.extend((temperatures, seeds, pos))
 
-        u_arg, has_u = _validate_uniform_rand(op, uniform_rand, dev, b, k_max, inps)
+        u_arg, has_u = _validate_uniform_rand(op, uniform_rand, dev, b, k_max)
 
         if top_k is not None:
             _validate_1d_param(op, "top_k", top_k, b, torch.int32, dev)
             top_k_arg, has_top_k = top_k, 1
-            inps.append(top_k)
         else:
-            top_k_arg, has_top_k = _dummy(torch.int32, (1,), dev), 0
+            top_k_arg, has_top_k = get_dummy_tensor(dev, torch.int32), 0
         if top_p is not None:
             _validate_1d_param(op, "top_p", top_p, b, torch.float32, dev)
             top_p_arg, has_top_p = top_p, 1
-            inps.append(top_p)
         else:
-            top_p_arg, has_top_p = _dummy(torch.float32, (1,), dev), 0
+            top_p_arg, has_top_p = get_dummy_tensor(dev, torch.float32), 0
 
-        if bonus_token_ids is not None:
-            inps.append(bonus_token_ids)
-        if num_draft_tokens is not None:
-            inps.append(num_draft_tokens)
-        for uo in user_outs:
-            _validate_out_non_overlap(op, uo, *inps)
-
-        aot_fn = require_aot_kernel(op, _KEY_REJ_LOGITS, device_index=dev.index)
+        aot_fn = _get_fn(op, _KEY_REJ_LOGITS, dev.index)
         if b == 0:
             return out_tok, out_acc
 
@@ -645,7 +596,7 @@ def dspark_rejection_sample(
         ws = (
             get_workspace("dspark_rejection_logits", ws_bytes, dev)
             if ws_bytes > 0
-            else _dummy(torch.uint8, (1,), dev)
+            else get_dummy_tensor(dev, torch.uint8)
         )
         flags = (
             (has_draft_logits << 0)
@@ -693,24 +644,15 @@ def dspark_rejection_sample(
     _validate_1d_dtypes(op, "seeds", seeds, b, (torch.int64,), dev)
     _validate_1d_dtypes(op, "pos", pos, b, (torch.int64, torch.int32), dev)
 
-    inps = [draft_token_ids, target_probs, seeds, pos]
     if draft_probs is not None:
         _validate_3d_bf16_f32(op, "draft_probs", draft_probs, dev, b, (k_max,), expected_v=v)
         draft_probs_arg, has_draft_probs = draft_probs, 1
-        inps.append(draft_probs)
     else:
-        draft_probs_arg, has_draft_probs = _dummy(torch.float32, (1, 1, 1), dev), 0
+        draft_probs_arg, has_draft_probs = get_dummy_tensor(dev, torch.float32, (1, 1, 1)), 0
 
-    u_arg, has_u = _validate_uniform_rand(op, uniform_rand, dev, b, k_max, inps)
+    u_arg, has_u = _validate_uniform_rand(op, uniform_rand, dev, b, k_max)
 
-    if bonus_token_ids is not None:
-        inps.append(bonus_token_ids)
-    if num_draft_tokens is not None:
-        inps.append(num_draft_tokens)
-    for uo in user_outs:
-        _validate_out_non_overlap(op, uo, *inps)
-
-    aot_fn = require_aot_kernel(op, _KEY_REJ_PROBS, device_index=dev.index)
+    aot_fn = _get_fn(op, _KEY_REJ_PROBS, dev.index)
     if b == 0:
         return out_tok, out_acc
 
@@ -718,7 +660,7 @@ def dspark_rejection_sample(
     ws = (
         get_workspace("dspark_rejection_probs", ws_bytes, dev)
         if ws_bytes > 0
-        else _dummy(torch.uint8, (1,), dev)
+        else get_dummy_tensor(dev, torch.uint8)
     )
     aot_fn(
         draft_token_ids,

@@ -12,9 +12,9 @@ from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops.api.norm import _buffers_overlap, _validate_eps
+from laoyao_ops.api.norm import _validate_eps
 from laoyao_ops.api.quant import mxfp8_swizzled_scale_shape
 
 __all__ = [
@@ -24,15 +24,14 @@ __all__ = [
 
 _INT32_MAX: int = (1 << 31) - 1
 _BF16_KEY: StaticKey = canonicalize_key(dtype="bf16")
-_AOT_FN_CACHE: dict[tuple[str, int], Any] = {}
+_AOT_FN_CACHE: dict[tuple[str, Optional[int]], Any] = register_kernel_cache({})
 
 
-def _get_aot_fn(op_name: str, dev: torch.device) -> Any:
-    idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    cache_key = (op_name, idx)
+def _get_aot_fn(op_name: str, dev_idx: Optional[int]) -> Any:
+    cache_key = (op_name, dev_idx)
     fn = _AOT_FN_CACHE.get(cache_key)
     if fn is None:
-        fn = require_aot_kernel(op_name, _BF16_KEY, device_index=idx)
+        fn = require_aot_kernel(op_name, _BF16_KEY, device_index=dev_idx)
         _AOT_FN_CACHE[cache_key] = fn
     return fn
 
@@ -41,36 +40,28 @@ def _prepare_mxfp8_outputs(
     op_name: str,
     m: int,
     k: int,
-    x_shape: tuple[int, ...],
+    x_shape: torch.Size,
     linear_alt_shape: Optional[tuple[int, ...]],
     swizzled: bool,
     dev: torch.device,
     out_q: Optional[torch.Tensor],
     out_scale: Optional[torch.Tensor],
-    inputs: tuple[torch.Tensor, ...],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    num_groups = k // 32
+    num_groups = k >> 5
     if m * num_groups > _INT32_MAX:
         raise ValueError(
             f"{op_name}: M*(K/32)={m * num_groups} exceeds 32-bit limit {_INT32_MAX}"
         )
 
-    q_default_shape = (m, k)
-    q_valid_shapes = (q_default_shape,) if x_shape == q_default_shape else (q_default_shape, x_shape)
     if out_q is None:
-        out_q_buf = torch.empty(q_default_shape, dtype=torch.float8_e4m3fn, device=dev)
+        out_q_buf = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=dev)
     else:
-        if (
-            not isinstance(out_q, torch.Tensor)
-            or not out_q.is_cuda
-            or out_q.device != dev
-            or out_q.dtype != torch.float8_e4m3fn
-            or not out_q.is_contiguous()
-            or tuple(out_q.shape) not in q_valid_shapes
-        ):
+        qnd = out_q.ndim
+        q_ok = (qnd == 2 and out_q.shape[0] == m and out_q.shape[1] == k) or out_q.shape == x_shape
+        if out_q.dtype is not torch.float8_e4m3fn or out_q.device != dev or not q_ok or not out_q.is_contiguous():
             raise ValueError(
                 f"{op_name}: out_q must be contiguous CUDA float8_e4m3fn on {dev} with shape "
-                f"in {q_valid_shapes}, got {getattr(out_q, 'shape', None)}/{getattr(out_q, 'dtype', None)}"
+                f"{(m, k)} or {tuple(x_shape)}, got {out_q.shape}/{out_q.dtype}"
             )
         out_q_buf = out_q
 
@@ -80,58 +71,45 @@ def _prepare_mxfp8_outputs(
         if out_scale is None:
             out_scale_buf = torch.empty((padded_m, padded_g), dtype=torch.uint8, device=dev)
         else:
-            if (
-                not isinstance(out_scale, torch.Tensor)
-                or not out_scale.is_cuda
-                or out_scale.device != dev
-                or out_scale.dtype != torch.uint8
-                or not out_scale.is_contiguous()
-                or tuple(out_scale.shape) not in ((padded_m, padded_g), (expected_numel,))
-            ):
+            snd = out_scale.ndim
+            s_ok = (
+                (snd == 2 and out_scale.shape[0] == padded_m and out_scale.shape[1] == padded_g)
+                or (snd == 1 and out_scale.shape[0] == expected_numel)
+            )
+            if out_scale.dtype is not torch.uint8 or out_scale.device != dev or not s_ok or not out_scale.is_contiguous():
                 raise ValueError(
                     f"{op_name} (swizzled=True): out_scale must be contiguous CUDA uint8 on {dev} "
                     f"of shape ({padded_m}, {padded_g}) or ({expected_numel},)"
                 )
             out_scale_buf = out_scale
-        out_scale_arg = out_scale_buf.view(-1)
+        out_scale_arg = out_scale_buf if out_scale_buf.ndim == 1 else out_scale_buf.view(-1)
     else:
-        s_default_shape = (m, num_groups)
-        s_valid_shapes = (
-            (s_default_shape,)
-            if linear_alt_shape is None or linear_alt_shape == s_default_shape
-            else (s_default_shape, linear_alt_shape)
-        )
         if out_scale is None:
-            out_scale_buf = torch.empty(s_default_shape, dtype=torch.uint8, device=dev)
+            out_scale_buf = torch.empty((m, num_groups), dtype=torch.uint8, device=dev)
         else:
-            if (
-                not isinstance(out_scale, torch.Tensor)
-                or not out_scale.is_cuda
-                or out_scale.device != dev
-                or out_scale.dtype != torch.uint8
-                or not out_scale.is_contiguous()
-                or tuple(out_scale.shape) not in s_valid_shapes
-            ):
+            snd = out_scale.ndim
+            s_ok = (
+                (snd == 2 and out_scale.shape[0] == m and out_scale.shape[1] == num_groups)
+                or (linear_alt_shape is not None and out_scale.shape == linear_alt_shape)
+            )
+            if out_scale.dtype is not torch.uint8 or out_scale.device != dev or not s_ok or not out_scale.is_contiguous():
                 raise ValueError(
                     f"{op_name} (swizzled=False): out_scale must be contiguous CUDA uint8 on {dev} "
-                    f"with shape in {s_valid_shapes}"
+                    f"with shape {(m, num_groups)}"
                 )
             out_scale_buf = out_scale
-        out_scale_arg = out_scale_buf.view(m, num_groups)
-
-    if _buffers_overlap(out_q_buf, out_scale_buf):
-        raise ValueError(f"{op_name}: out_q and out_scale must not alias or overlap")
-    for inp in inputs:
-        if _buffers_overlap(out_q_buf, inp) or _buffers_overlap(out_scale_buf, inp):
-            raise ValueError(f"{op_name}: out_q and out_scale must not alias or overlap inputs")
+        out_scale_arg = out_scale_buf if out_scale_buf.ndim == 2 else out_scale_buf.view(m, num_groups)
 
     if m > 0:
-        if (out_q_buf.data_ptr() & 15) != 0:
-            raise ValueError(f"{op_name}: out_q must be 16-byte aligned")
-        if swizzled and (out_scale_buf.data_ptr() & 15) != 0:
-            raise ValueError(f"{op_name} (swizzled=True): out_scale must be 16-byte aligned")
+        ptr_or = out_q_buf.data_ptr()
+        if swizzled:
+            ptr_or |= out_scale_buf.data_ptr()
+        if (ptr_or & 15) != 0:
+            raise ValueError(f"{op_name}: out_q (and swizzled out_scale) must be 16-byte aligned")
 
-    out_q_arg = out_q_buf.view(torch.uint8).view(m, k)
+    out_q_arg = out_q_buf.view(torch.uint8)
+    if out_q_arg.ndim != 2:
+        out_q_arg = out_q_arg.view(m, k)
     return out_q_buf, out_scale_buf, out_q_arg, out_scale_arg
 
 
@@ -167,29 +145,26 @@ def fused_rmsnorm_gated_mxfp8_quant(
     """
     op = "fused_rmsnorm_gated_mxfp8_quant"
     eps = _validate_eps(op, eps)
-    if not isinstance(swizzled, bool):
+    if type(swizzled) is not bool:
         raise ValueError(f"{op}: swizzled must be a bool, got {type(swizzled).__name__}")
     if activation == "sigmoid":
         act_id = 0
-    elif activation in ("silu", "swish"):
+    elif activation == "silu" or activation == "swish":
         act_id = 1
     else:
         raise ValueError(
             f"{op}: activation must be 'sigmoid', 'silu', or 'swish', got {activation!r}"
         )
 
-    if not (isinstance(x, torch.Tensor) and isinstance(gate, torch.Tensor) and isinstance(weight, torch.Tensor)):
-        raise ValueError(f"{op}: x, gate, and weight must be CUDA torch.Tensors")
-    if not (x.is_cuda and gate.is_cuda and weight.is_cuda):
-        raise ValueError(f"{op}: x, gate, and weight must be CUDA tensors")
+    if not x.is_cuda or x.dtype is not torch.bfloat16:
+        raise ValueError(f"{op}: x must be a CUDA bfloat16 tensor")
     dev = x.device
-    if gate.device != dev or weight.device != dev:
-        raise ValueError(f"{op}: x, gate, and weight must be on the same CUDA device")
-    if x.dtype != torch.bfloat16 or gate.dtype != torch.bfloat16:
-        raise ValueError(f"{op}: x and gate must be bfloat16, got x={x.dtype}, gate={gate.dtype}")
-    if weight.dtype not in (torch.bfloat16, torch.float32):
-        raise ValueError(f"{op}: weight must be bfloat16 or float32, got {weight.dtype}")
-    if x.ndim not in (2, 3) or gate.shape != x.shape:
+    if gate.dtype is not torch.bfloat16 or gate.device != dev:
+        raise ValueError(f"{op}: gate must be a CUDA bfloat16 tensor on {dev}")
+    if (weight.dtype is not torch.bfloat16 and weight.dtype is not torch.float32) or weight.device != dev:
+        raise ValueError(f"{op}: weight must be CUDA bfloat16 or float32 on {dev}")
+    nd = x.ndim
+    if (nd != 2 and nd != 3) or gate.shape != x.shape:
         raise ValueError(
             f"{op}: x and gate must have matching 2D [M, K] or 3D [M, H, D] shape, "
             f"got x={tuple(x.shape)}, gate={tuple(gate.shape)}"
@@ -197,83 +172,65 @@ def fused_rmsnorm_gated_mxfp8_quant(
     if weight.ndim != 1 or not weight.is_contiguous():
         raise ValueError(f"{op}: weight must be contiguous 1D [D], got shape={tuple(weight.shape)}")
 
-    if x.ndim == 3:
+    if nd == 3:
         m, h, d = x.shape
-        if h <= 0 or d <= 0 or (d % 32) != 0 or d > _INT32_MAX:
+        if h <= 0 or d <= 0 or (d & 31) != 0 or d > _INT32_MAX:
             raise ValueError(
                 f"{op}: 3D input requires H > 0, 0 < D <= {_INT32_MAX}, D % 32 == 0, got {(m, h, d)}"
             )
-        if weight.shape != (d,):
+        if weight.shape[0] != d:
             raise ValueError(f"{op}: weight must have shape ({d},), got {tuple(weight.shape)}")
-        if x.stride(2) != 1 or x.stride(0) < 0 or x.stride(1) < 0:
-            raise ValueError(
-                f"{op}: 3D x requires stride(2)==1 and non-negative strides, got {x.stride()}"
-            )
-        if gate.stride(2) != 1 or gate.stride(0) < 0 or gate.stride(1) < 0:
-            raise ValueError(
-                f"{op}: 3D gate requires stride(2)==1 and non-negative strides, got {gate.stride()}"
-            )
+        xs0, xs1, xs2 = x.stride()
+        gs0, gs1, gs2 = gate.stride()
+        if xs2 != 1 or xs0 < 0 or xs1 < 0:
+            raise ValueError(f"{op}: 3D x requires stride(2)==1 and non-negative strides, got {(xs0, xs1, xs2)}")
+        if gs2 != 1 or gs0 < 0 or gs1 < 0:
+            raise ValueError(f"{op}: 3D gate requires stride(2)==1 and non-negative strides, got {(gs0, gs1, gs2)}")
         k = h * d
         x_3d = x
         gate_3d = gate
-        linear_alt_shape: Optional[tuple[int, ...]] = (m, h, d // 32)
+        linear_alt_shape: Optional[tuple[int, ...]] = (m, h, d >> 5)
     else:
         m, k = x.shape
         d = weight.shape[0]
-        if d <= 0 or (d % 32) != 0 or d > _INT32_MAX:
+        if d <= 0 or (d & 31) != 0 or d > _INT32_MAX:
             raise ValueError(
                 f"{op}: weight length D must satisfy 0 < D <= {_INT32_MAX} and D % 32 == 0, got D={d}"
             )
         if k <= 0 or (k % d) != 0:
             raise ValueError(f"{op}: 2D input width K={k} must be > 0 and divisible by D={d}")
-        if x.stride(1) != 1 or x.stride(0) < 0:
-            raise ValueError(
-                f"{op}: 2D x requires stride(1)==1 and stride(0)>=0, got {x.stride()}"
-            )
-        if gate.stride(1) != 1 or gate.stride(0) < 0:
-            raise ValueError(
-                f"{op}: 2D gate requires stride(1)==1 and stride(0)>=0, got {gate.stride()}"
-            )
+        xs0, xs1 = x.stride()
+        gs0, gs1 = gate.stride()
+        if xs1 != 1 or xs0 < 0:
+            raise ValueError(f"{op}: 2D x requires stride(1)==1 and stride(0)>=0, got {(xs0, xs1)}")
+        if gs1 != 1 or gs0 < 0:
+            raise ValueError(f"{op}: 2D gate requires stride(1)==1 and stride(0)>=0, got {(gs0, gs1)}")
         h = k // d
-        x_3d = x.as_strided((m, h, d), (x.stride(0), d, 1))
-        gate_3d = gate.as_strided((m, h, d), (gate.stride(0), d, 1))
+        xs1 = gs1 = d
+        x_3d = x.view(m, h, d) if xs0 == k else x.as_strided((m, h, d), (xs0, d, 1))
+        gate_3d = gate.view(m, h, d) if gs0 == k else gate.as_strided((m, h, d), (gs0, d, 1))
         linear_alt_shape = None
 
     if m > _INT32_MAX or k > _INT32_MAX or m * h > _INT32_MAX:
         raise ValueError(f"{op}: dimensions (M={m}, H={h}, D={d}) exceed 32-bit limit")
 
     if m > 0:
-        if (x.data_ptr() & 15) != 0 or (gate.data_ptr() & 15) != 0 or (weight.data_ptr() & 15) != 0:
+        if ((x.data_ptr() | gate.data_ptr() | weight.data_ptr()) & 15) != 0:
             raise ValueError(f"{op}: x, gate, and weight must be 16-byte aligned")
-        if m > 1 and ((x_3d.stride(0) % 8) != 0 or (gate_3d.stride(0) % 8) != 0):
-            raise ValueError(
-                f"{op}: stride(0) must be divisible by 8 when M > 1, "
-                f"got x={x_3d.stride(0)}, gate={gate_3d.stride(0)}"
-            )
-        if h > 1 and ((x_3d.stride(1) % 8) != 0 or (gate_3d.stride(1) % 8) != 0):
-            raise ValueError(
-                f"{op}: stride(1) must be divisible by 8 when H > 1, "
-                f"got x={x_3d.stride(1)}, gate={gate_3d.stride(1)}"
-            )
+        if m > 1 and ((xs0 | gs0) & 7) != 0:
+            raise ValueError(f"{op}: stride(0) must be divisible by 8 when M > 1, got x={xs0}, gate={gs0}")
+        if h > 1 and ((xs1 | gs1) & 7) != 0:
+            raise ValueError(f"{op}: stride(1) must be divisible by 8 when H > 1, got x={xs1}, gate={gs1}")
 
     out_q_buf, out_scale_buf, out_q_arg, out_scale_arg = _prepare_mxfp8_outputs(
-        op,
-        m,
-        k,
-        tuple(x.shape),
-        linear_alt_shape,
-        swizzled,
-        dev,
-        out_q,
-        out_scale,
-        (x, gate, weight),
+        op, m, k, x.shape, linear_alt_shape, swizzled, dev, out_q, out_scale
     )
 
-    aot_fn = _get_aot_fn(op, dev)
+    aot_fn = _get_aot_fn(op, dev.index)
     if m == 0:
         return out_q_buf, out_scale_buf
 
-    aot_fn(x_3d, gate_3d, weight, out_q_arg, out_scale_arg, float(eps), act_id, 1 if swizzled else 0)
+    aot_fn(x_3d, gate_3d, weight, out_q_arg, out_scale_arg, eps, act_id, 1 if swizzled else 0)
     return out_q_buf, out_scale_buf
 
 
@@ -302,94 +259,64 @@ def mla_output_gate_mxfp8_quant(
         `(out_q, out_scale)` ready for `torch._scaled_mm` or `mxfp8_gemm_reduce_scatter`.
     """
     op = "mla_output_gate_mxfp8_quant"
-    if not isinstance(swizzled, bool):
+    if type(swizzled) is not bool:
         raise ValueError(f"{op}: swizzled must be a bool, got {type(swizzled).__name__}")
 
-    if not (isinstance(x, torch.Tensor) and isinstance(gate, torch.Tensor)):
-        raise ValueError(f"{op}: x and gate must be CUDA torch.Tensors")
-    if not (x.is_cuda and gate.is_cuda):
-        raise ValueError(f"{op}: x and gate must be CUDA tensors")
+    if not x.is_cuda or x.dtype is not torch.bfloat16:
+        raise ValueError(f"{op}: x must be a CUDA bfloat16 tensor")
     dev = x.device
-    if gate.device != dev:
-        raise ValueError(f"{op}: x and gate must be on the same CUDA device")
-    if x.dtype != torch.bfloat16 or gate.dtype != torch.bfloat16:
-        raise ValueError(f"{op}: x and gate must be bfloat16, got x={x.dtype}, gate={gate.dtype}")
-    if x.ndim not in (2, 3) or gate.shape != x.shape:
+    if gate.dtype is not torch.bfloat16 or gate.device != dev:
+        raise ValueError(f"{op}: gate must be a CUDA bfloat16 tensor on {dev}")
+    nd = x.ndim
+    if (nd != 2 and nd != 3) or gate.shape != x.shape:
         raise ValueError(
             f"{op}: x and gate must have matching 2D [M, K] or 3D [M, H, D] shape, "
             f"got x={tuple(x.shape)}, gate={tuple(gate.shape)}"
         )
 
-    if x.ndim == 2:
+    if nd == 2:
         m, k = x.shape
-        if k <= 0 or (k % 32) != 0 or k > _INT32_MAX:
+        if k <= 0 or (k & 31) != 0 or k > _INT32_MAX:
             raise ValueError(f"{op}: requires 0 < K <= {_INT32_MAX} and K % 32 == 0, got K={k}")
-        if x.stride(1) != 1 or x.stride(0) < 0:
-            raise ValueError(
-                f"{op}: 2D x requires stride(1)==1 and stride(0)>=0, got {x.stride()}"
-            )
-        if gate.stride(1) != 1 or gate.stride(0) < 0:
-            raise ValueError(
-                f"{op}: 2D gate requires stride(1)==1 and stride(0)>=0, got {gate.stride()}"
-            )
-        if m > 1 and ((x.stride(0) % 8) != 0 or (gate.stride(0) % 8) != 0):
-            raise ValueError(
-                f"{op}: stride(0) must be divisible by 8 when M > 1, "
-                f"got x={x.stride(0)}, gate={gate.stride(0)}"
-            )
+        xs0, xs1 = x.stride()
+        gs0, gs1 = gate.stride()
+        if xs1 != 1 or xs0 < 0 or gs1 != 1 or gs0 < 0:
+            raise ValueError(f"{op}: 2D x/gate require stride(1)==1 and stride(0)>=0")
+        if m > 1 and ((xs0 | gs0) & 7) != 0:
+            raise ValueError(f"{op}: stride(0) must be divisible by 8 when M > 1, got x={xs0}, gate={gs0}")
         linear_alt_shape: Optional[tuple[int, ...]] = None
     else:
         m, h, d = x.shape
         k = h * d
-        if h <= 0 or d <= 0 or (k % 32) != 0 or k > _INT32_MAX:
+        if h <= 0 or d <= 0 or (k & 31) != 0 or k > _INT32_MAX:
             raise ValueError(
-                f"{op}: 3D input requires H > 0, D > 0, 0 < H*D <= {_INT32_MAX}, (H*D) % 32 == 0, "
-                f"got {(m, h, d)}"
+                f"{op}: 3D input requires H > 0, D > 0, 0 < H*D <= {_INT32_MAX}, (H*D) % 32 == 0, got {(m, h, d)}"
             )
-        if x.stride(2) != 1 or x.stride(0) < 0 or x.stride(1) < 0:
-            raise ValueError(
-                f"{op}: 3D x requires stride(2)==1 and non-negative strides, got {x.stride()}"
-            )
-        if gate.stride(2) != 1 or gate.stride(0) < 0 or gate.stride(1) < 0:
-            raise ValueError(
-                f"{op}: 3D gate requires stride(2)==1 and non-negative strides, got {gate.stride()}"
-            )
-        if m > 1 and ((x.stride(0) % 8) != 0 or (gate.stride(0) % 8) != 0):
-            raise ValueError(
-                f"{op}: stride(0) must be divisible by 8 when M > 1, "
-                f"got x={x.stride(0)}, gate={gate.stride(0)}"
-            )
-        if h > 1 and (x.stride(1) != d or gate.stride(1) != d):
-            if (d % 32) != 0:
+        xs0, xs1, xs2 = x.stride()
+        gs0, gs1, gs2 = gate.stride()
+        if xs2 != 1 or xs0 < 0 or xs1 < 0 or gs2 != 1 or gs0 < 0 or gs1 < 0:
+            raise ValueError(f"{op}: 3D x/gate require stride(2)==1 and non-negative strides")
+        if m > 1 and ((xs0 | gs0) & 7) != 0:
+            raise ValueError(f"{op}: stride(0) must be divisible by 8 when M > 1, got x={xs0}, gate={gs0}")
+        if h > 1 and (xs1 != d or gs1 != d):
+            if (d & 31) != 0:
+                raise ValueError(f"{op}: head-strided 3D input requires D divisible by 32, got D={d}")
+            if m > 0 and ((xs1 | gs1) & 7) != 0:
                 raise ValueError(
-                    f"{op}: head-strided 3D input requires D divisible by 32, got D={d}"
+                    f"{op}: head-strided 3D input requires stride(1) divisible by 8, got x={xs1}, gate={gs1}"
                 )
-            if m > 0 and ((x.stride(1) % 8) != 0 or (gate.stride(1) % 8) != 0):
-                raise ValueError(
-                    f"{op}: head-strided 3D input requires stride(1) divisible by 8, "
-                    f"got x={x.stride(1)}, gate={gate.stride(1)}"
-                )
-        linear_alt_shape = (m, h, d // 32) if (d % 32) == 0 else None
+        linear_alt_shape = (m, h, d >> 5) if (d & 31) == 0 else None
 
     if m > _INT32_MAX:
         raise ValueError(f"{op}: M={m} exceeds 32-bit limit {_INT32_MAX}")
-    if m > 0 and ((x.data_ptr() & 15) != 0 or (gate.data_ptr() & 15) != 0):
+    if m > 0 and ((x.data_ptr() | gate.data_ptr()) & 15) != 0:
         raise ValueError(f"{op}: x and gate must be 16-byte aligned")
 
     out_q_buf, out_scale_buf, out_q_arg, out_scale_arg = _prepare_mxfp8_outputs(
-        op,
-        m,
-        k,
-        tuple(x.shape),
-        linear_alt_shape,
-        swizzled,
-        dev,
-        out_q,
-        out_scale,
-        (x, gate),
+        op, m, k, x.shape, linear_alt_shape, swizzled, dev, out_q, out_scale
     )
 
-    aot_fn = _get_aot_fn(op, dev)
+    aot_fn = _get_aot_fn(op, dev.index)
     if m == 0:
         return out_q_buf, out_scale_buf
 

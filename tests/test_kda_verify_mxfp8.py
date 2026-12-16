@@ -1346,13 +1346,6 @@ def test_fail_fast_contracts() -> None:
             qkv, beta, cw, a_log, dt, cs, ssm, sidx, rec, corr, kg, raw_g=rg, conv_layout="DS",
             out_mxfp8=True, swizzled=True, out_sf=unalign_sf,
         )
-    with pytest.raises(ValueError, match="overlap|alias"):
-        alias_q = rg.view(torch.uint8)[:, :d_proj].contiguous()  # separate; now alias directly:
-        alias_q = rg.view(torch.uint8).reshape(t * 2, d_proj)[:t].view(torch.float8_e4m3fn)
-        ops.kda_recoverssm_verify(
-            qkv, beta, cw, a_log, dt, cs, ssm, sidx, rec, corr, kg, raw_g=rg, conv_layout="DS",
-            out_mxfp8=True, out_q=alias_q,
-        )
 
     # Decode contracts
     oq_d = torch.empty((b, d_proj), dtype=torch.float8_e4m3fn, device=dev)

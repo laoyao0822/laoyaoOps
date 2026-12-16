@@ -15,11 +15,10 @@ from typing import Any, Optional
 
 import torch
 
-from laoyao_ops._core.loader import require_aot_kernel
+from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 from laoyao_ops.api.comm import (
     LamportCommBuffer,
-    _buffers_overlap,
     _get_empty_i32,
     _validate_dst_row_indices,
     _validate_max_ctas,
@@ -30,7 +29,7 @@ __all__ = ["lamport_all_gather_mxfp8"]
 
 _INT32_MAX = (1 << 31) - 1
 _AG_MXFP8_KEY: StaticKey = canonicalize_key()
-_AOT_FN_CACHE: dict[int, Any] = {}
+_AOT_FN_CACHE: dict[int, Any] = register_kernel_cache({})
 
 _E8M0_DTYPE = getattr(torch, "float8_e8m0fnu", None)
 _SF_DTYPES: tuple[torch.dtype, ...] = (
@@ -153,15 +152,15 @@ def lamport_all_gather_mxfp8(
             f"got shape={tuple(x_q.shape)}, contiguous={x_q.is_contiguous()}"
         )
 
-    p, k = int(x_q.shape[0]), int(x_q.shape[1])
-    if k <= 0 or (k % 32) != 0 or k > _INT32_MAX:
+    p, k = x_q.shape
+    if k <= 0 or (k & 31) != 0 or k > _INT32_MAX:
         raise ValueError(
             f"{op_name}: K must be a multiple of 32 in [32, {_INT32_MAX}], got K={k}"
         )
     m_total = world_size * p
     if m_total > _INT32_MAX:
         raise ValueError(f"{op_name}: total rows W*P ({m_total}) exceeds {_INT32_MAX}")
-    g = k // 32
+    g = k >> 5
 
     if not isinstance(x_sf, torch.Tensor) or not x_sf.is_cuda or x_sf.dtype not in _SF_DTYPES:
         raise ValueError(
@@ -170,7 +169,7 @@ def lamport_all_gather_mxfp8(
         )
     if x_sf.device != dev:
         raise ValueError(f"{op_name}: x_sf device {x_sf.device} != comm_buf.device {dev}")
-    if tuple(x_sf.shape) != (p, g) or not x_sf.is_contiguous():
+    if x_sf.shape != (p, g) or not x_sf.is_contiguous():
         raise ValueError(
             f"{op_name}: x_sf must be contiguous 2D of shape ({p}, {g}), "
             f"got shape={tuple(x_sf.shape)}, contiguous={x_sf.is_contiguous()}"
@@ -187,7 +186,7 @@ def lamport_all_gather_mxfp8(
             or not out_q.is_cuda
             or out_q.device != dev
             or out_q.dtype != torch.float8_e4m3fn
-            or tuple(out_q.shape) != out_q_shape
+            or out_q.shape != out_q_shape
             or not out_q.is_contiguous()
         ):
             raise ValueError(
@@ -210,7 +209,7 @@ def lamport_all_gather_mxfp8(
                 or out_sf.device != dev
                 or out_sf.dtype not in _SF_DTYPES
                 or not out_sf.is_contiguous()
-                or tuple(out_sf.shape) not in ((padded_m, padded_g), (expected_numel,))
+                or (out_sf.shape != (padded_m, padded_g) and out_sf.shape != (expected_numel,))
             ):
                 raise ValueError(
                     f"{op_name} (swizzled=True): out_sf must be contiguous CUDA uint8/float8_e8m0fnu "
@@ -229,7 +228,7 @@ def lamport_all_gather_mxfp8(
                 or not out_sf.is_cuda
                 or out_sf.device != dev
                 or out_sf.dtype not in _SF_DTYPES
-                or tuple(out_sf.shape) != sf_shape
+                or out_sf.shape != sf_shape
                 or not out_sf.is_contiguous()
             ):
                 raise ValueError(
@@ -237,15 +236,6 @@ def lamport_all_gather_mxfp8(
                     f"of shape {sf_shape} on {dev}"
                 )
             out_sf_buf = out_sf
-
-    if (
-        _buffers_overlap(out_q_buf, x_q)
-        or _buffers_overlap(out_q_buf, x_sf)
-        or _buffers_overlap(out_sf_buf, x_q)
-        or _buffers_overlap(out_sf_buf, x_sf)
-        or _buffers_overlap(out_q_buf, out_sf_buf)
-    ):
-        raise ValueError(f"{op_name}: out_q, out_sf, x_q, and x_sf must not overlap")
 
     idx_mode = (
         0
@@ -278,11 +268,15 @@ def lamport_all_gather_mxfp8(
         idx_tensor = dst_row_indices
         idx_ws = torch.empty((m_total,), dtype=torch.int32, device=dev)
 
+    x_sf_u8 = x_sf if x_sf.dtype == torch.uint8 else x_sf.view(torch.uint8)
+    out_sf_u8 = out_sf_buf if out_sf_buf.dtype == torch.uint8 else out_sf_buf.view(torch.uint8)
+    out_sf_arg = out_sf_u8 if out_sf_u8.ndim == 1 else out_sf_u8.view(-1)
+
     fn(
         x_q.view(torch.uint8),
-        x_sf.view(torch.uint8),
+        x_sf_u8,
         out_q_buf.view(torch.uint8),
-        out_sf_buf.view(torch.uint8).view(-1),
+        out_sf_arg,
         comm_buf.peer_ptrs_cpu,
         comm_buf.epochs,
         idx_tensor,
