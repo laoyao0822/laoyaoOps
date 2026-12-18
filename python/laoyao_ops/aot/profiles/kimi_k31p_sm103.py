@@ -38,6 +38,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     from laoyao_ops.kernels.sm100.basic.skinny_bf16_gemm import (
         get_skinny_bf16_gemm_aot_specs,
     )
+    from laoyao_ops.kernels.sm100.basic.token_bitmask import get_token_bitmask_aot_specs
     from laoyao_ops.kernels.sm100.basic.topk_topp_mask import get_topk_topp_mask_aot_specs
     from laoyao_ops.kernels.sm100.basic.vision_patch_merge import (
         get_vision_patch_merge_aot_specs,
@@ -142,6 +143,7 @@ def kimi_k31p_sm103_specs() -> list[AotSpec]:
     specs.extend(get_sampling_aot_specs())
     specs.extend(get_logit_penalties_aot_specs())
     specs.extend(get_compute_logprobs_aot_specs())
+    specs.extend(get_token_bitmask_aot_specs())
     specs.extend(get_dspark_sampling_aot_specs())
     specs.extend(get_dspark_markov_aot_specs())
     specs.extend(get_topk_topp_mask_aot_specs())

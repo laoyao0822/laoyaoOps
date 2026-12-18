@@ -114,6 +114,7 @@ from laoyao_ops.api.residual import attn_residual, attn_residual_mxfp8_quant
 from laoyao_ops.api.rope import index_rope, rotary_embedding
 from laoyao_ops.api.sampling import (
     apply_logit_penalties,
+    apply_token_bitmask_inplace,
     argmax_sample,
     compute_logprobs,
     dspark_markov_sample_step,
@@ -130,6 +131,7 @@ __all__ = [
     "LamportCommBuffer",
     "MegaMoESymmBuffer",
     "apply_logit_penalties",
+    "apply_token_bitmask_inplace",
     "argmax_sample",
     "attn_residual",
     "attn_residual_mxfp8_quant",
