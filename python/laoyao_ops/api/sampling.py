@@ -1,4 +1,4 @@
-"""Public sampling operator APIs (Argmax, Top-P, Top-K + Top-P, Top-K/Top-P Mask, Gumbel Argmax, DSpark Markov & Rejection).
+"""Public sampling operator APIs (Argmax, Top-P, Top-K + Top-P, Top-K/Top-P Mask, Penalties, Gumbel Argmax, DSpark Markov & Rejection).
 
 All APIs dispatch deterministically to precompiled CuTe DSL / CUDA AOT `.so` kernels
 with strict Fail-Fast validation, zero silent fallback, and fixed stream-cached
@@ -15,6 +15,7 @@ from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 from laoyao_ops._core.workspace import get_dummy_tensor, get_typed_workspace, get_workspace
 from laoyao_ops.api._dspark_markov import dspark_markov_sample_step
+from laoyao_ops.api._logit_penalties import apply_logit_penalties
 from laoyao_ops.api._topk_topp_mask import top_k_top_p_mask_logits
 from laoyao_ops.kernels.sm100.basic.dspark_sampling import (
     GUMBEL_WS_PARTIALS_ELEMS,
@@ -23,6 +24,7 @@ from laoyao_ops.kernels.sm100.basic.dspark_sampling import (
 )
 
 __all__ = [
+    "apply_logit_penalties",
     "argmax_sample",
     "dspark_markov_sample_step",
     "dspark_rejection_sample",
