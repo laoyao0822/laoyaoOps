@@ -115,6 +115,7 @@ from laoyao_ops.api.rope import index_rope, rotary_embedding
 from laoyao_ops.api.sampling import (
     apply_logit_penalties,
     argmax_sample,
+    compute_logprobs,
     dspark_markov_sample_step,
     dspark_rejection_sample,
     gumbel_noised_argmax,
@@ -132,6 +133,7 @@ __all__ = [
     "argmax_sample",
     "attn_residual",
     "attn_residual_mxfp8_quant",
+    "compute_logprobs",
     "create_lamport_comm_buffer",
     "create_mxfp4_mega_moe_buffer",
     "deepgemm_packed_scale_shape",
