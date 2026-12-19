@@ -556,13 +556,59 @@ def _run_distributed_tests() -> None:
                 _assert_gemm_rs_close(out_2s, ref_e, ref_s, f"2stage64 eager P={p_2s} cap={cap_2s}")
             del buf_2s64
 
+            # 8. Bug 1 & Bug 2 regression: async skewed P=4096 BF16 mc_chunked (ns=2 & ns=3, zero host sync)
+            #    and concurrent aux_stream heavy GEMM contention.
+            if rank == 0:
+                print(f"[W={world_size}] 8/8 async skewed P=4096 + concurrent aux_stream stress ...", flush=True)
+            p_st, k_st, n_st = 4096, 1536, 7168
+            torch.manual_seed(18000 + rank * 41)
+            a_st0 = torch.randn((world_size * p_st, k_st), dtype=torch.bfloat16, device=dev) * (1.0 / (k_st**0.5))
+            a_st1 = torch.randn((world_size * p_st, k_st), dtype=torch.bfloat16, device=dev) * (1.0 / (k_st**0.5))
+            b_st = torch.randn((n_st, k_st), dtype=torch.bfloat16, device=dev)
+            out_st0 = torch.empty((p_st, n_st), dtype=torch.bfloat16, device=dev)
+            out_st1 = torch.empty((p_st, n_st), dtype=torch.bfloat16, device=dev)
+            ref_st0_e, ref_st0_s = _ref_gemm_rs_fp32(a_st0, b_st, rank, world_size)
+            ref_st1_e, ref_st1_s = _ref_gemm_rs_fp32(a_st1, b_st, rank, world_size)
+            skew_a = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+            skew_b = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+            big_a = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+            big_b = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+            big_c = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
+            aux_stream = torch.cuda.Stream(device=dev)
+            main_stream = torch.cuda.current_stream(dev)
+            ev_s, ev_e = torch.cuda.Event(), torch.cuda.Event()
+
+            buf_2s_st = create_lamport_comm_buffer(
+                group, stage_bytes=32 * 1024 * 1024, device=dev, use_multicast=True, num_stages=2
+            )
+            for tag, sbuf in (("ns3", buf), ("ns2", buf_2s_st)):
+                torch.cuda.synchronize(dev)
+                dist.barrier(group=group)
+                for step in range(24):
+                    for _ in range((rank + step) % world_size):
+                        torch.mm(skew_a, skew_b)
+                    ev_s.record(main_stream)
+                    aux_stream.wait_event(ev_s)
+                    with torch.cuda.stream(aux_stream):
+                        torch.mm(big_a, big_b, out=big_c)
+                        ev_e.record(aux_stream)
+                    if (step & 1) == 0:
+                        gemm_reduce_scatter(a_st0, b_st, sbuf, out=out_st0)
+                    else:
+                        gemm_reduce_scatter(a_st1, b_st, sbuf, out=out_st1)
+                    main_stream.wait_event(ev_e)
+                torch.cuda.synchronize(dev)
+                _assert_gemm_rs_close(out_st0, ref_st0_e, ref_st0_s, f"bf16 skewed P=4096 {tag} even")
+                _assert_gemm_rs_close(out_st1, ref_st1_e, ref_st1_s, f"bf16 skewed P=4096 {tag} odd")
+            del buf_2s_st
+
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)
         if rank == 0:
             print(
                 f"[PASS] gemm_reduce_scatter distributed suite (world_size={world_size}, "
                 f"exact int, P=1..4096 sweep, 60x consec, small_buf multi-chunk, "
-                f"Direct+Large AG/RS interop, 20x mixed CUDA Graph)!"
+                f"Direct+Large AG/RS interop, 20x mixed CUDA Graph, async skewed + aux stress)!"
             )
     finally:
         dist.destroy_process_group()

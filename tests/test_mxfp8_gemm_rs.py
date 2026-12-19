@@ -26,6 +26,8 @@ from laoyao_ops import (
     create_lamport_comm_buffer,
     gemm_reduce_scatter,
     lamport_all_gather,
+    lamport_all_gather_2d_batch,
+    lamport_all_gather_mxfp8,
     lamport_reduce_scatter,
     mxfp8_gemm_reduce_scatter,
     mxfp8_quant,
@@ -698,13 +700,134 @@ def _run_distributed_tests() -> None:
                 _assert_ag_exact(out_ag_cg, _ref_ag(x_ag_cg, world_size), f"CG_mix AG it={it}")
                 _assert_rs_parity(out_rs_cg, _ref_rs(x_rs_cg, world_size), f"CG_mix RS it={it}")
 
+        # 7. Bug 1 & Bug 2 regression: async skewed P=4096 mc_chunked (ns=3 & ns=2, zero host sync),
+        #    drain_mc_async_slots interleave, and concurrent aux_stream 24-CTA AG2D + heavy GEMM
+        #    with inverted per-rank launch order (AB-BA deadlock-freedom test).
+        if rank == 0:
+            print(f"[W={world_size}] 7/7 async skewed P=4096 + concurrent aux_stream stress ...", flush=True)
+        p_st, k_st, n_st = 4096, 1536, 7168
+        torch.manual_seed(21000 + rank * 37)
+        a_st0, asf_st0, b_st, bsf_st = _make_random_mxfp8(world_size * p_st, n_st, k_st, dev)
+        a_st1, asf_st1, _, _ = _make_random_mxfp8(world_size * p_st, n_st, k_st, dev)
+        out_st0 = torch.empty((p_st, n_st), dtype=torch.bfloat16, device=dev)
+        out_st1 = torch.empty((p_st, n_st), dtype=torch.bfloat16, device=dev)
+        ref_st0_e, ref_st0_s = _ref_mxfp8_gemm_rs_fp32(a_st0, asf_st0, b_st, bsf_st, world_size)
+        ref_st1_e, ref_st1_s = _ref_mxfp8_gemm_rs_fp32(a_st1, asf_st1, b_st, bsf_st, world_size)
+        skew_a = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+        skew_b = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+
+        def _skew_delay(step: int) -> None:
+            for _ in range((rank + step) % world_size):
+                torch.mm(skew_a, skew_b)
+
+        # 7a. Async skewed P=4096 mc_chunked on both 3-stage (64 MiB) and 2-stage (32 MiB)
+        st_bufs = [("ns3", buf)]
+        if buf.use_multicast:
+            st_bufs.append(
+                (
+                    "ns2",
+                    create_lamport_comm_buffer(
+                        group, stage_bytes=32 * 1024 * 1024, device=dev, use_multicast=True, num_stages=2
+                    ),
+                )
+            )
+        for tag, sbuf in st_bufs:
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+            for step in range(30):
+                _skew_delay(step)
+                if (step & 1) == 0:
+                    mxfp8_gemm_reduce_scatter(a_st0, asf_st0, b_st, bsf_st, sbuf, out=out_st0)
+                else:
+                    mxfp8_gemm_reduce_scatter(a_st1, asf_st1, b_st, bsf_st, sbuf, out=out_st1)
+            torch.cuda.synchronize(dev)
+            _assert_gemm_rs_close(out_st0, ref_st0_e, ref_st0_s, f"skewed P=4096 {tag} even")
+            _assert_gemm_rs_close(out_st1, ref_st1_e, ref_st1_s, f"skewed P=4096 {tag} odd")
+
+        # 7b. Async skewed drain_mc_async_slots interleave (mc_chunked <-> Direct AG/RS/MXFP8 AG)
+        xq_il = torch.randn((64, 7168), dtype=torch.bfloat16, device=dev)
+        xq_il_q, xq_il_sf = mxfp8_quant(xq_il, swizzled=False)
+        x_rs_il = torch.randn((world_size * 96, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+        pm_il, pg_il = mxfp8_swizzled_scale_shape(world_size * 64, 7168)
+        oq_il = torch.empty((world_size * 64, 7168), dtype=torch.float8_e4m3fn, device=dev)
+        osf_il = torch.empty((pm_il, pg_il), dtype=torch.uint8, device=dev)
+        oag_il = torch.empty((world_size * 64, 7168), dtype=torch.bfloat16, device=dev)
+        ors_il = torch.empty((96, 7168), dtype=torch.bfloat16, device=dev)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+        for step in range(20):
+            _skew_delay(step)
+            mxfp8_gemm_reduce_scatter(a_st0, asf_st0, b_st, bsf_st, buf, out=out_st0)
+            _skew_delay(step + 3)
+            if (step % 3) == 0:
+                lamport_all_gather_mxfp8(xq_il_q, xq_il_sf, buf, swizzled=True, out_q=oq_il, out_sf=osf_il)
+            elif (step % 3) == 1:
+                lamport_all_gather(xq_il, buf, out=oag_il)
+            else:
+                lamport_reduce_scatter(x_rs_il, buf, out=ors_il)
+        torch.cuda.synchronize(dev)
+        _assert_gemm_rs_close(out_st0, ref_st0_e, ref_st0_s, "skewed drain_mc interleave")
+        _assert_ag_exact(oag_il, _ref_ag(xq_il, world_size), "skewed drain_mc Direct AG")
+        _assert_rs_parity(ors_il, _ref_rs(x_rs_il, world_size), "skewed drain_mc Direct RS (P=96)")
+
+        # 7c. Concurrent mc_chunked (default max_ctas=None) || aux_stream 24-CTA AG2D + heavy GEMM
+        if buf.use_multicast:
+            import torch.distributed._symmetric_memory as symm_mem
+
+            sbuf_2s = st_bufs[1][1]
+            aux_buf = create_lamport_comm_buffer(
+                group, stage_bytes=16 * 1024 * 1024, device=dev, use_multicast=True, num_stages=2
+            )
+            seg_rows, seg_cols = 512, 4096
+            symm_2d = symm_mem.empty((world_size * seg_rows, seg_cols), dtype=torch.uint8, device=dev)
+            hdl_2d = symm_mem.rendezvous(symm_2d, group=group)
+            mc_2d = int(hdl_2d.multicast_ptr)
+            src_2d = torch.randint(0, 255, (seg_rows, seg_cols), dtype=torch.uint8, device=dev)
+            ref_2d = torch.empty((world_size * seg_rows, seg_cols), dtype=torch.uint8, device=dev)
+            _ALL_GATHER_FN(ref_2d, src_2d)
+
+            big_a = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+            big_b = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+            big_c = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
+            aux_stream = torch.cuda.Stream(device=dev)
+            main_stream = torch.cuda.current_stream(dev)
+            ev_s, ev_e = torch.cuda.Event(), torch.cuda.Event()
+
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+            for step in range(20):
+                ev_s.record(main_stream)
+                aux_stream.wait_event(ev_s)
+                if ((rank + step) & 1) == 0:
+                    with torch.cuda.stream(aux_stream):
+                        torch.mm(big_a, big_b, out=big_c)
+                        lamport_all_gather_2d_batch(
+                            [src_2d], [symm_2d], [mc_2d], aux_buf, max_ctas=24, barrier_slot=1
+                        )
+                        ev_e.record(aux_stream)
+                    mxfp8_gemm_reduce_scatter(a_st0, asf_st0, b_st, bsf_st, sbuf_2s, out=out_st0)
+                else:
+                    mxfp8_gemm_reduce_scatter(a_st0, asf_st0, b_st, bsf_st, sbuf_2s, out=out_st0)
+                    with torch.cuda.stream(aux_stream):
+                        torch.mm(big_a, big_b, out=big_c)
+                        lamport_all_gather_2d_batch(
+                            [src_2d], [symm_2d], [mc_2d], aux_buf, max_ctas=24, barrier_slot=1
+                        )
+                        ev_e.record(aux_stream)
+                main_stream.wait_event(ev_e)
+            torch.cuda.synchronize(dev)
+            _assert_gemm_rs_close(out_st0, ref_st0_e, ref_st0_s, "concurrent mc_chunked || AG2D")
+            assert torch.equal(symm_2d, ref_2d), "concurrent aux_stream AG2D mismatch"
+            del symm_2d, hdl_2d, aux_buf, sbuf_2s
+        del st_bufs
+
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)
         if rank == 0:
             print(
                 f"[PASS] mxfp8_gemm_reduce_scatter distributed suite (world_size={world_size}, "
                 f"exact int/pow2, P=1..4096 sweep, 60x consec, small_buf multi-chunk, P2P fallback, "
-                f"Direct+Large AG/RS + BF16 GemmRS interop, 20x mixed CUDA Graph)!"
+                f"Direct+Large AG/RS + BF16 GemmRS interop, 20x mixed CUDA Graph, async skewed + aux stress)!"
             )
     finally:
         dist.destroy_process_group()

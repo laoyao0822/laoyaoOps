@@ -315,10 +315,11 @@ __device__ __forceinline__ void st_relaxed_gpu_u32(uint32_t* ptr, uint32_t v) {
   asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" : : "l"(ptr), "r"(v) : "memory");
 }
 
-__device__ __forceinline__ uint32_t ld_acq_gpu_u32(const uint32_t* ptr) {
-  uint32_t v;
-  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-  return v;
+__device__ __forceinline__ uint32_t atomic_add_acq_rel_gpu(uint32_t* ptr, uint32_t val) {
+  uint32_t old;
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+               : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+  return old;
 }
 
 __device__ __forceinline__ void red_async_rel_sys_add1(uint32_t* ptr) {
@@ -582,12 +583,18 @@ __device__ __forceinline__ void drain_mc_async_slots(const Mxfp8AgParams& p) {
   if (ld_relaxed_gpu_u32(f + kMcAsyncActiveOff) == 0u) return;
   if (threadIdx.x == 0u) {
     const uint32_t n0 = ld_relaxed_gpu_u32(f + kMcSlotNeed0Off);
-    if (n0 != 0u) {
-      while (static_cast<int32_t>(ld_relaxed_gpu_u32(f + kMcSlotDone0Off) - n0) < 0) {}
+    if (n0 != 0u && static_cast<int32_t>(ld_acq_u32(f + kMcSlotDone0Off) - n0) < 0) {
+      while (static_cast<int32_t>(ld_rlx_sys_u32(f + kMcSlotDone0Off) - n0) < 0) {
+        nanosleep_ns(32u);
+      }
+      (void)ld_acq_u32(f + kMcSlotDone0Off);
     }
     const uint32_t n1 = ld_relaxed_gpu_u32(f + kMcSlotNeed1Off);
-    if (n1 != 0u) {
-      while (static_cast<int32_t>(ld_relaxed_gpu_u32(f + kMcSlotDone1Off) - n1) < 0) {}
+    if (n1 != 0u && static_cast<int32_t>(ld_acq_u32(f + kMcSlotDone1Off) - n1) < 0) {
+      while (static_cast<int32_t>(ld_rlx_sys_u32(f + kMcSlotDone1Off) - n1) < 0) {
+        nanosleep_ns(32u);
+      }
+      (void)ld_acq_u32(f + kMcSlotDone1Off);
     }
   }
   __syncthreads();
@@ -664,23 +671,6 @@ __device__ __forceinline__ void clear_stage_sentinel_contig(
   }
   if ((packs & 1u) != 0u && bid == 0u && tid == 0u) {
     st_cs_u32x4(dst + (packs - 1u), sentinel);
-  }
-}
-
-__device__ __forceinline__ void lamport_cta_arrive(uint32_t* counter) {
-  if (threadIdx.x < 32u) {
-    asm volatile("barrier.cta.sync 1, %0;" : : "r"(blockDim.x) : "memory");
-    if (threadIdx.x == 0u) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-      asm volatile("red.async.release.global.gpu.add.u32 [%0], 1;" : : "l"(counter) : "memory");
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-      asm volatile("red.release.global.gpu.add.u32 [%0], 1;" : : "l"(counter) : "memory");
-#else
-      atomicAdd(counter, 1u);
-#endif
-    }
-  } else {
-    asm volatile("barrier.cta.arrive 1, %0;" : : "r"(blockDim.x) : "memory");
   }
 }
 
@@ -791,38 +781,47 @@ __device__ __forceinline__ StageCtx load_stage_ctx(const Mxfp8AgParams& p) {
   return ctx;
 }
 
-__device__ __forceinline__ void clear_next_stage_if_dirty(
-    const Mxfp8AgParams& p, const StageCtx& ctx, uint32_t tid, uint32_t stride) {
-  if (ctx.next_dirty_packs > 0u) {
-    clear_stage_sentinel_strided(ctx.next_local, ctx.next_dirty_packs, tid, stride);
+// Lock-free AllGather Large->Direct next-stage clear: every active sender CTA (< send_ctas)
+// clears its slice of `next_stage` and system-fences before broadcasting its non-empty `cur_stage`
+// packs to all W-1 peers (zero spin-wait, safe even with 1 SM free).
+__device__ __forceinline__ void clear_next_stage_if_dirty_ag(
+    uint4* next_local,
+    uint32_t next_dirty_packs,
+    uint32_t send_ctas,
+    uint32_t block_threads) {
+  if (next_dirty_packs > 0u && blockIdx.x < send_ctas) {
+    clear_stage_sentinel_strided(
+        next_local,
+        next_dirty_packs,
+        blockIdx.x * block_threads + threadIdx.x,
+        send_ctas * block_threads);
     __syncthreads();
     if (threadIdx.x == 0u) {
       __threadfence_system();
-      atomicAdd(&p.epochs[6], 1u);
     }
-    if (blockIdx.x == 0u) {
-      if (threadIdx.x == 0u) {
-        while (ld_acq_gpu_u32(&p.epochs[6]) < 1u + gridDim.x) {}
-      }
-      __syncthreads();
-    }
+    __syncthreads();
   }
 }
 
+// Lock-free last-CTA-wins Direct epoch commit (zero CTA-0 spin-wait, safe under partial SM residency).
 __device__ __forceinline__ void finish_direct_epoch_reload(
     const Mxfp8AgParams& p, uint32_t cur_dirty_packs) {
-  if (blockIdx.x == 0u && threadIdx.x == 0u) {
-    while (ld_acq_gpu_u32(&p.epochs[1]) < gridDim.x) {}
-    const uint32_t cur = p.epochs[0];
-    const uint32_t dirty = (cur == 0u) ? 2u : (cur - 1u);
-    const uint32_t next = (cur + 1u == 3u) ? 0u : (cur + 1u);
-    p.epochs[2u + dirty] = 0u;
-    p.epochs[2u + next] = 0u;
-    p.epochs[2u + cur] = cur_dirty_packs;
-    p.epochs[0] = next;
-    p.epochs[6] = 0u;
-    p.epochs[1] = 0u;
-    clear_mc_async_active(p);
+  __syncthreads();
+  if (threadIdx.x == 0u) {
+    const uint32_t done = atomic_add_acq_rel_gpu(&p.epochs[1], 1u) + 1u;
+    if (done == gridDim.x) {
+      const uint32_t cur = p.epochs[0];
+      const uint32_t dirty = (cur == 0u) ? 2u : (cur - 1u);
+      const uint32_t next = (cur + 1u == 3u) ? 0u : (cur + 1u);
+      p.epochs[2u + dirty] = 0u;
+      p.epochs[2u + next] = 0u;
+      p.epochs[2u + cur] = cur_dirty_packs;
+      p.epochs[0] = next;
+      p.epochs[6] = 0u;
+      p.epochs[1] = 0u;
+      clear_mc_async_active(p);
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    }
   }
 }
 
@@ -939,7 +938,9 @@ lamport_mxfp8_gather_indices_kernel(Mxfp8AgParams p) {
   const uint32_t rank_packs = (n_elems + 3u) >> 2;
   const uint32_t rank_u32_stride = rank_packs * 4u;
 
-  clear_next_stage_if_dirty(p, ctx, tid, stride);
+  const uint32_t send_ctas_raw = (n_elems + kDirectThreads - 1u) / kDirectThreads;
+  const uint32_t send_ctas = (send_ctas_raw < gridDim.x) ? send_ctas_raw : gridDim.x;
+  clear_next_stage_if_dirty_ag(ctx.next_local, ctx.next_dirty_packs, send_ctas, kDirectThreads);
 
   const IdxT* const local_in = static_cast<const IdxT*>(p.local_idx_ptr) + p.row_off;
   int32_t* const full_out = const_cast<int32_t*>(static_cast<const int32_t*>(p.dst_idx_ptr)) +
@@ -963,7 +964,6 @@ lamport_mxfp8_gather_indices_kernel(Mxfp8AgParams p) {
     full_out[static_cast<uint64_t>(p.rank) * p.num_rows + idx] = static_cast<int32_t>(val);
   }
   pdl_trigger();
-  lamport_cta_arrive(&p.epochs[1]);
 
   if (ctx.dirty_packs > 0u) {
     clear_stage_sentinel_strided(ctx.dirty_local, ctx.dirty_packs, tid, stride);
@@ -1016,28 +1016,6 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
   const uint64_t cur_off = static_cast<uint64_t>(p.epochs[0]) * p.stage_packs;
   uint4* const cur_local = local_base + cur_off;
 
-  {
-    const uint32_t cur_stage = p.epochs[0];
-    const uint32_t next_stage = (cur_stage + 1u == 3u) ? 0u : (cur_stage + 1u);
-    const uint32_t next_dirty_packs = p.epochs[2u + next_stage];
-    if (next_dirty_packs > 0u) {
-      clear_stage_sentinel_strided(
-          local_base + static_cast<uint64_t>(next_stage) * p.stage_packs,
-          next_dirty_packs, gtid, gstride);
-      __syncthreads();
-      if (tid == 0u) {
-        __threadfence_system();
-        atomicAdd(&p.epochs[6], 1u);
-      }
-      if (blockIdx.x == 0u) {
-        if (tid == 0u) {
-          while (ld_acq_gpu_u32(&p.epochs[6]) < 1u + gridDim.x) {}
-        }
-        __syncthreads();
-      }
-    }
-  }
-
   const uint32_t q_n = p.chunk_q_packs;
   const uint32_t q_units = kAligned32 ? (q_n >> 1) : q_n;
   const uint32_t sf_n = p.chunk_sf_packs;
@@ -1057,10 +1035,13 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
   uint32_t sf_u0 = sf_n;
   uint32_t sf_u1 = sf_n;
   uint32_t sf_step = gstride;
+  uint32_t active_send_ctas = gridDim.x;
   if (total_units <= gstride) {
     if (gtid >= q_units) {
       sf_u0 = gtid - q_units;
     }
+    const uint32_t send_raw = (total_units + kThreads - 1u) / kThreads;
+    active_send_ctas = (send_raw < gridDim.x) ? send_raw : gridDim.x;
   } else {
     const uint32_t q_per = (((q_units + gridDim.x - 1u) / gridDim.x) + 31u) & ~31u;
     const uint32_t q_lo = blockIdx.x * q_per;
@@ -1076,6 +1057,22 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
     const uint32_t sf_tid0 = (sf_aligned < kThreads) ? (kThreads - sf_aligned) : 0u;
     sf_u0 = (sf_span > 0u && tid >= sf_tid0) ? (sf_lo + (tid - sf_tid0)) : sf_u1;
     sf_step = kThreads;
+
+    const uint32_t q_active = (q_units + q_per - 1u) / q_per;
+    const uint32_t sf_active = (sf_n + sf_per - 1u) / sf_per;
+    const uint32_t send_raw = (q_active > sf_active) ? q_active : sf_active;
+    active_send_ctas = (send_raw < gridDim.x) ? send_raw : gridDim.x;
+  }
+
+  {
+    const uint32_t cur_stage = p.epochs[0];
+    const uint32_t next_stage = (cur_stage + 1u == 3u) ? 0u : (cur_stage + 1u);
+    const uint32_t next_dirty_packs = p.epochs[2u + next_stage];
+    clear_next_stage_if_dirty_ag(
+        local_base + static_cast<uint64_t>(next_stage) * p.stage_packs,
+        next_dirty_packs,
+        active_send_ctas,
+        kThreads);
   }
 
   // 1A. Send Q + Own-Shard Q (separate scope so Q & SF register live ranges never overlap!).
@@ -1106,7 +1103,7 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
             const uint32_t my_idx_u32 =
                 static_cast<uint32_t>(static_cast<const IdxT*>(p.local_idx_ptr)[local_row]);
             my_dst_row = static_cast<uint64_t>(my_idx_u32);
-            if (pair_col == 0u) {
+            if (pair_col == 0u || u == q_u0) {
               const uint64_t idx_u32_off = (stage_dst_base + data_n) * 4ull + r_rel;
               if constexpr (kUseMulticast) {
                 st_multimem_relaxed_sys_u32(
@@ -1154,7 +1151,7 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
             const uint32_t my_idx_u32 =
                 static_cast<uint32_t>(static_cast<const IdxT*>(p.local_idx_ptr)[local_row]);
             my_dst_row = static_cast<uint64_t>(my_idx_u32);
-            if (col_pack == 0u) {
+            if (col_pack == 0u || u == q_u0) {
               const uint64_t idx_u32_off = (stage_dst_base + data_n) * 4ull + r_rel;
               if constexpr (kUseMulticast) {
                 st_multimem_relaxed_sys_u32(
@@ -1214,8 +1211,24 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
       }
       uint64_t dst_row;
       if constexpr (kLocalIdx) {
-        dst_row = static_cast<uint64_t>(
-            static_cast<uint32_t>(static_cast<const IdxT*>(p.local_idx_ptr)[local_row]));
+        const uint32_t my_idx_u32 =
+            static_cast<uint32_t>(static_cast<const IdxT*>(p.local_idx_ptr)[local_row]);
+        dst_row = static_cast<uint64_t>(my_idx_u32);
+        if (col_pack == 0u || sfi == sf_u0) {
+          const uint64_t idx_u32_off = (stage_dst_base + data_n) * 4ull + r_rel;
+          if constexpr (kUseMulticast) {
+            st_multimem_relaxed_sys_u32(
+                reinterpret_cast<uint32_t*>(p.mc_base) + idx_u32_off, my_idx_u32);
+          } else {
+            for (int s = 1; s < kWorldSize; ++s) {
+              st_rel_sys_u32(
+                  reinterpret_cast<uint32_t*>(
+                      select_peer_ptr<kWorldSize>(p, static_cast<uint32_t>(s))) +
+                      idx_u32_off,
+                  my_idx_u32);
+            }
+          }
+        }
       } else if constexpr (kHasScatter) {
         dst_row = static_cast<uint64_t>(static_cast<const IdxT*>(
             p.dst_idx_ptr)[static_cast<uint64_t>(p.rank) * p.num_rows + local_row]);
@@ -1229,8 +1242,7 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
 
   pdl_trigger();
 
-  // Read `epochs[0..4]` and clear dirty stage BEFORE `lamport_cta_arrive(&p.epochs[1])`,
-  // because CTA 0 may mutate `epochs[0..6]` as soon as `epochs[1] == gridDim.x`.
+  // Clear previous dirty stage; `epochs[0..6]` is committed lock-free by the last CTA at exit.
   {
     const uint32_t cur_stage = p.epochs[0];
     const uint32_t dirty_stage = (cur_stage == 0u) ? 2u : (cur_stage - 1u);
@@ -1241,7 +1253,6 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
           dirty_packs, blockIdx.x, tid, gridDim.x);
     }
   }
-  lamport_cta_arrive(&p.epochs[1]);
   if (p.zero_pad_rows != 0u) {
     zero_swz_pad_rows(
         p.out_sf, p.m_total, p.padded_m, p.n_col_blocks, p.div_n_col_blocks, gtid, gstride);
@@ -3121,9 +3132,9 @@ inline uint64_t tensor_nbytes(const tvm::ffi::TensorView& t) {
 }
 
 template <int kWorldSize, typename IdxT>
-void launch_gather_idx_direct(const Mxfp8AgParams& p, uint32_t max_ctas, cudaStream_t stream) {
+void launch_gather_idx_direct(
+    const Mxfp8AgParams& p, uint32_t eff_max, cudaStream_t stream) {
   const uint32_t data_blocks = (p.chunk_rows + kDirectThreads - 1u) / kDirectThreads;
-  const uint32_t eff_max = (max_ctas > 0u) ? max_ctas : kDirectMaxCtas;
   const uint32_t min_clear =
       min_direct_clear_blocks(p.stage_packs, kDirectThreads, kMinDirectClearCtas);
   const uint32_t natural = (data_blocks > min_clear) ? data_blocks : min_clear;
@@ -3158,11 +3169,10 @@ inline void launch_direct_impl(const Mxfp8AgParams& p, uint32_t blocks, cudaStre
 }
 
 template <int kWorldSize, int kIdxMode, typename IdxT>
-void launch_direct_t(const Mxfp8AgParams& p, uint32_t max_ctas, cudaStream_t stream) {
+void launch_direct_t(const Mxfp8AgParams& p, uint32_t eff_max, cudaStream_t stream) {
   const bool q_al32 =
       ((p.stage_packs & 1ull) == 0ull) && ((p.shard_packs & 1u) == 0u) &&
       (((reinterpret_cast<uintptr_t>(p.in_q) | reinterpret_cast<uintptr_t>(p.out_q)) & 31u) == 0u);
-  const uint32_t eff_max = (max_ctas > 0u) ? max_ctas : kDirectMaxCtas;
   auto calc_blocks = [&](uint32_t units, uint32_t threads) -> uint32_t {
     const uint32_t data_blocks = (units + threads - 1u) / threads;
     const uint32_t min_clear =
@@ -3516,10 +3526,13 @@ void RunLamportAllGatherMxfp8(
 
   tvm::ffi::CUDADeviceGuard guard(dev_id);
   cudaStream_t stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, dev_id));
+  const uint32_t sm_count = get_sm_count_cached(dev_id);
+  const uint32_t default_direct_cap =
+      (sm_count > 4u && (sm_count - 4u) < kDirectMaxCtas) ? (sm_count - 4u) : kDirectMaxCtas;
+  const uint32_t direct_eff_max = (max_ctas_u32 > 0u) ? max_ctas_u32 : default_direct_cap;
 
   // Path A: 1-pass Direct Symmetric Output Hardware Multicast (`out_q_mc_ptr != 0`).
   if (use_direct_mc) {
-    const uint32_t sm_count = get_sm_count_cached(dev_id);
     const uint32_t cap_ctas =
         (max_ctas_u32 > 0u && max_ctas_u32 < sm_count) ? max_ctas_u32 : sm_count;
     if (idx_mode == 0) {
@@ -3633,12 +3646,12 @@ void RunLamportAllGatherMxfp8(
         if (idx_is_i64) {
           dispatch_gather_idx_direct<int64_t>(
               base, static_cast<const int64_t*>(dst_idx.data_ptr()),
-              static_cast<int32_t*>(idx_ws.data_ptr()), base.num_rows, world_size, max_ctas_u32,
+              static_cast<int32_t*>(idx_ws.data_ptr()), base.num_rows, world_size, direct_eff_max,
               stream);
         } else {
           dispatch_gather_idx_direct<int32_t>(
               base, static_cast<const int32_t*>(dst_idx.data_ptr()),
-              static_cast<int32_t*>(idx_ws.data_ptr()), base.num_rows, world_size, max_ctas_u32,
+              static_cast<int32_t*>(idx_ws.data_ptr()), base.num_rows, world_size, direct_eff_max,
               stream);
         }
         mp.dst_idx_ptr = idx_ws.data_ptr();
@@ -3697,12 +3710,12 @@ void RunLamportAllGatherMxfp8(
         if (idx_is_i64) {
           dispatch_gather_idx_direct<int64_t>(
               base, static_cast<const int64_t*>(dst_idx.data_ptr()),
-              static_cast<int32_t*>(idx_ws.data_ptr()), base.num_rows, world_size, max_ctas_u32,
+              static_cast<int32_t*>(idx_ws.data_ptr()), base.num_rows, world_size, direct_eff_max,
               stream);
         } else {
           dispatch_gather_idx_direct<int32_t>(
               base, static_cast<const int32_t*>(dst_idx.data_ptr()),
-              static_cast<int32_t*>(idx_ws.data_ptr()), base.num_rows, world_size, max_ctas_u32,
+              static_cast<int32_t*>(idx_ws.data_ptr()), base.num_rows, world_size, direct_eff_max,
               stream);
         }
         rp.dst_idx_ptr = idx_ws.data_ptr();
@@ -3715,15 +3728,15 @@ void RunLamportAllGatherMxfp8(
   // Direct 3-Stage Lamport path (<= stage_bytes, or tiny stage_bytes row-chunked).
   // Per-rank local indices (idx_mode == 2) are fused directly inside the single Direct launch!
   if (idx_mode == 0) {
-    dispatch_direct<0, void>(base, world_size, max_ctas_u32, stream);
+    dispatch_direct<0, void>(base, world_size, direct_eff_max, stream);
   } else if (idx_mode == 1) {
     base.dst_idx_ptr = dst_idx.data_ptr();
-    if (idx_is_i64) dispatch_direct<1, int64_t>(base, world_size, max_ctas_u32, stream);
-    else dispatch_direct<1, int32_t>(base, world_size, max_ctas_u32, stream);
+    if (idx_is_i64) dispatch_direct<1, int64_t>(base, world_size, direct_eff_max, stream);
+    else dispatch_direct<1, int32_t>(base, world_size, direct_eff_max, stream);
   } else {
     base.local_idx_ptr = dst_idx.data_ptr();
-    if (idx_is_i64) dispatch_direct<2, int64_t>(base, world_size, max_ctas_u32, stream);
-    else dispatch_direct<2, int32_t>(base, world_size, max_ctas_u32, stream);
+    if (idx_is_i64) dispatch_direct<2, int64_t>(base, world_size, direct_eff_max, stream);
+    else dispatch_direct<2, int32_t>(base, world_size, direct_eff_max, stream);
   }
 }
 

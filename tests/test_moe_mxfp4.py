@@ -384,6 +384,87 @@ def test_full_latent_moe_layer_cuda_graphs() -> None:
     print("[PASS] test_full_latent_moe_layer_cuda_graphs")
 
 
+def test_mxfp4_moe_decode_concurrent_aux_and_pdl() -> None:
+    """Bug 2 regression: 148-CTA cooperative + dynamic FC1 mxfp4_moe_decode concurrent with
+    heavy aux_stream GEMMs and PDL-enabled upstream rmsnorm (Eager & CUDA Graph)."""
+    torch.manual_seed(804)
+    dev = torch.device("cuda")
+    t, h, e_loc, offset, e_tot, inter, top_k = 192, 3584, 112, 112, 896, 3072, 16
+
+    x_raw = torch.randn((t, h), dtype=torch.bfloat16, device=dev) * 0.5
+    norm_w = torch.ones((h,), dtype=torch.bfloat16, device=dev)
+    x_norm = torch.empty_like(x_raw)
+    logits = torch.randn((t, e_tot), dtype=torch.float32, device=dev)
+    topk_w, topk_ids = ops.moe_topk_routing(logits, top_k, routed_scaling_factor=2.446)
+
+    w13_q = torch.randint(0, 256, (e_loc, 2 * inter, h // 2), dtype=torch.uint8, device=dev)
+    w13_sf = torch.randint(120, 126, (e_loc, 2 * inter, h // 32), dtype=torch.uint8, device=dev)
+    w2_q = torch.randint(0, 256, (e_loc, h, inter // 2), dtype=torch.uint8, device=dev)
+    w2_sf = torch.randint(120, 126, (e_loc, h, inter // 32), dtype=torch.uint8, device=dev)
+    out_dec = torch.empty((t, h), dtype=torch.bfloat16, device=dev)
+
+    # Golden solo output
+    ops.rmsnorm(x_raw, norm_w, eps=1e-5, out=x_norm)
+    ref_dec = ops.mxfp4_moe_decode(
+        x_norm, topk_ids, w13_q, w13_sf, w2_q, w2_sf,
+        topk_weights=topk_w, expert_offset=offset, num_global_experts=e_tot,
+    ).clone()
+
+    big_a = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+    big_b = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+    big_c = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
+    aux_stream = torch.cuda.Stream(device=dev)
+    main_stream = torch.cuda.current_stream(dev)
+    ev_s, ev_e = torch.cuda.Event(), torch.cuda.Event()
+
+    # Eager contention: 30 cycles of PDL rmsnorm -> cooperative mxfp4_moe_decode || 2x heavy GEMM
+    for _ in range(30):
+        ev_s.record(main_stream)
+        aux_stream.wait_event(ev_s)
+        with torch.cuda.stream(aux_stream):
+            torch.mm(big_a, big_b, out=big_c)
+            torch.mm(big_a, big_b, out=big_c)
+            ev_e.record(aux_stream)
+        ops.rmsnorm(x_raw, norm_w, eps=1e-5, out=x_norm)
+        ops.mxfp4_moe_decode(
+            x_norm, topk_ids, w13_q, w13_sf, w2_q, w2_sf,
+            topk_weights=topk_w, expert_offset=offset, num_global_experts=e_tot, out=out_dec,
+        )
+        main_stream.wait_event(ev_e)
+    torch.cuda.synchronize(dev)
+    assert torch.equal(out_dec, ref_dec), "Eager concurrent mxfp4_moe_decode output mismatch"
+
+    # CUDA Graph contention replay alongside aux_stream heavy GEMM
+    g = torch.cuda.CUDAGraph()
+    s_cap = torch.cuda.Stream(device=dev)
+    s_cap.wait_stream(main_stream)
+    with torch.cuda.stream(s_cap):
+        ops.rmsnorm(x_raw, norm_w, eps=1e-5, out=x_norm)
+        ops.mxfp4_moe_decode(
+            x_norm, topk_ids, w13_q, w13_sf, w2_q, w2_sf,
+            topk_weights=topk_w, expert_offset=offset, num_global_experts=e_tot, out=out_dec,
+        )
+    main_stream.wait_stream(s_cap)
+    with torch.cuda.graph(g, stream=s_cap):
+        ops.rmsnorm(x_raw, norm_w, eps=1e-5, out=x_norm)
+        ops.mxfp4_moe_decode(
+            x_norm, topk_ids, w13_q, w13_sf, w2_q, w2_sf,
+            topk_weights=topk_w, expert_offset=offset, num_global_experts=e_tot, out=out_dec,
+        )
+
+    for _ in range(15):
+        ev_s.record(main_stream)
+        aux_stream.wait_event(ev_s)
+        with torch.cuda.stream(aux_stream):
+            torch.mm(big_a, big_b, out=big_c)
+            ev_e.record(aux_stream)
+        g.replay()
+        main_stream.wait_event(ev_e)
+    torch.cuda.synchronize(dev)
+    assert torch.equal(out_dec, ref_dec), "CUDA Graph concurrent mxfp4_moe_decode output mismatch"
+    print("[PASS] test_mxfp4_moe_decode_concurrent_aux_and_pdl")
+
+
 def main() -> None:
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported at runtime"
     status = ops.aot_status()
@@ -392,6 +473,7 @@ def main() -> None:
     test_mxfp4_moe_prefill_and_decode_tp_ep()
     test_kimi_k31p_full_shapes_and_edges()
     test_full_latent_moe_layer_cuda_graphs()
+    test_mxfp4_moe_decode_concurrent_aux_and_pdl()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
     print("ALL MXFP4 LATENT MOE E2E TESTS PASSED!")
 

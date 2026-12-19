@@ -7,7 +7,7 @@
 // so it freely interleaves with `lamport_all_gather` and `lamport_reduce_scatter`
 // (Direct & Large, Eager & CUDA Graphs).
 //
-// Unified 3-Regime Converged Architecture (pure geometric dispatch, coop=0, 2-stage & 3-stage):
+// Unified 3-Regime Converged Architecture (pure geometric dispatch, cooperative=1, 2-stage & 3-stage):
 //   1. Small Decode (`M <= 64`, fits in 1 stage):
 //      Swapped 1-SM `tcgen05` (`64_N x {16,32,48,64}_M`, 2 CTAs/SM co-resident, prologue-unblocked
 //      TMA/MMA) + Inline Self-Cleaning Lamport (`num_stages=3` 3-stage & `num_stages=2` 2-slot).
@@ -19,8 +19,8 @@
 //   3. Prefill / Large (`> min(stage_bytes, 48 MiB)`):
 //      - `mc_base != 0`: L2-Hot 2-Slot Async Ping-Pong NVSwitch SHARP (`2-SM 256x128 kStages=8`,
 //        `p_chunk = 256` -> 58.7 MiB dual-slot footprint in B300 126 MiB L2) with coalesced SMEM
-//        L2-hot `st_256b`, 8x-unrolled `multimem.ld_reduce`, single-last-CTA flag clearing, and
-//        ZERO exit barrier!
+//        L2-hot `st_256b`, 8x-unrolled `multimem.ld_reduce`, monotonic chunk-level `.sys`
+//        ready/done counters (zero per-tile flag clearing), and ZERO exit barrier!
 //      - `mc_base == 0`: Compact general 1-SM Swapped `tcgen05` row-major P2P kernel.
 //
 // 100% standalone AOT (zero libtorch, zero cutlass runtime), TVM-FFI stream lookup, CUDA Graph safe.
@@ -59,17 +59,20 @@ constexpr uint64_t kLargeFlagBytes =
     static_cast<uint64_t>(kLargeCtas) * kLargeFlagsPerCta * kFlagStrideU32 * 4ull;  // 294,912 B
 
 // Dedicated 64 KiB (16,384 int32s) MC flag region at offset `num_stages*stage_bytes + kLargeFlagBytes`:
-constexpr uint32_t kMcSlotFlagStride = 7680u;
-constexpr uint32_t kMcSlotDone0Off = 16000u;   // monotonic NVSwitch done count for slot 0
-constexpr uint32_t kMcSlotDone1Off = 16032u;   // monotonic NVSwitch done count for slot 1
-constexpr uint32_t kMcEnterSyncOff = 16064u;   // Direct -> MC entry barrier
-constexpr uint32_t kMcSlotNeed0Off = 16096u;   // local expected done count for slot 0 to be free
-constexpr uint32_t kMcSlotNeed1Off = 16128u;   // local expected done count for slot 1 to be free
-constexpr uint32_t kMcPingSlotOff = 16160u;    // local next ping-pong slot (0 or 1)
-constexpr uint32_t kMcAsyncActiveOff = 16192u; // 1 while async MC ping-pong slots may be in flight
+constexpr uint32_t kMcSlotReady0Off = 15360u;    // monotonic NVSwitch chunk-ready count for slot 0
+constexpr uint32_t kMcSlotReady1Off = 15392u;    // monotonic NVSwitch chunk-ready count for slot 1
+constexpr uint32_t kMcSlotRdyNeed0Off = 15424u;  // local expected ready base for slot 0
+constexpr uint32_t kMcSlotRdyNeed1Off = 15456u;  // local expected ready base for slot 1
+constexpr uint32_t kMcSlotDone0Off = 16000u;     // monotonic NVSwitch done count for slot 0
+constexpr uint32_t kMcSlotDone1Off = 16032u;     // monotonic NVSwitch done count for slot 1
+constexpr uint32_t kMcEnterSyncOff = 16064u;     // Direct -> MC entry barrier
+constexpr uint32_t kMcSlotNeed0Off = 16096u;     // local expected done count for slot 0 to be free
+constexpr uint32_t kMcSlotNeed1Off = 16128u;     // local expected done count for slot 1 to be free
+constexpr uint32_t kMcPingSlotOff = 16160u;      // local next ping-pong slot (0 or 1)
+constexpr uint32_t kMcAsyncActiveOff = 16192u;   // 1 while async MC ping-pong slots may be in flight
 // 16224, 16256, 16288 are reserved for lamport_comm/lamport_ag_mxfp8 Direct MC AG barrier flags.
-constexpr uint32_t kMcSlotClean0Off = 16320u;  // packs [0..clean0) of slot 0 known sentinel-clean
-constexpr uint32_t kMcSlotClean1Off = 16352u;  // packs [0..clean1) of slot 1 known sentinel-clean
+constexpr uint32_t kMcSlotClean0Off = 16320u;    // packs [0..clean0) of slot 0 known sentinel-clean
+constexpr uint32_t kMcSlotClean1Off = 16352u;    // packs [0..clean1) of slot 1 known sentinel-clean
 
 // Local self-resetting GPU workspace offsets (`local_ws[128]` uint32, zero-initialized):
 constexpr uint32_t kWsLastLargeEp = 0u;
@@ -84,6 +87,8 @@ constexpr uint32_t kWsDirectClearGen = 7u;
 constexpr uint32_t kWsP2pEnterCnt = 8u;
 constexpr uint32_t kWsP2pEnterPhase = 9u;
 constexpr uint32_t kWsP2pExitCnt = 10u;
+constexpr uint32_t kWsEpiDone0 = 13u;
+constexpr uint32_t kWsEpiDone1 = 14u;
 constexpr uint32_t kWsP2pSentBase = 16u;     // [16..19]
 constexpr uint32_t kWsP2pRedDoneBase = 24u;  // [24..27]
 
@@ -416,7 +421,7 @@ __device__ __forceinline__ void tc_ld_32x32b_x32(uint32_t taddr, float (&r)[32])
 __device__ __forceinline__ uint4 multimem_ld_reduce_bf16x8(const void* mc_ptr) {
   uint4 v;
   asm volatile(
-      "multimem.ld_reduce.relaxed.gpu.global.add.acc::f32.v4.bf16x2 "
+      "multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v4.bf16x2 "
       "{%0, %1, %2, %3}, [%4];"
       : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
       : "l"(mc_ptr)
@@ -424,13 +429,9 @@ __device__ __forceinline__ uint4 multimem_ld_reduce_bf16x8(const void* mc_ptr) {
   return v;
 }
 
-__device__ __forceinline__ void multimem_red_add1_rel_gpu(uint32_t* mc_ptr) {
-  asm volatile("multimem.red.release.gpu.global.add.s32 [%0], 1;"
+__device__ __forceinline__ void multimem_red_add1_rel_sys(uint32_t* mc_ptr) {
+  asm volatile("multimem.red.release.sys.global.add.s32 [%0], 1;"
                :: "l"(mc_ptr) : "memory");
-}
-
-__device__ __forceinline__ void red_async_rel_gpu(uint32_t* ptr) {
-  asm volatile("red.async.release.global.gpu.add.u32 [%0], 1;" :: "l"(ptr) : "memory");
 }
 
 __device__ __forceinline__ void ld_vol_256b(const void* ptr, uint4& lo, uint4& hi) {
@@ -507,10 +508,6 @@ __device__ __forceinline__ void st_relaxed_sys_u32x4(uint4* ptr, const uint4& v)
                :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 
-__device__ __forceinline__ void st_relaxed_sys_u32(uint32_t* ptr, uint32_t v) {
-  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
-}
-
 __device__ __forceinline__ void st_release_sys_u32(uint32_t* ptr, uint32_t v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
 }
@@ -535,6 +532,12 @@ __device__ __forceinline__ uint32_t ld_acq_gpu_u32(const uint32_t* ptr) {
   return v;
 }
 
+__device__ __forceinline__ uint32_t ld_relaxed_sys_u32(const uint32_t* ptr) {
+  uint32_t v;
+  asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+  return v;
+}
+
 __device__ __forceinline__ uint32_t ld_acq_sys_u32(const uint32_t* ptr) {
   uint32_t v;
   asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
@@ -548,10 +551,10 @@ __device__ __forceinline__ uint32_t atomic_add_acq_rel_gpu(uint32_t* addr, uint3
   return old;
 }
 
-__device__ __forceinline__ uint32_t atomic_sub_acq_gpu(uint32_t* addr, uint32_t val) {
+__device__ __forceinline__ uint32_t atomic_sub_acq_rel_sys(uint32_t* addr, uint32_t val) {
   const uint32_t neg = 0u - val;
   uint32_t old;
-  asm volatile("atom.acquire.gpu.global.add.u32 %0, [%1], %2;"
+  asm volatile("atom.acq_rel.sys.global.add.u32 %0, [%1], %2;"
                : "=r"(old) : "l"(addr), "r"(neg) : "memory");
   return old;
 }
@@ -672,30 +675,27 @@ __device__ __forceinline__ void clear_stage_sentinel_strided(
   }
 }
 
-__device__ __forceinline__ void wait_ge_s32_gpu_sleep(
+__device__ __forceinline__ void wait_ge_s32_sys_sleep(
     const uint32_t* ptr, uint32_t target, uint32_t sleep_ns = 32u) {
-  if (static_cast<int32_t>(ld_relaxed_gpu_u32(ptr) - target) >= 0) return;
-  while (static_cast<int32_t>(ld_relaxed_gpu_u32(ptr) - target) < 0) {
+  if (static_cast<int32_t>(ld_acq_sys_u32(ptr) - target) >= 0) return;
+  while (static_cast<int32_t>(ld_relaxed_sys_u32(ptr) - target) < 0) {
     nanosleep_ns(sleep_ns);
   }
+  (void)ld_acq_sys_u32(ptr);
 }
 
-__device__ __forceinline__ void wait_ge_s32_gpu_tight(const uint32_t* ptr, uint32_t target) {
-  while (static_cast<int32_t>(ld_relaxed_gpu_u32(ptr) - target) < 0) {
+__device__ __forceinline__ void wait_ge_s32_sys_tight(const uint32_t* ptr, uint32_t target) {
+  if (static_cast<int32_t>(ld_acq_sys_u32(ptr) - target) >= 0) return;
+  while (static_cast<int32_t>(ld_relaxed_sys_u32(ptr) - target) < 0) {
   }
+  (void)ld_acq_sys_u32(ptr);
 }
 
-__device__ __forceinline__ void wait_ge_u32_gpu_sleep(
-    const uint32_t* ptr, uint32_t target, uint32_t sleep_ns = 32u) {
-  if (ld_relaxed_gpu_u32(ptr) >= target) return;
-  while (ld_relaxed_gpu_u32(ptr) < target) {
-    nanosleep_ns(sleep_ns);
+__device__ __forceinline__ void wait_ge_u32_sys_tight(const uint32_t* ptr, uint32_t target) {
+  if (ld_acq_sys_u32(ptr) >= target) return;
+  while (ld_relaxed_sys_u32(ptr) < target) {
   }
-}
-
-__device__ __forceinline__ void wait_ge_u32_gpu_tight(const uint32_t* ptr, uint32_t target) {
-  while (ld_relaxed_gpu_u32(ptr) < target) {
-  }
+  (void)ld_acq_sys_u32(ptr);
 }
 
 template <uint32_t kSyncThreads>
@@ -706,9 +706,9 @@ __device__ __forceinline__ void drain_mc_async_slots(const GemmRsParams& p) {
   if (ld_relaxed_gpu_u32(flags_uc + kMcAsyncActiveOff) == 0u) return;
   if (threadIdx.x == 0u) {
     const uint32_t n0 = ld_relaxed_gpu_u32(flags_uc + kMcSlotNeed0Off);
-    if (n0 != 0u) wait_ge_s32_gpu_tight(flags_uc + kMcSlotDone0Off, n0);
+    if (n0 != 0u) wait_ge_s32_sys_sleep(flags_uc + kMcSlotDone0Off, n0, 32u);
     const uint32_t n1 = ld_relaxed_gpu_u32(flags_uc + kMcSlotNeed1Off);
-    if (n1 != 0u) wait_ge_s32_gpu_tight(flags_uc + kMcSlotDone1Off, n1);
+    if (n1 != 0u) wait_ge_s32_sys_sleep(flags_uc + kMcSlotDone1Off, n1, 32u);
   }
   if constexpr (kSyncThreads == 128u) {
     bar_sync_epilogue();
@@ -777,10 +777,8 @@ __device__ __forceinline__ DirectStageCtx enter_direct_stage(const GemmRsParams&
 __device__ __forceinline__ void finish_direct_stage(
     const GemmRsParams& p, const DirectStageCtx& ctx, uint32_t cur_dirty_packs) {
   if (threadIdx.x == 0u) {
-    red_async_rel_gpu(&p.epochs[1]);
-    if (blockIdx.x == 0u) {
-      while (ld_acq_gpu_u32(&p.epochs[1]) < gridDim.x) {
-      }
+    const uint32_t done = atomic_add_acq_rel_gpu(&p.epochs[1], 1u) + 1u;
+    if (done == gridDim.x) {
       st_relaxed_gpu_u32(&p.epochs[2u + ctx.dirty_stage], 0u);
       st_relaxed_gpu_u32(&p.epochs[2u + ctx.next_stage], 0u);
       st_relaxed_gpu_u32(&p.epochs[2u + ctx.cur_stage], cur_dirty_packs);
@@ -862,9 +860,9 @@ __device__ __forceinline__ void mc_enter_two_stage(const GemmRsParams& p) {
             reinterpret_cast<uint32_t*>(p.mc_base + mc_flag_off) + kMcEnterSyncOff;
         uint32_t* const enter_uc =
             reinterpret_cast<uint32_t*>(p.self_base + mc_flag_off) + kMcEnterSyncOff;
-        multimem_red_add1_rel_gpu(enter_mc);
-        wait_ge_u32_gpu_tight(enter_uc, static_cast<uint32_t>(kWorldSize));
-        (void)atomic_sub_acq_gpu(enter_uc, static_cast<uint32_t>(kWorldSize));
+        multimem_red_add1_rel_sys(enter_mc);
+        wait_ge_u32_sys_tight(enter_uc, static_cast<uint32_t>(kWorldSize));
+        (void)atomic_sub_acq_rel_sys(enter_uc, static_cast<uint32_t>(kWorldSize));
         st_relaxed_gpu_u32(&p.epochs[4], 0u);
         st_relaxed_gpu_u32(&p.local_ws[kWsLastLargeEp], ep5_snap);
         st_release_gpu_u32(&p.local_ws[kWsEnterGen], target_gen);
@@ -914,7 +912,7 @@ __device__ __forceinline__ TwoSlotLamportCtx enter_twoslot_lamport(
       flags_uc + ((ctx.slot == 0u) ? kMcSlotDone0Off : kMcSlotDone1Off);
 
   if (ctx.need != 0u) {
-    if (threadIdx.x == 0u) wait_ge_s32_gpu_tight(done_uc, ctx.need);
+    if (threadIdx.x == 0u) wait_ge_s32_sys_tight(done_uc, ctx.need);
     sync_fn();
   }
 
@@ -935,9 +933,9 @@ __device__ __forceinline__ TwoSlotLamportCtx enter_twoslot_lamport(
         st_relaxed_gpu_u32(&p.local_ws[kWsEnterCnt], 0u);
         uint32_t* const enter_mc = flags_mc + kMcEnterSyncOff;
         uint32_t* const enter_uc = flags_uc + kMcEnterSyncOff;
-        multimem_red_add1_rel_gpu(enter_mc);
-        wait_ge_u32_gpu_tight(enter_uc, static_cast<uint32_t>(kWorldSize));
-        (void)atomic_sub_acq_gpu(enter_uc, static_cast<uint32_t>(kWorldSize));
+        multimem_red_add1_rel_sys(enter_mc);
+        wait_ge_u32_sys_tight(enter_uc, static_cast<uint32_t>(kWorldSize));
+        (void)atomic_sub_acq_rel_sys(enter_uc, static_cast<uint32_t>(kWorldSize));
         st_relaxed_gpu_u32(flags_uc + clean_off, needed_packs);
         st_release_gpu_u32(&p.local_ws[kWsEnterGen], target_gen);
       } else {
@@ -955,12 +953,10 @@ template <int kWorldSize>
 __device__ __forceinline__ void finish_twoslot_lamport(
     const GemmRsParams& p, const TwoSlotLamportCtx& ctx) {
   if (threadIdx.x == 0u) {
-    red_async_rel_gpu(&p.local_ws[kWsExitDone]);
-    if (blockIdx.x == 0u) {
-      while (ld_acq_gpu_u32(&p.local_ws[kWsExitDone]) < gridDim.x) {
-      }
+    const uint32_t done = atomic_add_acq_rel_gpu(&p.local_ws[kWsExitDone], 1u) + 1u;
+    if (done == gridDim.x) {
       st_relaxed_gpu_u32(&p.local_ws[kWsExitDone], 0u);
-      multimem_red_add1_rel_gpu(ctx.done_mc);
+      multimem_red_add1_rel_sys(ctx.done_mc);
       st_relaxed_gpu_u32(
           ctx.flags_uc + ((ctx.slot == 0u) ? kMcSlotNeed0Off : kMcSlotNeed1Off),
           ctx.need + static_cast<uint32_t>(kWorldSize));
@@ -1744,8 +1740,8 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_direct_persist_ker
 // ---------------------------------------------------------------------------
 // Kernel 3: L2-Hot 2-Slot Async Ping-Pong NVSwitch SHARP (`mc_chunked`)
 //   Prefill / Large (`> min(stage_bytes, 48 MiB)`, `mc_base != 0`). Coalesced SMEM
-//   L2-hot `st_256b`, 8x-unrolled `multimem.ld_reduce`, single-last-CTA flag clearing,
-//   and ZERO exit barrier!
+//   L2-hot `st_256b`, 8x-unrolled `multimem.ld_reduce`, monotonic chunk-level `.sys`
+//   ready/done counters, and ZERO exit barrier!
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ void store_half64_smem_to_local_bf16_chunked(
@@ -1889,7 +1885,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
   uint64_t* tmem_full_mbar = empty_mbar + kStages;
   uint64_t* tmem_empty_mbar = tmem_full_mbar + kTmemStages;
   uint32_t* tmem_base_smem = reinterpret_cast<uint32_t*>(tmem_empty_mbar + kTmemStages);
-  uint32_t* is_last_comm_smem = tmem_base_smem + 1u;
   uint8_t* pipe_base = smem_raw + 1024u;
   uint4* s_epi = reinterpret_cast<uint4*>(pipe_base + kPipeBytes);
 
@@ -1927,6 +1922,8 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
   uint32_t* flags_uc_base = nullptr;
   uint32_t base_need0 = 0u;
   uint32_t base_need1 = 0u;
+  uint32_t base_rdy0 = 0u;
+  uint32_t base_rdy1 = 0u;
 
   if (wid == 9u) {
     pdl_wait();
@@ -2058,15 +2055,21 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
     const uint64_t mc_flag_off = p.flag_base_bytes + kLargeFlagBytes;
     flags_uc_base = reinterpret_cast<uint32_t*>(p.self_base + mc_flag_off);
     uint32_t* const flags_mc_base = reinterpret_cast<uint32_t*>(p.mc_base + mc_flag_off);
+    uint32_t* const ready0_mc = flags_mc_base + kMcSlotReady0Off;
+    uint32_t* const ready1_mc = flags_mc_base + kMcSlotReady1Off;
+    uint32_t* const ready0_uc = flags_uc_base + kMcSlotReady0Off;
+    uint32_t* const ready1_uc = flags_uc_base + kMcSlotReady1Off;
     uint32_t* const done0_mc = flags_mc_base + kMcSlotDone0Off;
     uint32_t* const done1_mc = flags_mc_base + kMcSlotDone1Off;
     uint32_t* const done0_uc = flags_uc_base + kMcSlotDone0Off;
     uint32_t* const done1_uc = flags_uc_base + kMcSlotDone1Off;
     base_need0 = ld_relaxed_gpu_u32(flags_uc_base + kMcSlotNeed0Off);
     base_need1 = ld_relaxed_gpu_u32(flags_uc_base + kMcSlotNeed1Off);
+    base_rdy0 = ld_relaxed_gpu_u32(flags_uc_base + kMcSlotRdyNeed0Off);
+    base_rdy1 = ld_relaxed_gpu_u32(flags_uc_base + kMcSlotRdyNeed1Off);
 
     if (p.num_slots == 1u && base_need1 != 0u) {
-      if (tid == 0u) wait_ge_s32_gpu_sleep(done1_uc, base_need1, 32u);
+      if (tid == 0u) wait_ge_s32_sys_sleep(done1_uc, base_need1, 32u);
       bar_sync_epi_comm();
     }
 
@@ -2086,7 +2089,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
             ((p.num_slots == 2u) ? (c >> 1) : c) * static_cast<uint32_t>(kWorldSize);
         if (wait_target != 0u) {
           if (tid == 0u) {
-            wait_ge_s32_gpu_sleep((slot == 0u) ? done0_uc : done1_uc, wait_target, 32u);
+            wait_ge_s32_sys_sleep((slot == 0u) ? done0_uc : done1_uc, wait_target, 32u);
           }
           bar_sync_epilogue();
         }
@@ -2099,7 +2102,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
         const uint32_t rot = (c * (total_tiles % num_ctas)) % num_ctas;
         const uint32_t eff_bid =
             (raw_bid + rot >= num_ctas) ? (raw_bid + rot - num_ctas) : (raw_bid + rot);
-        const uint32_t slot_flag_base = slot * kMcSlotFlagStride;
         uint4* const partial_uc =
             reinterpret_cast<uint4*>(p.self_base) + static_cast<uint64_t>(slot) * p.slot_packs;
 
@@ -2122,23 +2124,26 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
           drain_tmem_tile_128_sharp_bf16_chunked<kCtaGroup>(
               tmem_base + t_st * kBN, tmem_empty0_base, tmem_empty_mbar, t_st,
               s_warp, partial_owner_u4, local_r0, rows_c, bid_n, n_packs, lane);
-          bar_sync_epilogue();
           if (++t_st == kTmemStages) {
             t_st = 0u;
             t_ph ^= 1u;
-          }
-
-          if (tid == 0u && lm * kBM < rows_c) {
-            uint32_t* const fptr = reinterpret_cast<uint32_t*>(
-                select_peer_by_rank<kWorldSize>(p, owner_rank) + mc_flag_off) +
-                (slot_flag_base + bid_n * m_tiles_r + lm);
-            red_async_rel_gpu(fptr);
           }
           gm += step_m;
           bid_n += step_n;
           if (gm >= grid_m_c) {
             gm -= grid_m_c;
             ++bid_n;
+          }
+        }
+
+        // Single chunk-level `.sys` release across all CTAs (no per-tile flag clears or races).
+        bar_sync_epilogue();
+        if (tid == 0u) {
+          uint32_t* const ecnt = &p.local_ws[(slot == 0u) ? kWsEpiDone0 : kWsEpiDone1];
+          const uint32_t done = atomic_add_acq_rel_gpu(ecnt, 1u) + 1u;
+          if (done == num_ctas) {
+            st_relaxed_gpu_u32(ecnt, 0u);
+            multimem_red_add1_rel_sys((slot == 0u) ? ready0_mc : ready1_mc);
           }
         }
       }
@@ -2151,15 +2156,13 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
 
       for (uint32_t c = 0u; c < p.num_chunks; ++c) {
         const uint32_t slot = (p.num_slots == 2u) ? (c & 1u) : 0u;
-        const uint32_t wait_target =
-            ((slot == 0u) ? base_need0 : base_need1) +
-            ((p.num_slots == 2u) ? (c >> 1) : c) * static_cast<uint32_t>(kWorldSize);
-        if (wait_target != 0u) {
-          if (ctid == 0u) {
-            wait_ge_s32_gpu_sleep((slot == 0u) ? done0_uc : done1_uc, wait_target, 32u);
-          }
-          bar_sync_comm();
+        const uint32_t ready_target =
+            ((slot == 0u) ? base_rdy0 : base_rdy1) +
+            (((p.num_slots == 2u) ? (c >> 1) : c) + 1u) * static_cast<uint32_t>(kWorldSize);
+        if (ctid == 0u) {
+          wait_ge_s32_sys_sleep((slot == 0u) ? ready0_uc : ready1_uc, ready_target, 32u);
         }
+        bar_sync_comm();
 
         const uint32_t row_off = c * p.m_chunk;
         const uint32_t rows_c = (p.P - row_off < p.m_chunk) ? (p.P - row_off) : p.m_chunk;
@@ -2168,8 +2171,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
         const uint32_t rot_rs = (c * (total_rs % num_ctas)) % num_ctas;
         const uint32_t eff_rs =
             (raw_bid + rot_rs >= num_ctas) ? (raw_bid + rot_rs - num_ctas) : (raw_bid + rot_rs);
-        const uint32_t slot_flag_base = slot * kMcSlotFlagStride;
-        uint32_t* const slot_flags_uc = flags_uc_base + slot_flag_base;
         const uint4* const mc_owner_u4 =
             reinterpret_cast<const uint4*>(p.mc_base) +
             static_cast<uint64_t>(slot) * p.slot_packs +
@@ -2186,12 +2187,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
           if (local_row_start >= rows_c) continue;
           const uint32_t rs_rows =
               (rows_c - local_row_start < kBM) ? (rows_c - local_row_start) : kBM;
-
-          if (ctid == 0u) {
-            wait_ge_u32_gpu_sleep(
-                slot_flags_uc + bid_n * m_tiles_r + lm, static_cast<uint32_t>(kWorldSize), 32u);
-          }
-          bar_sync_comm();
 
           const uint32_t n_vec_base = bid_n << 4;
           const uint4* const mc_tile =
@@ -2231,20 +2226,9 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
         if (ctid == 0u) {
           uint32_t* const lcnt = &p.local_ws[(slot == 0u) ? kWsChunkDone0 : kWsChunkDone1];
           const uint32_t done = atomic_add_acq_rel_gpu(lcnt, 1u) + 1u;
-          *is_last_comm_smem = (done == num_ctas) ? 1u : 0u;
-        }
-        bar_sync_comm();
-        if (*is_last_comm_smem != 0u) {
-          const uint32_t num_flags_c = grid_n * m_tiles_r;
-          for (uint32_t i = ctid; i < num_flags_c; i += 128u) {
-            st_relaxed_gpu_u32(slot_flags_uc + i, 0u);
-          }
-          bar_sync_comm();
-          if (ctid == 0u) {
-            fence_acq_rel_gpu();
-            uint32_t* const lcnt = &p.local_ws[(slot == 0u) ? kWsChunkDone0 : kWsChunkDone1];
+          if (done == num_ctas) {
             st_relaxed_gpu_u32(lcnt, 0u);
-            multimem_red_add1_rel_gpu((slot == 0u) ? done0_mc : done1_mc);
+            multimem_red_add1_rel_sys((slot == 0u) ? done0_mc : done1_mc);
           }
         }
       }
@@ -2271,8 +2255,10 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
                                 ? ((p.num_chunks >> 1) * static_cast<uint32_t>(kWorldSize))
                                 : 0u;
       st_relaxed_gpu_u32(flags_uc_base + kMcSlotNeed0Off, base_need0 + add0);
+      st_relaxed_gpu_u32(flags_uc_base + kMcSlotRdyNeed0Off, base_rdy0 + add0);
       if (add1 != 0u) {
         st_relaxed_gpu_u32(flags_uc_base + kMcSlotNeed1Off, base_need1 + add1);
+        st_relaxed_gpu_u32(flags_uc_base + kMcSlotRdyNeed1Off, base_rdy1 + add1);
       }
       st_relaxed_gpu_u32(
           flags_uc_base + kMcPingSlotOff, (p.num_slots == 2u) ? (p.num_chunks & 1u) : 0u);
@@ -2569,11 +2555,12 @@ __global__ __launch_bounds__(kP2pThreads, 1) void gemm_rs_p2p_swapped_kernel(
       const uint32_t done = atomic_add_acq_rel_gpu(&p.local_ws[kWsP2pSentBase + slot], 1u) + 1u;
       if (done == gridDim.x) {
         st_relaxed_gpu_u32(&p.local_ws[kWsP2pSentBase + slot], 0u);
+        fence_acq_rel_sys();
 #pragma unroll
         for (uint32_t s = 1u; s < static_cast<uint32_t>(kWorldSize); ++s) {
           const uint32_t dst_r = ring_peer<kWorldSize>(p.rank, s);
           const uint64_t peer_base = select_peer_by_rank<kWorldSize>(p, dst_r);
-          st_relaxed_sys_u32(large_flag_ptr(peer_base + flag_off, 1u + slot, p.rank), ep_c);
+          st_release_sys_u32(large_flag_ptr(peer_base + flag_off, 1u + slot, p.rank), ep_c);
         }
       }
     }
@@ -2608,11 +2595,12 @@ __global__ __launch_bounds__(kP2pThreads, 1) void gemm_rs_p2p_swapped_kernel(
       const uint32_t done = atomic_add_acq_rel_gpu(&p.local_ws[kWsP2pRedDoneBase + slot], 1u) + 1u;
       if (done == gridDim.x) {
         st_relaxed_gpu_u32(&p.local_ws[kWsP2pRedDoneBase + slot], 0u);
+        fence_acq_rel_sys();
 #pragma unroll
         for (uint32_t s = 1u; s < static_cast<uint32_t>(kWorldSize); ++s) {
           const uint32_t dst_r = ring_peer<kWorldSize>(p.rank, s);
           const uint64_t peer_base = select_peer_by_rank<kWorldSize>(p, dst_r);
-          st_relaxed_sys_u32(large_flag_ptr(peer_base + flag_off, 1u + slot, 16u + p.rank), ep_c);
+          st_release_sys_u32(large_flag_ptr(peer_base + flag_off, 1u + slot, 16u + p.rank), ep_c);
         }
       }
     }
@@ -2625,7 +2613,7 @@ __global__ __launch_bounds__(kP2pThreads, 1) void gemm_rs_p2p_swapped_kernel(
     const uint32_t dst_r = ring_peer<kWorldSize>(p.rank, tid);
     const uint64_t peer_base = select_peer_by_rank<kWorldSize>(p, dst_r);
     for (uint32_t c = blockIdx.x; c < kLargeCtas; c += gridDim.x) {
-      st_relaxed_sys_u32(large_flag_ptr(peer_base + flag_off, c, 8u + p.rank), ep_final);
+      st_release_sys_u32(large_flag_ptr(peer_base + flag_off, c, 8u + p.rank), ep_final);
     }
   }
   __syncthreads();
@@ -2757,13 +2745,16 @@ inline void launch_gemm_rs_kernel(
     const GemmRsParams& p) {
   ensure_dynamic_smem<kBit>(dev_id, kfn, smem);
 
-  cudaLaunchAttribute attrs[2]{};
+  cudaLaunchAttribute attrs[3]{};
   int num_attrs = 0;
   if constexpr (kCluster2) {
     attrs[num_attrs].id = cudaLaunchAttributeClusterDimension;
     attrs[num_attrs].val.clusterDim = {2u, 1u, 1u};
     ++num_attrs;
   }
+  attrs[num_attrs].id = cudaLaunchAttributeCooperative;
+  attrs[num_attrs].val.cooperative = 1;
+  ++num_attrs;
   if constexpr (kUsePdl) {
     attrs[num_attrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attrs[num_attrs].val.programmaticStreamSerializationAllowed = 1;
@@ -2847,8 +2838,6 @@ inline void launch_mc_chunked(
   const uint64_t row_set_bytes =
       static_cast<uint64_t>(kWorldSize) * static_cast<uint64_t>(p.N) * 2ull;
   p.grid_n = div_ceil_u32(p.N, 128u);
-  const uint32_t max_m_tiles_r = kMcSlotFlagStride / p.grid_n;
-  TVM_FFI_ICHECK_GE(max_m_tiles_r, 1u);
 
   const uint32_t num_slots = (row_set_bytes <= stage_bytes) ? 2u : 1u;
   const uint64_t slot_cap_bytes = (num_slots == 2u) ? stage_bytes : (2ull * stage_bytes);
@@ -2857,9 +2846,7 @@ inline void launch_mc_chunked(
       (num_slots == 2u && slot_cap_bytes > l2_slot_cap && 256ull * row_set_bytes <= l2_slot_cap)
           ? l2_slot_cap
           : slot_cap_bytes;
-  const uint32_t max_rows_mem = static_cast<uint32_t>(eff_cap / row_set_bytes);
-  const uint32_t max_rows_flag = max_m_tiles_r * 128u;
-  uint32_t p_chunk = (max_rows_mem < max_rows_flag) ? max_rows_mem : max_rows_flag;
+  uint32_t p_chunk = static_cast<uint32_t>(eff_cap / row_set_bytes);
   if (p_chunk >= 128u) {
     p_chunk = (p_chunk / 128u) * 128u;
   }
@@ -2938,12 +2925,13 @@ inline void dispatch_for_world(
     const void* b_ptr,
     GemmRsParams& p,
     uint32_t cta_cap,
+    uint32_t chunked_cap,
     cudaStream_t stream) {
   const uint64_t stage_bytes = p.stage_packs * 16ull;
   const uint32_t M_total = static_cast<uint32_t>(kWorldSize) * p.P;
   const uint32_t grid_m_1cta = div_ceil_u32(M_total, 128u);
-  const uint32_t grid_n128 = div_ceil_u32(p.N, 128u);
   const bool can_2cta = (cta_cap >= 2u);
+  const bool can_2cta_chunked = (chunked_cap >= 2u);
   const bool stage_even = ((p.stage_packs & 1ull) == 0ull);
   const uint64_t num_halves = static_cast<uint64_t>(div_ceil_u32(p.N, 64u));
 
@@ -3018,13 +3006,13 @@ inline void dispatch_for_world(
   if (p.mc_base != 0ull && stage_even) {
     const uint64_t row_set_bytes =
         static_cast<uint64_t>(kWorldSize) * static_cast<uint64_t>(p.N) * 2ull;
-    if (row_set_bytes <= 2ull * stage_bytes && grid_n128 <= kMcSlotFlagStride) {
-      if (can_2cta && (128ull * row_set_bytes <= 2ull * stage_bytes)) {
+    if (row_set_bytes <= 2ull * stage_bytes) {
+      if (can_2cta_chunked && (128ull * row_set_bytes <= 2ull * stage_bytes)) {
         launch_mc_chunked<kWorldSize, 2u, 8u, kBitBase + 12u>(
-            dev_id, a_ptr, b_ptr, p, cta_cap, stream);
+            dev_id, a_ptr, b_ptr, p, chunked_cap, stream);
       } else {
         launch_mc_chunked<kWorldSize, 1u, 6u, kBitBase + 13u>(
-            dev_id, a_ptr, b_ptr, p, cta_cap, stream);
+            dev_id, a_ptr, b_ptr, p, chunked_cap, stream);
       }
       return;
     }
@@ -3035,10 +3023,10 @@ inline void dispatch_for_world(
   const uint64_t w_rem = static_cast<uint64_t>(kWorldSize - 1);
   if (p.P > 16u && w_rem * align_up_256(64ull * p.N * 2ull) <= avail_bytes) {
     launch_p2p_swapped<kWorldSize, 64u, 6u, kBitBase + 14u>(
-        dev_id, a_ptr, b_ptr, p, cta_cap, stream);
+        dev_id, a_ptr, b_ptr, p, chunked_cap, stream);
   } else {
     launch_p2p_swapped<kWorldSize, 16u, 8u, kBitBase + 15u>(
-        dev_id, a_ptr, b_ptr, p, cta_cap, stream);
+        dev_id, a_ptr, b_ptr, p, chunked_cap, stream);
   }
 }
 
@@ -3146,16 +3134,21 @@ void RunGemmReduceScatter(
   tvm::ffi::CUDADeviceGuard guard(dev_id);
   cudaStream_t stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, dev_id));
   const uint32_t sm_count = get_sm_count_cached(dev_id);
+  const uint32_t safe_default_cap = (sm_count > 8u) ? (sm_count - 4u) : sm_count;
+  const uint32_t headroom_cap = (sm_count >= 16u) ? ((sm_count * 7u) / 8u) : sm_count;
   const uint32_t cta_cap =
-      (max_ctas > 0 && static_cast<uint32_t>(max_ctas) < sm_count)
-          ? static_cast<uint32_t>(max_ctas)
-          : sm_count;
+      (max_ctas > 0)
+          ? ((static_cast<uint32_t>(max_ctas) < sm_count) ? static_cast<uint32_t>(max_ctas)
+                                                          : sm_count)
+          : safe_default_cap;
+  const uint32_t chunked_cap =
+      (max_ctas > 0) ? cta_cap : ((cta_cap < headroom_cap) ? cta_cap : headroom_cap);
 
   switch (world_size) {
-    case 2: dispatch_for_world<2, 0u>(dev_id, a.data_ptr(), b.data_ptr(), p, cta_cap, stream); break;
-    case 4: dispatch_for_world<4, 20u>(dev_id, a.data_ptr(), b.data_ptr(), p, cta_cap, stream); break;
-    case 6: dispatch_for_world<6, 40u>(dev_id, a.data_ptr(), b.data_ptr(), p, cta_cap, stream); break;
-    case 8: dispatch_for_world<8, 60u>(dev_id, a.data_ptr(), b.data_ptr(), p, cta_cap, stream); break;
+    case 2: dispatch_for_world<2, 0u>(dev_id, a.data_ptr(), b.data_ptr(), p, cta_cap, chunked_cap, stream); break;
+    case 4: dispatch_for_world<4, 20u>(dev_id, a.data_ptr(), b.data_ptr(), p, cta_cap, chunked_cap, stream); break;
+    case 6: dispatch_for_world<6, 40u>(dev_id, a.data_ptr(), b.data_ptr(), p, cta_cap, chunked_cap, stream); break;
+    case 8: dispatch_for_world<8, 60u>(dev_id, a.data_ptr(), b.data_ptr(), p, cta_cap, chunked_cap, stream); break;
     default: TVM_FFI_THROW(ValueError) << "unsupported world_size=" << world_size;
   }
 }

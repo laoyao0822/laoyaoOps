@@ -26,6 +26,7 @@ from laoyao_ops import (
     gemm_reduce_scatter,
     lamport_all_gather,
     lamport_reduce_scatter,
+    mxfp8_gemm_reduce_scatter,
     mxfp8_quant,
     mxfp8_swizzled_scale_shape,
 )
@@ -1213,6 +1214,53 @@ def _run_distributed_tests() -> None:
                     )
             del sq0, sq1, ssf0, ssf1, hq0, hq1, hsf0, hsf1
 
+        # 10. Bug 2 regression: unthrottled Direct MXFP8 AG (P=288 contig + local idx_mode=2)
+        #     concurrent with heavy GEMM + 112-CTA cooperative mxfp8_gemm_reduce_scatter on aux_stream.
+        xq_c2, xsf_c2 = _make_mxfp8_inputs(288, 7168, rank, 99100, dev)
+        loc_c2 = _make_zigzag_pcp_perm(288, world_size, dev, torch.int32).view(world_size, 288)[rank].contiguous()
+        rq_c2, rsf_c2 = _ref_ag_mxfp8(xq_c2, xsf_c2, world_size, swizzled=True)
+        rq_c2l, rsf_c2l = _ref_ag_mxfp8(
+            xq_c2, xsf_c2, world_size, swizzled=True, dst_row_indices=loc_c2, is_local_idx=True
+        )
+        pm_c2, pg_c2 = mxfp8_swizzled_scale_shape(world_size * 288, 7168)
+        oq_c2 = torch.empty((world_size * 288, 7168), dtype=torch.float8_e4m3fn, device=dev)
+        osf_c2 = torch.empty((pm_c2, pg_c2), dtype=torch.uint8, device=dev)
+        oq_c2l = torch.empty_like(oq_c2)
+        osf_c2l = torch.empty_like(osf_c2)
+        big_a = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+        big_b = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+        big_c = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
+        aux_rs_buf = create_lamport_comm_buffer(group, stage_bytes=32 * 1024 * 1024, device=dev)
+        a_rs_bf = torch.randn((world_size * 192, 768), dtype=torch.bfloat16, device=dev) * 0.05
+        b_rs_bf = torch.randn((7168, 768), dtype=torch.bfloat16, device=dev) * 0.05
+        a_rs_q, a_rs_sf = mxfp8_quant(a_rs_bf, swizzled=True)
+        b_rs_q, b_rs_sf = mxfp8_quant(b_rs_bf, swizzled=True)
+        out_rs_aux = torch.empty((192, 7168), dtype=torch.bfloat16, device=dev)
+        aux_stream = torch.cuda.Stream(device=dev)
+        main_stream = torch.cuda.current_stream(dev)
+        ev_s, ev_e = torch.cuda.Event(), torch.cuda.Event()
+
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+        for step in range(20):
+            ev_s.record(main_stream)
+            aux_stream.wait_event(ev_s)
+            with torch.cuda.stream(aux_stream):
+                torch.mm(big_a, big_b, out=big_c)
+                mxfp8_gemm_reduce_scatter(
+                    a_rs_q, a_rs_sf, b_rs_q, b_rs_sf, aux_rs_buf, out=out_rs_aux, max_ctas=112
+                )
+                ev_e.record(aux_stream)
+            lamport_all_gather_mxfp8(xq_c2, xsf_c2, cg_buf, swizzled=True, out_q=oq_c2, out_sf=osf_c2)
+            lamport_all_gather_mxfp8(
+                xq_c2, xsf_c2, cg_buf, swizzled=True, dst_row_indices=loc_c2, out_q=oq_c2l, out_sf=osf_c2l
+            )
+            main_stream.wait_event(ev_e)
+        torch.cuda.synchronize(dev)
+        _assert_mxfp8_exact(oq_c2, osf_c2, rq_c2, rsf_c2, "concurrent Direct MXFP8 AG contig")
+        _assert_mxfp8_exact(oq_c2l, osf_c2l, rq_c2l, rsf_c2l, "concurrent Direct MXFP8 AG local")
+        del aux_rs_buf
+
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)
         if rank == 0:
@@ -1220,7 +1268,7 @@ def _run_distributed_tests() -> None:
                 f"[PASS] lamport_all_gather_mxfp8 distributed suite (world_size={world_size}, "
                 f"Path A DirectMC num_stages=2&3 + Path B mc=True/False, swizzled=True/False, "
                 f"0xAB zero-pad, sentinel torture, Direct+Large global/local scatter, tiny-stage, "
-                f"full interop, 20x CUDA Graph)!"
+                f"full interop, 20x CUDA Graph, concurrent aux_stream stress)!"
             )
     finally:
         dist.destroy_process_group()

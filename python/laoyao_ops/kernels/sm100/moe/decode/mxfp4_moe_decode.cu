@@ -1764,7 +1764,10 @@ __global__ void __launch_bounds__(kNumThreads, 1) moe_kernel(
     // ---- FC1 Scheduler (expert-major, tile-major, optional 1-wave Split-K1) ----
     {
       const uint32_t num_items = num_fc1_tiles * num_v * sk1;
-      uint32_t claim_next = blockIdx.x;
+      uint32_t claim_next = 0u;
+      if (lane_id == 0u) {
+        claim_next = (num_items > 0u) ? atomicAdd(p.counters + claim1_word, 1u) : 0u;
+      }
       while (true) {
         const uint32_t i = __shfl_sync(0xFFFFFFFFu, claim_next, 0);
         uint32_t v, tile, sk = 0u, k_start = 0u, k_end = num_fc1_stages;
@@ -1813,7 +1816,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) moe_kernel(
           if (has_prev) {
             mbar_wait_parity(&smem.info_empty[prev_ring.stage], prev_ring.phase);
           }
-          claim_next = gridDim.x + atomicAdd(p.counters + claim1_word, 1u);
+          claim_next = atomicAdd(p.counters + claim1_word, 1u);
         }
         prev_ring = iring;
         has_prev = true;
@@ -3186,13 +3189,18 @@ inline void launch_decode_moe_impl(
   mp.inv_linear_beta = (kIsSitu && has_lb) ? (1.0f / linear_beta_f) : 0.0f;
   mp.has_linear_beta = has_lb ? 1u : 0u;
 
+  cudaLaunchAttribute moe_attrs[2]{};
+  moe_attrs[0].id = cudaLaunchAttributeCooperative;
+  moe_attrs[0].val.cooperative = 1;
+  moe_attrs[1] = pdl_attr;
+
   cudaLaunchConfig_t moe_cfg{};
   moe_cfg.gridDim = dim3(grid_sms, 1u, 1u);
   moe_cfg.blockDim = dim3(kNumThreads, 1u, 1u);
   moe_cfg.dynamicSmemBytes = kSmemBytes;
   moe_cfg.stream = stream;
-  moe_cfg.attrs = &pdl_attr;
-  moe_cfg.numAttrs = 1;
+  moe_cfg.attrs = moe_attrs;
+  moe_cfg.numAttrs = 2;
 
   TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(
       &moe_cfg, moe_kernel<kBlockN, kFused64, kIsSitu>, tmap_w13, tmap_w2, tmap_x, tmap_act, mp));

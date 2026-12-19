@@ -129,7 +129,6 @@ __device__ __forceinline__ void pdl_trigger() {
 #endif
 }
 
-#if LAOYAO_LAMPORT_OP == 0
 __device__ __forceinline__ void nanosleep_ns(uint32_t ns) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
   asm volatile("nanosleep.u32 %0;" : : "r"(ns));
@@ -137,7 +136,6 @@ __device__ __forceinline__ void nanosleep_ns(uint32_t ns) {
   (void)ns;
 #endif
 }
-#endif
 
 __device__ __forceinline__ uint4 sanitize_pack(uint4 v) {
   if (v.x == kSentinelU32) v.x = 0u;
@@ -225,6 +223,12 @@ __device__ __forceinline__ uint32_t ld_acq_u32(const uint32_t* ptr) {
   return v;
 }
 
+__device__ __forceinline__ uint32_t ld_rlx_sys_u32(const uint32_t* ptr) {
+  uint32_t v;
+  asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+  return v;
+}
+
 __device__ __forceinline__ uint32_t ld_relaxed_gpu_u32(const uint32_t* ptr) {
   uint32_t v;
   asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
@@ -235,10 +239,11 @@ __device__ __forceinline__ void st_relaxed_gpu_u32(uint32_t* ptr, uint32_t v) {
   asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" : : "l"(ptr), "r"(v) : "memory");
 }
 
-__device__ __forceinline__ uint32_t ld_acq_gpu_u32(const uint32_t* ptr) {
-  uint32_t v;
-  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-  return v;
+__device__ __forceinline__ uint32_t atomic_add_acq_rel_gpu(uint32_t* ptr, uint32_t val) {
+  uint32_t old;
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+               : "=r"(old) : "l"(ptr), "r"(val) : "memory");
+  return old;
 }
 
 // Drain any in-flight async 2-slot NVSwitch ping-pong `gemm_reduce_scatter` before reusing
@@ -250,12 +255,18 @@ __device__ __forceinline__ void drain_mc_async_slots(const LamportParams& p) {
   if (ld_relaxed_gpu_u32(f + kMcAsyncActiveOff) == 0u) return;
   if (threadIdx.x == 0u) {
     const uint32_t n0 = ld_relaxed_gpu_u32(f + kMcSlotNeed0Off);
-    if (n0 != 0u) {
-      while (static_cast<int32_t>(ld_relaxed_gpu_u32(f + kMcSlotDone0Off) - n0) < 0) {}
+    if (n0 != 0u && static_cast<int32_t>(ld_acq_u32(f + kMcSlotDone0Off) - n0) < 0) {
+      while (static_cast<int32_t>(ld_rlx_sys_u32(f + kMcSlotDone0Off) - n0) < 0) {
+        nanosleep_ns(32u);
+      }
+      (void)ld_acq_u32(f + kMcSlotDone0Off);
     }
     const uint32_t n1 = ld_relaxed_gpu_u32(f + kMcSlotNeed1Off);
-    if (n1 != 0u) {
-      while (static_cast<int32_t>(ld_relaxed_gpu_u32(f + kMcSlotDone1Off) - n1) < 0) {}
+    if (n1 != 0u && static_cast<int32_t>(ld_acq_u32(f + kMcSlotDone1Off) - n1) < 0) {
+      while (static_cast<int32_t>(ld_rlx_sys_u32(f + kMcSlotDone1Off) - n1) < 0) {
+        nanosleep_ns(32u);
+      }
+      (void)ld_acq_u32(f + kMcSlotDone1Off);
     }
   }
   __syncthreads();
@@ -322,25 +333,6 @@ __device__ __forceinline__ void clear_stage_sentinel_strided(
     for (; idx < packs; idx += stride64) {
       st_cs_u32x4(dst + idx, sentinel);
     }
-  }
-}
-
-// Non-zero warps arrive without stalling; warp 0 fires an async GPU-scope release increment
-// once every thread in the CTA has finished reading epochs[0..6].
-__device__ __forceinline__ void lamport_cta_arrive(uint32_t* counter) {
-  if (threadIdx.x < 32u) {
-    asm volatile("barrier.cta.sync 1, %0;" : : "r"(blockDim.x) : "memory");
-    if (threadIdx.x == 0u) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-      asm volatile("red.async.release.global.gpu.add.u32 [%0], 1;" : : "l"(counter) : "memory");
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-      asm volatile("red.release.global.gpu.add.u32 [%0], 1;" : : "l"(counter) : "memory");
-#else
-      atomicAdd(counter, 1u);
-#endif
-    }
-  } else {
-    asm volatile("barrier.cta.arrive 1, %0;" : : "r"(blockDim.x) : "memory");
   }
 }
 
@@ -496,47 +488,46 @@ __device__ __forceinline__ StageCtx load_stage_ctx(const LamportParams& p) {
   return ctx;
 }
 
-// On the single Direct call after Large (`next_dirty_packs > 0` iff `epochs[6] == 1`),
-// every CTA clears its strided slice of stage 0 and fences to system scope; only CTAs
-// `< kGateCtas` (1 for AG, W for RS) gate tile-0 sends until all CTAs finish clearing
-// (deadlock-free for arbitrarily large gridDim.x and zero cost in steady-state Direct).
-template <uint32_t kGateCtas>
-__device__ __forceinline__ void clear_next_stage_if_dirty(
-    const LamportParams& p,
+// Lock-free Large->Direct next-stage clear: every sender CTA in [0, send_ctas) clears its slice
+// of `next_stage` and system-fences before transmitting its non-empty `cur_stage` packs to peers,
+// guaranteeing zero spin-wait and zero cross-stage race even with 1 SM or gridDim.x > max_residency.
+__device__ __forceinline__ void clear_next_stage_if_dirty_lockfree(
     const StageCtx& ctx,
-    uint32_t tid,
-    uint32_t stride) {
-  if (ctx.next_dirty_packs > 0u) {
-    clear_stage_sentinel_strided(ctx.next_local, ctx.next_dirty_packs, tid, stride);
+    uint32_t sender_id,
+    uint32_t send_ctas,
+    uint32_t block_threads) {
+  if (ctx.next_dirty_packs > 0u && sender_id < send_ctas) {
+    clear_stage_sentinel_strided(
+        ctx.next_local,
+        ctx.next_dirty_packs,
+        sender_id * block_threads + threadIdx.x,
+        send_ctas * block_threads);
     __syncthreads();
     if (threadIdx.x == 0u) {
       __threadfence_system();
-      atomicAdd(&p.epochs[6], 1u);
     }
-    if (blockIdx.x < kGateCtas) {
-      if (threadIdx.x == 0u) {
-        while (ld_acq_gpu_u32(&p.epochs[6]) < 1u + gridDim.x) {
-        }
-      }
-      __syncthreads();
-    }
+    __syncthreads();
   }
 }
 
+// Lock-free last-CTA-wins Direct epoch commit (zero CTA-0 spin-wait, safe under partial SM residency).
 __device__ __forceinline__ void finish_direct_epoch(
     const LamportParams& p,
     const StageCtx& ctx,
     uint32_t cur_dirty_packs) {
-  if (blockIdx.x == 0u && threadIdx.x == 0u) {
-    while (ld_acq_gpu_u32(&p.epochs[1]) < gridDim.x) {
+  __syncthreads();
+  if (threadIdx.x == 0u) {
+    const uint32_t done = atomic_add_acq_rel_gpu(&p.epochs[1], 1u) + 1u;
+    if (done == gridDim.x) {
+      p.epochs[2u + ctx.dirty_stage] = 0u;
+      p.epochs[2u + ctx.next_stage] = 0u;
+      p.epochs[2u + ctx.cur_stage] = cur_dirty_packs;
+      p.epochs[0] = ctx.next_stage;
+      p.epochs[6] = 0u;  // last_was_large = 0
+      p.epochs[1] = 0u;
+      clear_mc_async_active(p);
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");
     }
-    p.epochs[2u + ctx.dirty_stage] = 0u;
-    p.epochs[2u + ctx.next_stage] = 0u;
-    p.epochs[2u + ctx.cur_stage] = cur_dirty_packs;
-    p.epochs[0] = ctx.next_stage;
-    p.epochs[6] = 0u;  // last_was_large = 0
-    p.epochs[1] = 0u;
-    clear_mc_async_active(p);
   }
 }
 
@@ -784,12 +775,6 @@ __device__ __forceinline__ uint32_t select_u32_4(const uint32_t (&a)[4], uint32_
   return v;
 }
 
-__device__ __forceinline__ uint32_t ld_rlx_sys_u32(const uint32_t* ptr) {
-  uint32_t v;
-  asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-  return v;
-}
-
 __device__ __forceinline__ void red_async_rel_sys_add1(uint32_t* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   asm volatile("red.async.release.global.sys.add.u32 [%0], 1;" : : "l"(ptr) : "memory");
@@ -904,7 +889,9 @@ lamport_gather_indices_kernel(LamportParams p) {
   const uint32_t rank_packs = (n_elems + 3u) >> 2;
   const uint32_t rank_u32_stride = rank_packs * 4u;
 
-  clear_next_stage_if_dirty<1u>(p, ctx, tid, stride);
+  const uint32_t send_ctas_raw = (n_elems + kAgDirectThreads - 1u) / kAgDirectThreads;
+  const uint32_t send_ctas = (send_ctas_raw < gridDim.x) ? send_ctas_raw : gridDim.x;
+  clear_next_stage_if_dirty_lockfree(ctx, blockIdx.x, send_ctas, kAgDirectThreads);
 
   const IdxT* const local_in = reinterpret_cast<const IdxT*>(p.in_ptr);
   int32_t* const full_out = reinterpret_cast<int32_t*>(p.out_ptr);
@@ -928,7 +915,6 @@ lamport_gather_indices_kernel(LamportParams p) {
         static_cast<int32_t>(val);
   }
   pdl_trigger();
-  lamport_cta_arrive(&p.epochs[1]);
 
   if (ctx.dirty_packs > 0u) {
     clear_stage_sentinel_strided(ctx.dirty_local, ctx.dirty_packs, tid, stride);
@@ -970,7 +956,9 @@ lamport_all_gather_kernel(LamportParams p) {
   const uint32_t stride = gridDim.x * kAgDirectThreads;
   const uint32_t n = p.chunk_packs;
 
-  clear_next_stage_if_dirty<1u>(p, ctx, tid, stride);
+  const uint32_t send_ctas_raw = (n + kAgDirectThreads - 1u) / kAgDirectThreads;
+  const uint32_t send_ctas = (send_ctas_raw < gridDim.x) ? send_ctas_raw : gridDim.x;
+  clear_next_stage_if_dirty_lockfree(ctx, blockIdx.x, send_ctas, kAgDirectThreads);
 
   for (uint32_t idx = tid; idx < n; idx += stride) {
     const uint4 local_v = ld_g_u32x4(p.in_ptr + idx);
@@ -1001,7 +989,6 @@ lamport_all_gather_kernel(LamportParams p) {
     }
   }
   pdl_trigger();
-  lamport_cta_arrive(&p.epochs[1]);
 
   if (ctx.dirty_packs > 0u) {
     clear_stage_sentinel_strided(ctx.dirty_local, ctx.dirty_packs, tid, stride);
@@ -2768,7 +2755,10 @@ lamport_reduce_scatter_kernel(LamportParams p) {
   const uint32_t stride = gridDim.x * kRsDirectThreads;
   const uint32_t n = p.chunk_packs;
 
-  clear_next_stage_if_dirty<static_cast<uint32_t>(kWorldSize)>(p, ctx, tid, stride);
+  const uint32_t send_tiles = (n + kRsDirectThreads - 1u) / kRsDirectThreads;
+  if (s != 0u) {
+    clear_next_stage_if_dirty_lockfree(ctx, tile, send_tiles, kRsDirectThreads);
+  }
 
   // Ring-rotated role specialization:
   //   s == 0:        receiver CTA (no send, immediately clears dirty & reduces all W ranks)
@@ -2782,7 +2772,6 @@ lamport_reduce_scatter_kernel(LamportParams p) {
         reinterpret_cast<uint4*>(peer_base) + ctx.cur_off + ctx.rank_off + idx, send_v);
   }
   pdl_trigger();
-  lamport_cta_arrive(&p.epochs[1]);
 
   if (ctx.dirty_packs > 0u) {
     clear_stage_sentinel_strided(ctx.dirty_local, ctx.dirty_packs, tid, stride);
