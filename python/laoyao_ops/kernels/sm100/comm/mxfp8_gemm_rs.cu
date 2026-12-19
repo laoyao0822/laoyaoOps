@@ -67,10 +67,12 @@ constexpr uint64_t kLargeFlagBytes =
     static_cast<uint64_t>(kLargeCtas) * kLargeFlagsPerCta * kFlagStrideU32 * 4ull;  // 294,912 B
 
 // Dedicated 64 KiB (16,384 int32s) MC flag region at offset `flag_base_bytes + kLargeFlagBytes`:
-constexpr uint32_t kMcSlotReady0Off = 15360u;    // monotonic NVSwitch chunk-ready count for slot 0
-constexpr uint32_t kMcSlotReady1Off = 15392u;    // monotonic NVSwitch chunk-ready count for slot 1
-constexpr uint32_t kMcSlotRdyNeed0Off = 15424u;  // local expected ready base for slot 0
-constexpr uint32_t kMcSlotRdyNeed1Off = 15456u;  // local expected ready base for slot 1
+// Words [0..15359] are owned by gemm_rs/mxfp8_gemm_rs; [15360..15935] are reserved for
+// lamport_ag_2d_batch (slots 0..5); [16224..16288] are reserved for Direct MC AG barriers.
+constexpr uint32_t kMcSlotReady0Off = 0u;        // monotonic NVSwitch chunk-ready count for slot 0
+constexpr uint32_t kMcSlotReady1Off = 32u;       // monotonic NVSwitch chunk-ready count for slot 1
+constexpr uint32_t kMcSlotRdyNeed0Off = 64u;     // local expected ready base for slot 0
+constexpr uint32_t kMcSlotRdyNeed1Off = 96u;     // local expected ready base for slot 1
 constexpr uint32_t kMcSlotDone0Off = 16000u;     // monotonic NVSwitch chunk-done count for slot 0
 constexpr uint32_t kMcSlotDone1Off = 16032u;     // monotonic NVSwitch chunk-done count for slot 1
 constexpr uint32_t kMcEnterSyncOff = 16064u;
@@ -781,9 +783,9 @@ __device__ __forceinline__ void drain_mc_async_slots(const Mxfp8GemmRsParams& p)
   if (ld_relaxed_gpu_u32(flags_uc + kMcAsyncActiveOff) == 0u) return;
   if (threadIdx.x == 0u) {
     const uint32_t n0 = ld_relaxed_gpu_u32(flags_uc + kMcSlotNeed0Off);
-    if (n0 != 0u) wait_ge_s32_sys_sleep(flags_uc + kMcSlotDone0Off, n0, 32u);
+    wait_ge_s32_sys_sleep(flags_uc + kMcSlotDone0Off, n0, 32u);
     const uint32_t n1 = ld_relaxed_gpu_u32(flags_uc + kMcSlotNeed1Off);
-    if (n1 != 0u) wait_ge_s32_sys_sleep(flags_uc + kMcSlotDone1Off, n1, 32u);
+    wait_ge_s32_sys_sleep(flags_uc + kMcSlotDone1Off, n1, 32u);
   }
   sync_worker_threads<kSyncThreads>();
 }
@@ -961,10 +963,8 @@ __device__ __forceinline__ TwoSlotLamportCtx enter_twoslot_lamport(
   const uint32_t* const done_uc =
       flags_uc + ((ctx.slot == 0u) ? kMcSlotDone0Off : kMcSlotDone1Off);
 
-  if (ctx.need != 0u) {
-    if (threadIdx.x == 0u) wait_ge_s32_sys_tight(done_uc, ctx.need);
-    sync_fn();
-  }
+  if (threadIdx.x == 0u) wait_ge_s32_sys_tight(done_uc, ctx.need);
+  sync_fn();
 
   const uint32_t clean_off = (ctx.slot == 0u) ? kMcSlotClean0Off : kMcSlotClean1Off;
   const uint32_t clean_packs = ld_relaxed_gpu_u32(flags_uc + clean_off) & ~1u;
@@ -1639,7 +1639,7 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
   static_assert((kStageStride & 1023u) == 0u, "stage stride must preserve 1024B SW128 alignment");
   constexpr size_t kPipeBytes = (size_t(kStages) * kStageStride + 1023u) & ~size_t(1023u);
 
-  extern __shared__ uint8_t smem_raw[];
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint64_t* full_mbar = reinterpret_cast<uint64_t*>(smem_raw);
   uint64_t* empty_mbar = full_mbar + kStages;
   uint64_t* tmem_full_mbar = empty_mbar + kStages;
@@ -2067,7 +2067,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
   static_assert((kStageStride & 1023u) == 0u, "stage stride must preserve 1024B SW128 alignment");
   constexpr size_t kPipeBytes = (size_t(kStages) * kStageStride + 1023u) & ~size_t(1023u);
 
-  extern __shared__ uint8_t smem_raw[];
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint64_t* full_mbar = reinterpret_cast<uint64_t*>(smem_raw);
   uint64_t* empty_mbar = full_mbar + kStages;
   uint64_t* tmem_full_mbar = empty_mbar + kStages;
@@ -2558,7 +2558,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
   static_assert((kStageStride & 1023u) == 0u, "stage stride must preserve 1024B SW128 alignment");
   constexpr size_t kPipeBytes = (size_t(kStages) * kStageStride + 1023u) & ~size_t(1023u);
 
-  extern __shared__ uint8_t smem_raw[];
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint64_t* full_mbar = reinterpret_cast<uint64_t*>(smem_raw);
   uint64_t* empty_mbar = full_mbar + kStages;
   uint64_t* tmem_full_mbar = empty_mbar + kStages;
@@ -2770,7 +2770,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
     base_rdy0 = ld_relaxed_gpu_u32(flags_uc_base + kMcSlotRdyNeed0Off);
     base_rdy1 = ld_relaxed_gpu_u32(flags_uc_base + kMcSlotRdyNeed1Off);
 
-    if (p.num_slots == 1u && base_need1 != 0u) {
+    if (p.num_slots == 1u) {
       if (tid == 0u) wait_ge_s32_sys_sleep(done1_uc, base_need1, 32u);
       bar_sync_epi_comm();
     }
@@ -2789,12 +2789,10 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
         const uint32_t wait_target =
             ((slot == 0u) ? base_need0 : base_need1) +
             ((p.num_slots == 2u) ? (c >> 1) : c) * static_cast<uint32_t>(kWorldSize);
-        if (wait_target != 0u) {
-          if (tid == 0u) {
-            wait_ge_s32_sys_sleep((slot == 0u) ? done0_uc : done1_uc, wait_target, 32u);
-          }
-          bar_sync_epilogue();
+        if (tid == 0u) {
+          wait_ge_s32_sys_sleep((slot == 0u) ? done0_uc : done1_uc, wait_target, 32u);
         }
+        bar_sync_epilogue();
 
         const uint32_t row_off = c * p.m_chunk;
         const uint32_t rows_c = (p.P - row_off < p.m_chunk) ? (p.P - row_off) : p.m_chunk;
@@ -3098,12 +3096,13 @@ __global__ __launch_bounds__(kP2pThreads, 1) void mxfp8_gemm_rs_p2p_kernel(
   constexpr uint32_t kStageStride = kSfbOff + kSfAtomBytes;
   static_assert((kStageStride & 1023u) == 0u);
 
-  extern __shared__ uint8_t smem_raw[];
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint64_t* full_mbar = reinterpret_cast<uint64_t*>(smem_raw);
   uint64_t* empty_mbar = full_mbar + kStages;
   uint64_t* tmem_full_mbar = empty_mbar + kStages;
   uint64_t* tmem_empty_mbar = tmem_full_mbar + kTmemStages;
   uint32_t* tmem_base_smem = reinterpret_cast<uint32_t*>(tmem_empty_mbar + kTmemStages);
+  uint32_t* last_exit_smem = tmem_base_smem + 1u;
   uint8_t* pipe_base = smem_raw + 1024u;
 
   const uint32_t tid = threadIdx.x;
@@ -3361,18 +3360,15 @@ __global__ __launch_bounds__(kP2pThreads, 1) void mxfp8_gemm_rs_p2p_kernel(
 
   if (wid == 0u) tmem_dealloc_1cta<kTmemCols>(tmem_base);
   const uint32_t ep_final = ep_base + p.num_chunks - 1u;
-  if (tid >= 1u && tid < static_cast<uint32_t>(kWorldSize)) {
-    const uint32_t dst_r = ring_peer<kWorldSize>(p.rank, tid);
-    const uint64_t peer_base = select_peer_by_rank<kWorldSize>(p, dst_r);
-    for (uint32_t c = blockIdx.x; c < kLargeCtas; c += gridDim.x) {
-      st_release_sys_u32(large_flag_ptr(peer_base + flag_off, c, 8u + p.rank), ep_final);
-    }
-  }
   __syncthreads();
   if (tid == 0u) {
     fence_acq_rel_gpu();
     const uint32_t done = atomic_add_acq_rel_gpu(&p.local_ws[kWsP2pExitCnt], 1u) + 1u;
-    if (done == gridDim.x) {
+    *last_exit_smem = (done == gridDim.x) ? 1u : 0u;
+  }
+  __syncthreads();
+  if (*last_exit_smem != 0u) {
+    if (tid == 0u) {
       st_relaxed_gpu_u32(&p.local_ws[kWsP2pExitCnt], 0u);
       const uint64_t used_packs = static_cast<uint64_t>(p.num_slots) * p.slot_packs;
       const uint32_t d0 = static_cast<uint32_t>(
@@ -3392,8 +3388,21 @@ __global__ __launch_bounds__(kP2pThreads, 1) void mxfp8_gemm_rs_p2p_kernel(
         st_relaxed_gpu_u32(mc_flags_uc + kMcSlotClean0Off, 0u);
         st_relaxed_gpu_u32(mc_flags_uc + kMcSlotClean1Off, 0u);
       }
-      fence_acq_rel_gpu();
+      fence_acq_rel_sys();
     }
+    __syncthreads();
+    // Release credit_free only after ALL gridDim.x CTAs finish reading slot_base (safe for gridDim.x > kLargeCtas).
+    const uint32_t total_credits = static_cast<uint32_t>(kWorldSize - 1) * kLargeCtas;
+    for (uint32_t i = tid; i < total_credits; i += kP2pThreads) {
+      const uint32_t s = 1u + (i / kLargeCtas);
+      const uint32_t c = i % kLargeCtas;
+      const uint32_t dst_r = ring_peer<kWorldSize>(p.rank, s);
+      const uint64_t peer_base = select_peer_by_rank<kWorldSize>(p, dst_r);
+      st_release_sys_u32(large_flag_ptr(peer_base + flag_off, c, 8u + p.rank), ep_final);
+    }
+  }
+  __syncthreads();
+  if (tid == 0u) {
     pdl_launch_dependents();
   }
 }
@@ -3522,6 +3531,46 @@ inline void ensure_dynamic_smem(int dev_id, KernelFn kernel_fn, size_t smem_byte
   }
 }
 
+template <uint32_t kBit, bool kCluster2, uint32_t kThreads, typename KernelFn>
+inline uint32_t max_coop_grid_x(int dev_id, KernelFn kfn, size_t smem) {
+  static std::atomic<uint32_t> cache[kMaxCachedDevices]{};
+  const bool can_cache = (dev_id >= 0 && dev_id < static_cast<int>(kMaxCachedDevices));
+  if (can_cache) {
+    const uint32_t cached = cache[dev_id].load(std::memory_order_acquire);
+    if (cached > 0u) return cached;
+  }
+  ensure_dynamic_smem<kBit>(dev_id, kfn, smem);
+  uint32_t max_ctas = 0u;
+  if constexpr (kCluster2) {
+    const uint32_t sm_count = get_sm_count_cached(dev_id);
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim = {2u, 1u, 1u};
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(sm_count * 2u, 1u, 1u);
+    cfg.blockDim = dim3(kThreads, 1u, 1u);
+    cfg.dynamicSmemBytes = smem;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    int max_clusters = 0;
+    TVM_FFI_CHECK_CUDA_ERROR(cudaOccupancyMaxActiveClusters(&max_clusters, kfn, &cfg));
+    max_ctas = (max_clusters > 0) ? (static_cast<uint32_t>(max_clusters) * 2u) : 0u;
+  } else {
+    int max_bpsm = 0;
+    TVM_FFI_CHECK_CUDA_ERROR(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &max_bpsm, kfn, static_cast<int>(kThreads), smem));
+    const uint32_t sm_count = get_sm_count_cached(dev_id);
+    max_ctas = (max_bpsm > 0) ? (static_cast<uint32_t>(max_bpsm) * sm_count) : 0u;
+  }
+  constexpr uint32_t kMinCtas = kCluster2 ? 2u : 1u;
+  TVM_FFI_ICHECK_GE(max_ctas, kMinCtas)
+      << "mxfp8_gemm_reduce_scatter: cooperative occupancy query returned " << max_ctas;
+  if (can_cache) {
+    cache[dev_id].store(max_ctas, std::memory_order_release);
+  }
+  return max_ctas;
+}
+
 template <uint32_t kBit, bool kCluster2, uint32_t kThreads, bool kUsePdl = true, typename KernelFn>
 inline void launch_mxfp8_gemm_rs_kernel(
     int dev_id,
@@ -3535,6 +3584,14 @@ inline void launch_mxfp8_gemm_rs_kernel(
     const CUtensorMap& tma3,
     const Mxfp8GemmRsParams& p) {
   ensure_dynamic_smem<kBit>(dev_id, kfn, smem);
+  const uint32_t coop_max = max_coop_grid_x<kBit, kCluster2, kThreads>(dev_id, kfn, smem);
+  if (grid_x > coop_max) grid_x = coop_max;
+  if constexpr (kCluster2) {
+    grid_x &= ~1u;
+    if (grid_x < 2u) grid_x = 2u;
+  } else {
+    if (grid_x < 1u) grid_x = 1u;
+  }
 
   cudaLaunchAttribute attrs[3]{};
   int num_attrs = 0;
@@ -3605,8 +3662,13 @@ inline void launch_direct_persist(
   p.grid_n = div_ceil_u32(p.N, 128u);
   p.num_chunks = 1u;
   p.num_slots = 1u;
+  const auto kfn = mxfp8_gemm_rs_direct_persist_kernel<kWorldSize, kCtaGroup, kStages, kTwoSlot>;
+  const size_t smem = smem_direct_persist_mxfp8<kCtaGroup, kStages>();
+  const uint32_t coop_max =
+      max_coop_grid_x<kBit, (kCtaGroup == 2u), kDirectPersistThreads>(dev_id, kfn, smem);
+  const uint32_t eff_cap = (cta_cap < coop_max) ? cta_cap : coop_max;
   const uint32_t total_tiles = p.grid_m * p.grid_n;
-  uint32_t max_grid = (total_tiles < cta_cap) ? total_tiles : cta_cap;
+  uint32_t max_grid = (total_tiles < eff_cap) ? total_tiles : eff_cap;
   max_grid = (max_grid / kCtaGroup) * kCtaGroup;
   if (max_grid < kCtaGroup) max_grid = kCtaGroup;
   const uint32_t num_waves = div_ceil_u32(total_tiles, max_grid);
@@ -3624,9 +3686,7 @@ inline void launch_direct_persist(
   const CUtensorMap tma_sfa = make_sf_tma_2d(a_sf_ptr, num_k_tiles, div_ceil_u32(M_total, 128u));
   const CUtensorMap tma_sfb = make_sf_tma_2d(b_sf_ptr, num_k_tiles, p.grid_n);
   launch_mxfp8_gemm_rs_kernel<kBit, (kCtaGroup == 2u), kDirectPersistThreads, true>(
-      dev_id, mxfp8_gemm_rs_direct_persist_kernel<kWorldSize, kCtaGroup, kStages, kTwoSlot>,
-      grid_x, smem_direct_persist_mxfp8<kCtaGroup, kStages>(), stream,
-      tma_a, tma_b, tma_sfa, tma_sfb, p);
+      dev_id, kfn, grid_x, smem, stream, tma_a, tma_b, tma_sfa, tma_sfb, p);
 }
 
 template <int kWorldSize, uint32_t kCtaGroup, uint32_t kStages, uint32_t kBit>

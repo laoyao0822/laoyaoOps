@@ -289,8 +289,12 @@ __device__ __forceinline__ void st_relaxed_sys_u32x4(uint4* ptr, const uint4& v)
                : "memory");
 }
 
-__device__ __forceinline__ void st_rel_sys_u32(uint32_t* ptr, uint32_t v) {
+__device__ __forceinline__ void st_relaxed_sys_u32(uint32_t* ptr, uint32_t v) {
   asm volatile("st.relaxed.sys.global.u32 [%0], %1;" : : "l"(ptr), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void st_release_sys_u32(uint32_t* ptr, uint32_t v) {
+  asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(ptr), "r"(v) : "memory");
 }
 
 __device__ __forceinline__ uint32_t ld_acq_u32(const uint32_t* ptr) {
@@ -583,14 +587,14 @@ __device__ __forceinline__ void drain_mc_async_slots(const Mxfp8AgParams& p) {
   if (ld_relaxed_gpu_u32(f + kMcAsyncActiveOff) == 0u) return;
   if (threadIdx.x == 0u) {
     const uint32_t n0 = ld_relaxed_gpu_u32(f + kMcSlotNeed0Off);
-    if (n0 != 0u && static_cast<int32_t>(ld_acq_u32(f + kMcSlotDone0Off) - n0) < 0) {
+    if (static_cast<int32_t>(ld_acq_u32(f + kMcSlotDone0Off) - n0) < 0) {
       while (static_cast<int32_t>(ld_rlx_sys_u32(f + kMcSlotDone0Off) - n0) < 0) {
         nanosleep_ns(32u);
       }
       (void)ld_acq_u32(f + kMcSlotDone0Off);
     }
     const uint32_t n1 = ld_relaxed_gpu_u32(f + kMcSlotNeed1Off);
-    if (n1 != 0u && static_cast<int32_t>(ld_acq_u32(f + kMcSlotDone1Off) - n1) < 0) {
+    if (static_cast<int32_t>(ld_acq_u32(f + kMcSlotDone1Off) - n1) < 0) {
       while (static_cast<int32_t>(ld_rlx_sys_u32(f + kMcSlotDone1Off) - n1) < 0) {
         nanosleep_ns(32u);
       }
@@ -686,7 +690,7 @@ __device__ __forceinline__ uint32_t large_enter_sync(
       const uint64_t peer_base = select_peer_ptr<kWorldSize>(p, threadIdx.x);
       const int src = ring_peer<kWorldSize>(p.rank, static_cast<int>(threadIdx.x));
       for (uint32_t c = blockIdx.x; c < kLargeCtas; c += gridDim.x) {
-        st_rel_sys_u32(large_flag_ptr(peer_base + flag_off, c, 16u + p.rank), ep);
+        st_release_sys_u32(large_flag_ptr(peer_base + flag_off, c, 16u + p.rank), ep);
         while (static_cast<int32_t>(
                    ld_acq_u32(large_flag_ptr(self_base + flag_off, c, 16u + src)) - ep) < 0) {
         }
@@ -724,7 +728,7 @@ __device__ __forceinline__ void large_exit_sync(
   if (threadIdx.x >= 1u && threadIdx.x < static_cast<uint32_t>(kWorldSize)) {
     const uint64_t peer_base = select_peer_ptr<kWorldSize>(p, threadIdx.x);
     for (uint32_t c = blockIdx.x; c < kLargeCtas; c += gridDim.x) {
-      st_rel_sys_u32(large_flag_ptr(peer_base + flag_off, c, 8u + p.rank), ep);
+      st_release_sys_u32(large_flag_ptr(peer_base + flag_off, c, 8u + p.rank), ep);
     }
   }
   if (threadIdx.x == 0u) {
@@ -958,7 +962,7 @@ lamport_mxfp8_gather_indices_kernel(Mxfp8AgParams p) {
       const uint64_t dst_off = cur_u32_off + my_u32_off + idx;
 #pragma unroll
       for (int s = 1; s < kWorldSize; ++s) {
-        st_rel_sys_u32(reinterpret_cast<uint32_t*>(p.peer_ptrs[s]) + dst_off, val);
+        st_relaxed_sys_u32(reinterpret_cast<uint32_t*>(p.peer_ptrs[s]) + dst_off, val);
       }
     }
     full_out[static_cast<uint64_t>(p.rank) * p.num_rows + idx] = static_cast<int32_t>(val);
@@ -1032,6 +1036,7 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
   uint32_t q_u0 = gtid;
   uint32_t q_u1 = q_units;
   uint32_t q_step = gstride;
+  uint32_t sf_lo = 0u;
   uint32_t sf_u0 = sf_n;
   uint32_t sf_u1 = sf_n;
   uint32_t sf_step = gstride;
@@ -1050,7 +1055,7 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
     q_step = kThreads;
 
     const uint32_t sf_per = (((sf_n + gridDim.x - 1u) / gridDim.x) + 31u) & ~31u;
-    const uint32_t sf_lo = blockIdx.x * sf_per;
+    sf_lo = blockIdx.x * sf_per;
     sf_u1 = (sf_lo < sf_n) ? ((sf_lo + sf_per < sf_n) ? (sf_lo + sf_per) : sf_n) : sf_lo;
     const uint32_t sf_span = sf_u1 - sf_lo;
     const uint32_t sf_aligned = (sf_span + 31u) & ~31u;
@@ -1110,7 +1115,7 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
                     reinterpret_cast<uint32_t*>(p.mc_base) + idx_u32_off, my_idx_u32);
               } else {
                 for (int s = 1; s < kWorldSize; ++s) {
-                  st_rel_sys_u32(
+                  st_relaxed_sys_u32(
                       reinterpret_cast<uint32_t*>(
                           select_peer_ptr<kWorldSize>(p, static_cast<uint32_t>(s))) +
                           idx_u32_off,
@@ -1158,7 +1163,7 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
                     reinterpret_cast<uint32_t*>(p.mc_base) + idx_u32_off, my_idx_u32);
               } else {
                 for (int s = 1; s < kWorldSize; ++s) {
-                  st_rel_sys_u32(
+                  st_relaxed_sys_u32(
                       reinterpret_cast<uint32_t*>(
                           select_peer_ptr<kWorldSize>(p, static_cast<uint32_t>(s))) +
                           idx_u32_off,
@@ -1214,14 +1219,15 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
         const uint32_t my_idx_u32 =
             static_cast<uint32_t>(static_cast<const IdxT*>(p.local_idx_ptr)[local_row]);
         dst_row = static_cast<uint64_t>(my_idx_u32);
-        if (col_pack == 0u || sfi == sf_u0) {
+        if (col_pack == 0u || sfi == sf_u0 ||
+            (p.swizzled != 0u && (sfi - sf_lo) < p.chunk_rows)) {
           const uint64_t idx_u32_off = (stage_dst_base + data_n) * 4ull + r_rel;
           if constexpr (kUseMulticast) {
             st_multimem_relaxed_sys_u32(
                 reinterpret_cast<uint32_t*>(p.mc_base) + idx_u32_off, my_idx_u32);
           } else {
             for (int s = 1; s < kWorldSize; ++s) {
-              st_rel_sys_u32(
+              st_relaxed_sys_u32(
                   reinterpret_cast<uint32_t*>(
                       select_peer_ptr<kWorldSize>(p, static_cast<uint32_t>(s))) +
                       idx_u32_off,
@@ -2387,7 +2393,7 @@ lamport_ag_mxfp8_mc_kernel(Mxfp8AgParams p) {
             uint32_t* const peer_idx = reinterpret_cast<uint32_t*>(
                 p.peer_ptrs[s] + cta_idx_off +
                 static_cast<uint64_t>(p.rank) * p.mc_idx_rank_stride_bytes);
-            st_rel_sys_u32(peer_idx + i, v);
+            st_relaxed_sys_u32(peer_idx + i, v);
           }
         }
         __syncthreads();
@@ -2586,7 +2592,7 @@ lamport_ag_mxfp8_mc_kernel(Mxfp8AgParams p) {
           const uint32_t next_d = delta_fn(k + kMcSlots);
           const uint64_t next_w_base =
               select_peer_ptr<kWorldSize>(p, static_cast<uint32_t>(kWorldSize) - next_d);
-          st_rel_sys_u32(mc_fflag(next_w_base + flag_off, blockIdx.x, p.rank, slot), seq);
+          st_release_sys_u32(mc_fflag(next_w_base + flag_off, blockIdx.x, p.rank, slot), seq);
         }
       }
       if (lane == 0u) {
@@ -2793,7 +2799,7 @@ lamport_ag_mxfp8_ring_kernel(Mxfp8AgParams p) {
           uint32_t* const peer_idx =
               reinterpret_cast<uint32_t*>(p.peer_ptrs[s] + cta_base_off) +
               static_cast<uint64_t>(p.rank) * cta_idx_cap_u32;
-          st_rel_sys_u32(peer_idx + i, v);
+          st_relaxed_sys_u32(peer_idx + i, v);
         }
       }
       __syncthreads();
@@ -2801,7 +2807,7 @@ lamport_ag_mxfp8_ring_kernel(Mxfp8AgParams p) {
       __syncthreads();
       if (tid >= 1u && tid < static_cast<uint32_t>(kWorldSize)) {
         const uint64_t peer_base = select_peer_ptr<kWorldSize>(p, tid);
-        st_rel_sys_u32(large_flag_ptr(peer_base + flag_off, blockIdx.x, p.rank), ep);
+        st_release_sys_u32(large_flag_ptr(peer_base + flag_off, blockIdx.x, p.rank), ep);
         const int src = ring_peer<kWorldSize>(p.rank, static_cast<int>(tid));
         while (static_cast<int32_t>(
                    ld_acq_u32(large_flag_ptr(self_base + flag_off, blockIdx.x, src)) - ep) < 0) {}
@@ -2819,10 +2825,10 @@ lamport_ag_mxfp8_ring_kernel(Mxfp8AgParams p) {
       }
       __syncthreads();
       if (tid == 0u) {
-        st_rel_sys_u32(ring_flag_ptr(prev_base + cta_rflag_off, 8u), 1u);
+        st_release_sys_u32(ring_flag_ptr(prev_base + cta_rflag_off, 8u), 1u);
         while (ld_acq_u32(ring_flag_ptr(self_base + cta_rflag_off, 8u)) < 1u) {}
       } else if (tid == 1u) {
-        st_rel_sys_u32(ring_flag_ptr(next_base + cta_rflag_off, 9u), 1u);
+        st_release_sys_u32(ring_flag_ptr(next_base + cta_rflag_off, 9u), 1u);
         while (ld_acq_u32(ring_flag_ptr(self_base + cta_rflag_off, 9u)) < 1u) {}
       }
       __syncthreads();
@@ -2832,13 +2838,13 @@ lamport_ag_mxfp8_ring_kernel(Mxfp8AgParams p) {
     if (tid == 0u) __threadfence_system();
     __syncthreads();
     if (tid == 0u) {
-      st_rel_sys_u32(large_flag_ptr(next_base + flag_off, blockIdx.x, p.rank), ep);
+      st_release_sys_u32(large_flag_ptr(next_base + flag_off, blockIdx.x, p.rank), ep);
       while (static_cast<int32_t>(
                  ld_acq_u32(large_flag_ptr(self_base + flag_off, blockIdx.x, prev_rk)) - ep) < 0) {}
     }
     if constexpr (kWorldSize > 2) {
       if (tid == 1u) {
-        st_rel_sys_u32(large_flag_ptr(prev_base + flag_off, blockIdx.x, p.rank), ep);
+        st_release_sys_u32(large_flag_ptr(prev_base + flag_off, blockIdx.x, p.rank), ep);
         while (static_cast<int32_t>(
                    ld_acq_u32(large_flag_ptr(self_base + flag_off, blockIdx.x, next_rk)) - ep) <
                0) {}
@@ -2963,7 +2969,7 @@ lamport_ag_mxfp8_ring_kernel(Mxfp8AgParams p) {
             const uint32_t next_ep = prev_use + 1u;
             if (dst_b) sep1 = next_ep;
             else sep0 = next_ep;
-            st_rel_sys_u32(ring_flag_ptr(next_base + cta_rflag_off, dst_slot), next_ep);
+            st_release_sys_u32(ring_flag_ptr(next_base + cta_rflag_off, dst_slot), next_ep);
 
             if (s >= 1u) {
               if (src_b) {
@@ -3080,7 +3086,7 @@ lamport_ag_mxfp8_ring_kernel(Mxfp8AgParams p) {
               if (s + 1u < kHops) {
                 while (prod_read_done[slot] < pn) {}
               }
-              st_rel_sys_u32(ring_flag_ptr(prev_base + cta_rflag_off, 4u + slot), need);
+              st_release_sys_u32(ring_flag_ptr(prev_base + cta_rflag_off, 4u + slot), need);
             }
           }
         }

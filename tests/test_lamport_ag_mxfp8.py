@@ -1259,6 +1259,38 @@ def _run_distributed_tests() -> None:
         torch.cuda.synchronize(dev)
         _assert_mxfp8_exact(oq_c2, osf_c2, rq_c2, rsf_c2, "concurrent Direct MXFP8 AG contig")
         _assert_mxfp8_exact(oq_c2l, osf_c2l, rq_c2l, rsf_c2l, "concurrent Direct MXFP8 AG local")
+
+        # 10b. P0-3 regression: throttled Direct MXFP8 AG with swizzled=True & local idx_mode=2
+        #      at P=640 > kDirectMedThreads=512 (total_units > gstride, col_pack >= 1 on iter >= 1)
+        #      concurrent with aux_stream heavy GEMM + 112-CTA cooperative RS.
+        p_p03 = 640
+        xq_p03, xsf_p03 = _make_mxfp8_inputs(p_p03, 7168, rank, 99500, dev)
+        loc_p03 = _make_zigzag_pcp_perm(p_p03, world_size, dev, torch.int32).view(world_size, p_p03)[rank].contiguous()
+        rq_p03, rsf_p03 = _ref_ag_mxfp8(
+            xq_p03, xsf_p03, world_size, swizzled=True, dst_row_indices=loc_p03, is_local_idx=True
+        )
+        pm_p03, pg_p03 = mxfp8_swizzled_scale_shape(world_size * p_p03, 7168)
+        oq_p03 = torch.empty((world_size * p_p03, 7168), dtype=torch.float8_e4m3fn, device=dev)
+        osf_p03 = torch.empty((pm_p03, pg_p03), dtype=torch.uint8, device=dev)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+        for step in range(15):
+            ev_s.record(main_stream)
+            aux_stream.wait_event(ev_s)
+            with torch.cuda.stream(aux_stream):
+                torch.mm(big_a, big_b, out=big_c)
+                mxfp8_gemm_reduce_scatter(
+                    a_rs_q, a_rs_sf, b_rs_q, b_rs_sf, aux_rs_buf, out=out_rs_aux, max_ctas=112
+                )
+                ev_e.record(aux_stream)
+            osf_p03.fill_(0xAB)
+            lamport_all_gather_mxfp8(
+                xq_p03, xsf_p03, cg_buf, swizzled=True, dst_row_indices=loc_p03,
+                out_q=oq_p03, out_sf=osf_p03, max_ctas=8,
+            )
+            main_stream.wait_event(ev_e)
+        torch.cuda.synchronize(dev)
+        _assert_mxfp8_exact(oq_p03, osf_p03, rq_p03, rsf_p03, "P0-3 throttled swizzled local idx P=640")
         del aux_rs_buf
 
         assert "cutlass" not in sys.modules

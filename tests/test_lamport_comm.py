@@ -1165,6 +1165,40 @@ def _run_distributed_tests() -> None:
                     ), f"CG max_ctas DirectMC scatter it={it}"
             del symm_dm0, symm_dm1, hdl_dm0, hdl_dm1
 
+        # 8b. P0-2 regression: skewed Large -> Direct RS (next_dirty_packs > 0) -> Direct AG/RS
+        #     with zero host sync and concurrent GEMM load (previously delayed s>=2 CTAs could
+        #     clobber next_local after s=1 let a peer advance into Call 2).
+        t_lg_r = 8192 // world_size
+        x_lg_rs_r = torch.randn((world_size * t_lg_r, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+        o_lg_rs_r = torch.empty((t_lg_r, 7168), dtype=torch.bfloat16, device=dev)
+        x_dr_rs_1 = torch.randn((world_size * 128, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+        o_dr_rs_1 = torch.empty((128, 7168), dtype=torch.bfloat16, device=dev)
+        x_dr_rs_2 = torch.randn((world_size * 128, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+        o_dr_rs_2 = torch.empty((128, 7168), dtype=torch.bfloat16, device=dev)
+        x_dr_ag_2 = torch.randn((128, 7168), dtype=torch.bfloat16, device=dev)
+        o_dr_ag_2 = torch.empty((world_size * 128, 7168), dtype=torch.bfloat16, device=dev)
+        ref_dr_rs_1 = _ref_reduce_scatter_fp32(x_dr_rs_1, rank, world_size)
+        ref_dr_rs_2 = _ref_reduce_scatter_fp32(x_dr_rs_2, rank, world_size)
+        ref_dr_ag_2 = _ref_all_gather(x_dr_ag_2, world_size)
+        skew_m = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+        for it in range(20):
+            with torch.cuda.stream(gemm_stream):
+                _ = torch.matmul(a_mat, b_mat)
+            for _ in range((rank + it) % world_size):
+                torch.mm(skew_m, skew_m)
+            lamport_reduce_scatter(x_lg_rs_r, cg_buf, out=o_lg_rs_r)
+            lamport_reduce_scatter(x_dr_rs_1, cg_buf, out=o_dr_rs_1)
+            if (it & 1) == 0:
+                lamport_reduce_scatter(x_dr_rs_2, cg_buf, out=o_dr_rs_2)
+            else:
+                lamport_all_gather(x_dr_ag_2, cg_buf, out=o_dr_ag_2)
+        torch.cuda.synchronize(dev)
+        _assert_rs_parity(o_dr_rs_1, ref_dr_rs_1, "P0-2 Large->DirectRS Call1")
+        _assert_rs_parity(o_dr_rs_2, ref_dr_rs_2, "P0-2 Large->DirectRS->DirectRS Call2")
+        _assert_ag_exact(o_dr_ag_2, ref_dr_ag_2, "P0-2 Large->DirectRS->DirectAG Call2")
+
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)
         if rank == 0:

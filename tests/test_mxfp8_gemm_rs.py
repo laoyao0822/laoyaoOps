@@ -818,8 +818,60 @@ def _run_distributed_tests() -> None:
             torch.cuda.synchronize(dev)
             _assert_gemm_rs_close(out_st0, ref_st0_e, ref_st0_s, "concurrent mc_chunked || AG2D")
             assert torch.equal(symm_2d, ref_2d), "concurrent aux_stream AG2D mismatch"
+
+            # 7d. P0-1 regression: mc_chunked & AG2D (barrier_slot=0 & 1) sharing the SAME buffer
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+            for step in range(15):
+                _skew_delay(step)
+                mxfp8_gemm_reduce_scatter(a_st0, asf_st0, b_st, bsf_st, sbuf_2s, out=out_st0)
+                lamport_all_gather_2d_batch(
+                    [src_2d], [symm_2d], [mc_2d], sbuf_2s, max_ctas=24, barrier_slot=(step & 1)
+                )
+            torch.cuda.synchronize(dev)
+            _assert_gemm_rs_close(out_st0, ref_st0_e, ref_st0_s, "shared-buf mc_chunked + AG2D")
+            assert torch.equal(symm_2d, ref_2d), "shared-buf AG2D slot 0/1 mismatch"
+
+            # 7e. P1-4 occupancy clamp regression: oversized max_ctas=512 on Direct & Chunked (MXFP8 + BF16)
+            mxfp8_gemm_reduce_scatter(a_st0, asf_st0, b_st, bsf_st, sbuf_2s, out=out_st0, max_ctas=512)
+            _assert_gemm_rs_close(out_st0, ref_st0_e, ref_st0_s, "max_ctas=512 MXFP8 chunked")
+            a_ov, asf_ov, _, _ = _make_random_mxfp8(world_size * 192, n_st, k_st, dev)
+            ref_ov_e, ref_ov_s = _ref_mxfp8_gemm_rs_fp32(a_ov, asf_ov, b_st, bsf_st, world_size)
+            _assert_gemm_rs_close(
+                mxfp8_gemm_reduce_scatter(a_ov, asf_ov, b_st, bsf_st, sbuf_2s, max_ctas=512),
+                ref_ov_e, ref_ov_s, "max_ctas=512 MXFP8 direct",
+            )
+            a_bov = torch.randn((world_size * 192, k_st), dtype=torch.bfloat16, device=dev) * (1.0 / (k_st**0.5))
+            b_bov = torch.randn((n_st, k_st), dtype=torch.bfloat16, device=dev)
+            ref_bov_e, ref_bov_s = _ref_bf16_gemm_rs(a_bov, b_bov, world_size)
+            _assert_gemm_rs_close(
+                gemm_reduce_scatter(a_bov, b_bov, sbuf_2s, max_ctas=512),
+                ref_bov_e, ref_bov_s, "max_ctas=512 BF16 direct",
+            )
             del symm_2d, hdl_2d, aux_buf, sbuf_2s
         del st_bufs
+
+        # 7f. P1-5 P2P credit_free regression: gridDim.x > kLargeCtas (max_ctas=128) on skewed P2P
+        p2p_buf = create_lamport_comm_buffer(
+            group, stage_bytes=16 * 1024 * 1024, device=dev, use_multicast=False
+        )
+        a_p2p, asf_p2p, b_p2p, bsf_p2p = _make_random_mxfp8(world_size * 256, 7168, 1536, dev)
+        ref_p2p_e, ref_p2p_s = _ref_mxfp8_gemm_rs_fp32(a_p2p, asf_p2p, b_p2p, bsf_p2p, world_size)
+        out_p2p = torch.empty((256, 7168), dtype=torch.bfloat16, device=dev)
+        a_bp2p = torch.randn((world_size * 256, 1536), dtype=torch.bfloat16, device=dev) * (1.0 / (1536**0.5))
+        b_bp2p = torch.randn((7168, 1536), dtype=torch.bfloat16, device=dev)
+        ref_bp2p_e, ref_bp2p_s = _ref_bf16_gemm_rs(a_bp2p, b_bp2p, world_size)
+        out_bp2p = torch.empty((256, 7168), dtype=torch.bfloat16, device=dev)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+        for step in range(10):
+            _skew_delay(step)
+            mxfp8_gemm_reduce_scatter(a_p2p, asf_p2p, b_p2p, bsf_p2p, p2p_buf, out=out_p2p, max_ctas=128)
+            gemm_reduce_scatter(a_bp2p, b_bp2p, p2p_buf, out=out_bp2p, max_ctas=128)
+        torch.cuda.synchronize(dev)
+        _assert_gemm_rs_close(out_p2p, ref_p2p_e, ref_p2p_s, "P2P credit_free max_ctas=128 MXFP8")
+        _assert_gemm_rs_close(out_bp2p, ref_bp2p_e, ref_bp2p_s, "P2P credit_free max_ctas=128 BF16")
+        del p2p_buf
 
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)

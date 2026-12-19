@@ -26,10 +26,6 @@ __device__ __forceinline__ uint32_t get_cta_rank_in_cluster() {
   return r;
 }
 
-__device__ __forceinline__ void nanosleep_ns(uint32_t ns) {
-  asm volatile("nanosleep.u32 %0;" ::"r"(ns));
-}
-
 template <uint32_t kRegs>
 __device__ __forceinline__ void setmaxnreg_dec() {
   asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(kRegs));
@@ -1834,9 +1830,12 @@ __device__ __forceinline__ void exec_2sm_pull_dispatch(
     uint8_t* const dst_sf_base = p.x_sf_perm + size_t(ring_v) * size_t(num_fc1_k128) * kSfbRowBytes +
                                  size_t(atom) * kAtomBytes + row_in_32 * 16u + quad_in_4 * 4u;
     float rw = 0.0f;
-    if (lane_id == 31u) rw = *src_w_ptr;
+    if (lane_id == 31u) {
+      rw = (ep > 1u) ? load_relaxed_sys_f32(src_w_ptr) : *src_w_ptr;
+    }
     for (uint32_t st = lane_id; st < num_fc1_k128; st += 32u) {
-      *reinterpret_cast<uint32_t*>(dst_sf_base + size_t(st) * kSfbRowBytes) = src_sf_u32[st];
+      *reinterpret_cast<uint32_t*>(dst_sf_base + size_t(st) * kSfbRowBytes) =
+          (ep > 1u) ? load_relaxed_sys_u32(src_sf_u32 + st) : src_sf_u32[st];
     }
     if (lane_id == 31u) {
       p.row_dst[pool_row] = (src_rank << 24) | src_tok;

@@ -3189,18 +3189,13 @@ inline void launch_decode_moe_impl(
   mp.inv_linear_beta = (kIsSitu && has_lb) ? (1.0f / linear_beta_f) : 0.0f;
   mp.has_linear_beta = has_lb ? 1u : 0u;
 
-  cudaLaunchAttribute moe_attrs[2]{};
-  moe_attrs[0].id = cudaLaunchAttributeCooperative;
-  moe_attrs[0].val.cooperative = 1;
-  moe_attrs[1] = pdl_attr;
-
   cudaLaunchConfig_t moe_cfg{};
   moe_cfg.gridDim = dim3(grid_sms, 1u, 1u);
   moe_cfg.blockDim = dim3(kNumThreads, 1u, 1u);
   moe_cfg.dynamicSmemBytes = kSmemBytes;
   moe_cfg.stream = stream;
-  moe_cfg.attrs = moe_attrs;
-  moe_cfg.numAttrs = 2;
+  moe_cfg.attrs = &pdl_attr;
+  moe_cfg.numAttrs = 1;
 
   TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(
       &moe_cfg, moe_kernel<kBlockN, kFused64, kIsSitu>, tmap_w13, tmap_w2, tmap_x, tmap_act, mp));

@@ -508,6 +508,22 @@ __device__ __forceinline__ uint32_t load_acquire_sys_u32(const uint32_t* addr) {
   return res;
 }
 
+__device__ __forceinline__ uint32_t load_relaxed_sys_u32(const uint32_t* addr) {
+  uint32_t res;
+  asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(res) : "l"(addr) : "memory");
+  return res;
+}
+
+__device__ __forceinline__ float load_relaxed_sys_f32(const float* addr) {
+  float res;
+  asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(res) : "l"(addr) : "memory");
+  return res;
+}
+
+__device__ __forceinline__ void nanosleep_ns(uint32_t ns) {
+  asm volatile("nanosleep.u32 %0;" ::"r"(ns));
+}
+
 __device__ __forceinline__ void tma_load_1d_hint(
     void* smem_dst, const void* gmem_src, uint32_t bytes, uint64_t* bar, uint64_t policy) {
   asm volatile(
@@ -648,9 +664,11 @@ __device__ __forceinline__ void local_grid_barrier(
       asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(local_phase_flag), "r"(next_seq) : "memory");
     } else {
       uint32_t v;
-      do {
+      asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(local_phase_flag) : "memory");
+      while (v < next_seq) {
+        nanosleep_ns(32u);
         asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(local_phase_flag) : "memory");
-      } while (v < next_seq);
+      }
     }
   }
   __syncthreads();
@@ -669,9 +687,11 @@ __device__ __forceinline__ void ep_sys_signal_wait(
     asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(dst), "l"(sys_sig_val) : "memory");
     uint64_t* my_sig = reinterpret_cast<uint64_t*>(peer_bases[rank] + signals_off) + lane;
     uint64_t v;
-    do {
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(my_sig) : "memory");
+    while (v < sys_sig_val) {
+      nanosleep_ns(32u);
       asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(my_sig) : "memory");
-    } while (v < sys_sig_val);
+    }
   }
   __syncwarp();
 }
@@ -705,13 +725,15 @@ __device__ __forceinline__ void fast_sys_barrier(
     if (is_last != 0u) {
       ep_sys_signal_wait(peer_bases, signals_off, rank, ep, threadIdx.x, sys_sig_val);
       if (threadIdx.x == 0u) {
-        asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(local_phase_flag), "r"(next_seq) : "memory");
+        asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(local_phase_flag), "r"(next_seq) : "memory");
       }
     } else if (threadIdx.x == 0u) {
       uint32_t v;
-      do {
-        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(local_phase_flag) : "memory");
-      } while (v < next_seq);
+      asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(local_phase_flag) : "memory");
+      while (v < next_seq) {
+        nanosleep_ns(32u);
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(local_phase_flag) : "memory");
+      }
     }
   }
   __syncthreads();
