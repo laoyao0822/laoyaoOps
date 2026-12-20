@@ -144,7 +144,7 @@ __device__ __forceinline__ void mbar_expect_tx_cta(uint64_t* bar, uint32_t bytes
 }
 
 __device__ __forceinline__ void mbar_expect_tx_cluster(uint32_t bar_addr, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cluster.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
                :: "r"(bar_addr), "r"(bytes) : "memory");
 }
 
@@ -153,7 +153,7 @@ __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t parity) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra WAIT_CTA_%=;\n\t"
       "}"
       :: "r"(to_shared(bar)), "r"(parity) : "memory");

@@ -865,6 +865,24 @@ def test_dsa_fused_mqa_topk_prefill_dynamic_lpt_and_t32() -> None:
         )
         assert torch.equal(torch.sort(g_out, dim=-1).values, torch.sort(eager, dim=-1).values)
 
+    # 6. Long-N (N=98304) multi-iteration high-compaction stress (guards compact_slab_128 SMEM WAR)
+    n_long = 98304
+    k_long = torch.randint(0, 256, (n_long, 64), dtype=torch.uint8, device=dev)
+    k_sc_long = torch.full((n_long,), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+    q_long = torch.full((m_pcp, 32, 64), 0x22, dtype=torch.uint8, device=dev)
+    # Mix positive/negative weights + concentrated spike so both rows in a WG compact repeatedly
+    w_long = torch.randn((m_pcp, 32), dtype=torch.float32, device=dev) * 0.2 + 0.05
+    pos0 = torch.arange(73728, 75776, dtype=torch.int32, device=dev) + 1
+    pos1 = torch.arange(88064, 90112, dtype=torch.int32, device=dev) + 1
+    ke_long = torch.cat([pos0, pos1]).contiguous()
+    for _ in range(50):
+        out_long = dsa_fused_mqa_topk_prefill(
+            q_long, k_long, k_sc_long, w_long, cu_ks, ke_long,
+            q_scales=q_sc, kv_format=KVCacheFormat.MXFP4, top_k=top_k,
+        )
+    torch.cuda.synchronize()
+    assert int(out_long.min().item()) >= 0 and bool((out_long < ke_long.unsqueeze(1)).all().item())
+
     print("[PASS] test_dsa_fused_mqa_topk_prefill_dynamic_lpt_and_t32")
 
 

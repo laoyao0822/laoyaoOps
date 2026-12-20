@@ -137,9 +137,15 @@ __device__ __forceinline__ void mbar_arrive_expect_tx_cluster_relaxed(
                : "memory");
 }
 
+__device__ __forceinline__ void mbar_arrive_expect_tx_local_cluster(uint64_t* bar, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+               ::"r"(to_shared(bar)), "r"(bytes)
+               : "memory");
+}
+
 __device__ __forceinline__ void mbar_arrive_cta0(uint64_t* bar, uint32_t cta_rank) {
   if (cta_rank == 0u) {
-    mbar_arrive(bar);
+    asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
   } else {
     mbar_arrive_cluster_release(bar, 0u);
   }
@@ -762,7 +768,7 @@ __device__ __forceinline__ bool exec_2sm_warp_tma(
       const int32_t x_coord = static_cast<int32_t>(st << 7);
       const int32_t y_sf = y_sf_base + static_cast<int32_t>(st);
       if (cta_rank == 0u) {
-        mbar_arrive_expect_tx(bar, kWeightPairTx);
+        mbar_arrive_expect_tx_local_cluster(bar, kWeightPairTx);
         tma_load_2d_hint(to_shared(Cfg::a(smem, ring.stage)), tmap_w, x_coord, y_w, bar, policy);
         tma_load_2d_hint(to_shared(Cfg::sfa(smem, ring.stage)), tmap_wsf, x_sf, y_sf, bar, policy);
       } else {
@@ -1064,7 +1070,9 @@ __device__ __forceinline__ bool exec_2sm_warp_sf(
   const uint32_t ring_blocks = p.act_ring_blocks;
   const uint32_t num_fc1_k128 = p.H >> 7;
   const uint32_t num_fc2_stages = p.I_local >> 7;
+  const uint32_t num_fc2_items = ((p.H >> 7) + 1u) >> 1;
   uint32_t* const l2_full_mask = p.counters;
+  uint32_t* const l2_empty = p.counters + 4u * ring_blocks;
   uint32_t* const l1_full = p.counters + 5u * ring_blocks;
   Ring<Cfg::kStages> ring;
   Ring<kInfoDepth2Sm> iring;
@@ -1095,7 +1103,7 @@ __device__ __forceinline__ bool exec_2sm_warp_sf(
       uint64_t* const bar = &smem.full[ring.stage];
       const int32_t x_coord = static_cast<int32_t>(st << 7);
       if (cta_rank == 0u) {
-        mbar_arrive_expect_tx(bar, act_pair_tx);
+        mbar_arrive_expect_tx_local_cluster(bar, act_pair_tx);
         tma_load_2d(to_shared(Cfg::b(smem, ring.stage)), tmap_b, x_coord, b_row, bar);
         tma_load_2d(to_shared(Cfg::sfb(smem, ring.stage)), tmap_sfb, 0, sf_y, bar);
       } else {
@@ -1124,6 +1132,13 @@ __device__ __forceinline__ bool exec_2sm_warp_sf(
       const CUtensorMap* const tmap_b =
           (half_n == kMapBlockN / 2u) ? &tmap_act : &partial_maps.act[(half_n >> 3) - 1u];
       const int32_t sf_y_base = static_cast<int32_t>(ring_v * num_fc2_stages);
+      // Wait for prior generation's FC2 tiles on `ring_v` to drain before polling the 1-bit parity mask.
+      if (gen_v > 0u) {
+        const uint32_t need_empty = gen_v * num_fc2_items;
+        while (load_acquire_u32(l2_empty + ring_v) < need_empty) {
+          nanosleep_ns(64u);
+        }
+      }
       const uint32_t expected_mask = (gen_v & 1u) ? 0u : ~0u;
       uint32_t cur_w = 0xFFFFFFFFu;
       uint32_t pend = ~0u;
@@ -1323,9 +1338,6 @@ __device__ __forceinline__ bool exec_2sm_epilogue(
       const uint32_t n_tok = n_fc1;
       mbar_wait_parity_cluster(&smem.tmem_full[acc_stage], acc_phase);
       TCGen05::fence_after_thread_sync();
-      if (cta_rank == 0u && epi_warp == 0u && elect_one_lane()) {
-        red_async_release_add(l1_empty + ring_v, 1u);
-      }
       if (gen_v > 0u) {
         if (epi_warp == 0u && elect_one_lane()) {
           const uint32_t need_empty = gen_v * num_fc2_items;
@@ -1334,6 +1346,9 @@ __device__ __forceinline__ bool exec_2sm_epilogue(
           }
         }
         bar_sync(kBarEpiAll, 256u);
+      }
+      if (cta_rank == 0u && epi_warp == 0u && elect_one_lane()) {
+        red_async_release_add(l1_empty + ring_v, 1u);
       }
       const uint32_t taddr = tmem_base + acc_stage * tmem_bn + ((q * 32u) << 16);
       const uint32_t out_ch_base = tile * 128u + cta_rank * 64u;
@@ -1869,7 +1884,7 @@ __device__ __forceinline__ void exec_2sm_pull_dispatch(
       p.row_weight[pool_row] = rw;
     }
     if (elect_one_lane()) {
-      mbar_wait_parity_cta(&smem.pull_mbar[dw], pull_phase);
+      mbar_wait_parity_cluster(&smem.pull_mbar[dw], pull_phase);
       pull_phase ^= 1u;
       tma_store_1d_hint(dst_x_ptr, smem.pull_buf[dw], chunk0, pol_evict_normal);
       tma_store_commit_group();
@@ -1878,7 +1893,7 @@ __device__ __forceinline__ void exec_2sm_pull_dispatch(
         tma_store_wait_read<0>();
         mbar_arrive_expect_tx(&smem.pull_mbar[dw], cbytes);
         tma_load_1d_hint(smem.pull_buf[dw], src_x_ptr + off, cbytes, &smem.pull_mbar[dw], pol_evict_first);
-        mbar_wait_parity_cta(&smem.pull_mbar[dw], pull_phase);
+        mbar_wait_parity_cluster(&smem.pull_mbar[dw], pull_phase);
         pull_phase ^= 1u;
         tma_store_1d_hint(dst_x_ptr + off, smem.pull_buf[dw], cbytes, pol_evict_normal);
         tma_store_commit_group();

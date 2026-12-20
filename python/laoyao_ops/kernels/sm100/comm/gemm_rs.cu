@@ -230,17 +230,17 @@ __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
 }
 
 __device__ __forceinline__ void mbar_arrive_cluster(uint32_t bar_cluster_addr) {
-  asm volatile("mbarrier.arrive.relaxed.cta.shared::cluster.b64 _, [%0];"
+  asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                :: "r"(bar_cluster_addr) : "memory");
 }
 
 __device__ __forceinline__ void mbar_expect_tx_cta(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
                :: "r"(to_shared(bar)), "r"(bytes) : "memory");
 }
 
 __device__ __forceinline__ void mbar_expect_tx_cluster(uint32_t bar_addr, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cluster.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
                :: "r"(bar_addr), "r"(bytes) : "memory");
 }
 
@@ -249,7 +249,7 @@ __device__ __forceinline__ void mbar_wait_sleep_cta(uint64_t* bar, uint32_t pari
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_SLEEP_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
       "@!p bra WAIT_SLEEP_%=;\n\t"
       "}"
       :: "r"(to_shared(bar)), "r"(parity) : "memory");

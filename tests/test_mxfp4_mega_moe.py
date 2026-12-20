@@ -410,6 +410,30 @@ def test_mxfp4_mega_moe_ep1_zipf_and_extreme_skew() -> None:
             _assert_parity(out_mc, ref_mc, f"EP1 max_ctas={mc} T={t_mc} bn={bn_mc}")
 
 
+    # 4. 2-SM ring-wrap ABA regression (K3.1p dims H=3584, I=3072, bn=240, num_v >> act_ring_blocks=48)
+    e_ring, h_ring, i_ring, k_ring, t_ring = 112, 3584, 3072, 16, 4096
+    mega_wr, std_wr = _make_weights_pair(e_ring, h_ring, i_ring, dev, seed=709)
+    symm_ring = ops.create_mxfp4_mega_moe_buffer(
+        None,
+        max_num_tokens=t_ring,
+        hidden_size=h_ring,
+        intermediate_size=i_ring,
+        num_local_experts=e_ring,
+        top_k=k_ring,
+        device=dev,
+    )
+    xr = torch.randn((t_ring, h_ring), dtype=torch.bfloat16, device=dev) * 0.4
+    wsr = torch.full((t_ring, k_ring), 1.0 / k_ring, dtype=torch.float32, device=dev)
+    idsr = _sample_zipf_topk(t_ring, e_ring, k_ring, alpha=1.4, dev=dev, seed=909, tail_hot=True)
+    for _ in range(20):
+        outr = ops.mxfp4_mega_moe(
+            xr, idsr, wsr, *mega_wr, symm_ring,
+            activation="situ", beta=4.0, linear_beta=25.0, block_n_override=240, max_ctas=136,
+        )
+    torch.cuda.synchronize()
+    _assert_parity(outr, _decode_ref(xr, idsr, wsr, std_wr, activation="situ", linear_beta=25.0), "EP1 2-SM ring-wrap bn=240")
+
+
 def test_mxfp4_mega_moe_ep1_cuda_graph_and_multilayer() -> None:
     torch.manual_seed(77)
     dev = torch.device("cuda")

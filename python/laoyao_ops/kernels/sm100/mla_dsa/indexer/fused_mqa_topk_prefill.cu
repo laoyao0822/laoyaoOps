@@ -1407,6 +1407,7 @@ __device__ __forceinline__ uint32_t estimate_stratified_tau_128(
       var_body = (static_cast<float>(nb) / static_cast<float>(nb - 1u)) * (mean_wt * mean_wt) * ss;
     }
   }
+  bar_sync(bar_id, 128u);
 
   const float se_body = sqrtf(var_body);
   const bool spike_dom = (W_hits < top_k + max_body_over) || (W_hits < top_k + max_near_over);
@@ -1610,6 +1611,7 @@ __device__ __forceinline__ uint32_t find_max_rel_pivot_128_impl(
 
   const uint32_t r_min = min(min(s.warp_min[0], s.warp_min[1]), min(s.warp_min[2], s.warp_min[3]));
   const uint32_t r_max = max4(s.warp_sum[0], s.warp_sum[1], s.warp_sum[2], s.warp_sum[3]);
+  bar_sync(bar_id, 128u);
   if (r_min >= r_max) return r_min;
 
   // Map smaller `rel` -> larger `inv_d = r_max - rel` in `[0, span]` for descending bin search.
@@ -1782,6 +1784,7 @@ __device__ __noinline__ TauResult compact_slab_128(
   bar_sync(bar_id, 128u);
 
   const uint32_t total_cand = s.warp_cnt[0][0] + s.warp_cnt[0][1] + s.warp_cnt[0][2] + s.warp_cnt[0][3];
+  bar_sync(bar_id, 128u);
   uint32_t new_cnt = my_cnt;
   float new_tau_f = cur_tau_f;
   uint32_t new_max_rel = cur_max_rel;
@@ -1912,6 +1915,8 @@ __device__ __noinline__ TauResult compact_slab_128(
       const uint32_t avail = total_ex - my_do;
       new_cnt = my_k + ((avail < my_df) ? avail : my_df);
     }
+  } else {
+    bar_sync(bar_id, 128u);
   }
   return TauResult{new_cnt, new_tau_f, new_max_rel};
 }
@@ -3318,7 +3323,7 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
           const uint32_t rem_tiles = __shfl_sync(0xFFFFFFFFu, m_T1 - kSampTiles, 0);
           const uint32_t mc_init = max4_uniform(sm.sel[wg].warp_aux[0]);
           const uint32_t init_stride =
-              (mc_init < kWarpCandCap - 32u) ? ((kWarpCandCap - 32u - mc_init) >> 5) : 1u;
+              (mc_init + 64u <= kWarpCandCap) ? ((kWarpCandCap - 32u - mc_init) >> 5) : 1u;
           uint32_t max_k = (init_mr == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (m_ks + init_mr);
 
           // Software-pipelined 1-row Loop 2 with 2-UR EpiStepper + dynamic slack chunking.
@@ -3374,7 +3379,8 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
                   const uint32_t mc = max4_uniform(sm.sel[wg].warp_aux[0]);
                   need_c = (mc >= kCompactTrigger);
                   const uint32_t mc_post = need_c ? kRebalanceThresh : mc;
-                  const uint32_t stride = (kWarpCandCap - 32u - mc_post) >> 5;
+                  const uint32_t stride =
+                      (mc_post + 64u <= kWarpCandCap) ? ((kWarpCandCap - 32u - mc_post) >> 5) : 1u;
                   c_end = (r + stride < rem_tiles) ? (r + stride) : rem_tiles;
                   if (need_c) break;
                 }
@@ -3494,7 +3500,7 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
             bar_sync(bar_id, 128u);
           }
           const uint32_t init_stride =
-              (mc_init < kWarpCandCap - 32u) ? ((kWarpCandCap - 32u - mc_init) >> 5) : 1u;
+              (mc_init + 64u <= kWarpCandCap) ? ((kWarpCandCap - 32u - mc_init) >> 5) : 1u;
           uint32_t max_k0 = (init_mr0 == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (m_ks0 + init_mr0);
           uint32_t max_k1 = (init_mr1 == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (m_ks1 + init_mr1);
 
@@ -3577,7 +3583,8 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
                     compact_mask = ((mc0 >= kRebalanceThresh) ? 1u : 0u) | ((mc1 >= kRebalanceThresh) ? 2u : 0u);
                     mc_post = kRebalanceThresh;
                   }
-                  const uint32_t stride = (kWarpCandCap - 32u - mc_post) >> 5;
+                  const uint32_t stride =
+                      (mc_post + 64u <= kWarpCandCap) ? ((kWarpCandCap - 32u - mc_post) >> 5) : 1u;
                   c_end = (r + stride < rem_tiles) ? (r + stride) : rem_tiles;
                   if (compact_mask != 0u) break;
                 }
@@ -3901,6 +3908,7 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
           mbar_wait_parity(&sm.q_full[qs], q_ring.phase);
           __syncwarp();
         }
+        TCGen05::fence_after_thread_sync();
 
         const uint32_t tmem_sf_q = (p.has_q_scales != 0u) ? (tmem_sf_q_base + qs * 8u) : tmem_sf_q_base;
         if constexpr (!kScaleF32) {
