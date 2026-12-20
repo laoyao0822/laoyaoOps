@@ -438,10 +438,6 @@ __device__ __forceinline__ void red_async_release_add(uint32_t* addr, uint32_t v
   asm volatile("red.async.release.gpu.global.add.u32 [%0], %1;" ::"l"(addr), "r"(value) : "memory");
 }
 
-__device__ __forceinline__ void red_relaxed_gpu_add(uint32_t* addr, uint32_t value) {
-  asm volatile("red.relaxed.gpu.global.add.u32 [%0], %1;" ::"l"(addr), "r"(value) : "memory");
-}
-
 __device__ __forceinline__ uint32_t load_acquire_u32(const uint32_t* addr) {
   uint32_t res;
   asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(res) : "l"(addr) : "memory");
@@ -3366,7 +3362,31 @@ inline void launch_mega_moe_2sm_impl(
   SfTmaMaps sf_maps{w_tma.sf_w13, w_tma.sf_w2, ws_tma.sf_x, ws_tma.sf_act, ws_tma.tmap_act_store32};
 
   const uint32_t grid_sms = get_sm_count_cached(dev_id);
-  uint32_t grid_2sm = grid_sms & ~1u;
+  static std::atomic<uint32_t> max_2sm_ctas_cache[kMaxCachedDevices]{};
+  uint32_t max_coop_ctas =
+      (dev_id >= 0 && static_cast<uint32_t>(dev_id) < kMaxCachedDevices)
+          ? max_2sm_ctas_cache[dev_id].load(std::memory_order_acquire)
+          : 0u;
+  if (max_coop_ctas == 0u) {
+    cudaLaunchAttribute occ_attr{};
+    occ_attr.id = cudaLaunchAttributeClusterDimension;
+    occ_attr.val.clusterDim = {2u, 1u, 1u};
+    cudaLaunchConfig_t occ_cfg{};
+    occ_cfg.gridDim = dim3(grid_sms & ~1u, 1u, 1u);
+    occ_cfg.blockDim = dim3(kNumThreads2Sm, 1u, 1u);
+    occ_cfg.dynamicSmemBytes = kSmemBytes;
+    occ_cfg.attrs = &occ_attr;
+    occ_cfg.numAttrs = 1;
+    int max_clusters = 0;
+    TVM_FFI_CHECK_CUDA_ERROR(
+        cudaOccupancyMaxActiveClusters(&max_clusters, mxfp4_mega_moe_2sm_kernel<kBlockN, kIsSitu>, &occ_cfg));
+    max_coop_ctas = (max_clusters > 0) ? (static_cast<uint32_t>(max_clusters) * 2u) : (grid_sms & ~1u);
+    if (max_coop_ctas > (grid_sms & ~1u)) max_coop_ctas = grid_sms & ~1u;
+    if (dev_id >= 0 && static_cast<uint32_t>(dev_id) < kMaxCachedDevices) {
+      max_2sm_ctas_cache[dev_id].store(max_coop_ctas, std::memory_order_release);
+    }
+  }
+  uint32_t grid_2sm = max_coop_ctas;
   TVM_FFI_ICHECK_GE(grid_2sm, 2u) << "2-SM cluster MegaMoE requires at least 2 SMs";
   if (max_ctas > 0) {
     TVM_FFI_ICHECK_GE(max_ctas, 2) << "2-SM cluster MegaMoE requires max_ctas >= 2, got " << max_ctas;

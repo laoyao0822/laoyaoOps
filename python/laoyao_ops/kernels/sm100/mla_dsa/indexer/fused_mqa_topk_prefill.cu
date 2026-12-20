@@ -3939,12 +3939,12 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
     }
   }
 
-  pdl_launch_dependents();
   __syncthreads();
   if (warp_id == kEpiWarps + 2u) {
     TCGen05::fence_after_thread_sync();
     TCGen05::dealloc(tmem_base, kTmemCols);
   }
+  if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tmap_q;
   (void)tmap_k;
