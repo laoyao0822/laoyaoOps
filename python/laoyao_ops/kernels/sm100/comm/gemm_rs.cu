@@ -1156,6 +1156,7 @@ __global__ __launch_bounds__(kSmallThreads, 2) void gemm_rs_direct_small64n_kern
           }
         }
       }
+      tc_fence_before();
       bar_sync_epilogue();
 
       const bool is_last_tile = (bid_n + gridDim.x >= grid_n);
@@ -1232,7 +1233,6 @@ __global__ __launch_bounds__(kSmallThreads, 2) void gemm_rs_direct_small64n_kern
       if (!is_last_tile) {
         bar_sync_epilogue();
         if (tid == 0u) {
-          tc_fence_before();
           mbar_arrive_cta(epi_done_mbar);
         }
       }
@@ -1522,7 +1522,15 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_direct_persist_ker
   const uint32_t num_ctas = gridDim.x;
   const uint32_t c_rank = (kCtaGroup == 2u) ? cluster_rank() : 0u;
 
-  if (wid == 0u && elect_one()) {
+  if (wid == 0u) {
+    if constexpr (kCtaGroup == 2u) {
+      tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_2cta();
+    } else {
+      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_1cta();
+    }
+  } else if (wid == 1u && elect_one()) {
 #pragma unroll
     for (uint32_t s = 0u; s < kStages; ++s) {
       mbar_init(&full_mbar[s], kCtaGroup);
@@ -1534,7 +1542,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_direct_persist_ker
       mbar_init(&tmem_empty_mbar[e], 128u * kCtaGroup);
     }
     fence_barrier_init();
-  } else if (wid == 1u && elect_one()) {
+  } else if (wid == 2u && elect_one()) {
     prefetch_tensormap(&tma_a);
     prefetch_tensormap(&tma_b);
   }
@@ -1602,7 +1610,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_direct_persist_ker
       }
     }
   } else if (wid == 8u) {
-    bar_sync_tmem_alloc();
     if (elect_one() && c_rank == 0u) {
       const uint32_t tmem_base = *tmem_base_smem;
       const uint32_t base_a = make_sw128_desc_lo(to_shared(pipe_base));
@@ -1649,17 +1656,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_direct_persist_ker
       }
     }
   } else {
-    if (wid == 0u) {
-      if constexpr (kCtaGroup == 2u) {
-        tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-        tmem_relinquish_2cta();
-      } else {
-        tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-        tmem_relinquish_1cta();
-      }
-    }
-    if (wid < 4u) bar_sync_tmem_alloc();
-
     pdl_wait();
     uint64_t cur_off = 0ull;
     uint4* cur_local = nullptr;
@@ -1895,7 +1891,15 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
   const uint32_t num_ctas = gridDim.x;
   const uint32_t c_rank = (kCtaGroup == 2u) ? cluster_rank() : 0u;
 
-  if (wid == 0u && elect_one()) {
+  if (wid == 0u) {
+    if constexpr (kCtaGroup == 2u) {
+      tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_2cta();
+    } else {
+      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_1cta();
+    }
+  } else if (wid == 1u && elect_one()) {
 #pragma unroll
     for (uint32_t s = 0u; s < kStages; ++s) {
       mbar_init(&full_mbar[s], kCtaGroup);
@@ -1907,7 +1911,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
       mbar_init(&tmem_empty_mbar[e], 128u * kCtaGroup);
     }
     fence_barrier_init();
-  } else if (wid == 1u && elect_one()) {
+  } else if (wid == 2u && elect_one()) {
     prefetch_tensormap(&tma_a);
     prefetch_tensormap(&tma_b);
   }
@@ -1982,7 +1986,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
       }
     }
   } else if (wid == 8u) {
-    bar_sync_tmem_alloc();
     if (elect_one() && c_rank == 0u) {
       const uint32_t tmem_base = *tmem_base_smem;
       const uint32_t base_a = make_sw128_desc_lo(to_shared(pipe_base));
@@ -2038,17 +2041,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
       }
     }
   } else {
-    if (wid == 0u) {
-      if constexpr (kCtaGroup == 2u) {
-        tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-        tmem_relinquish_2cta();
-      } else {
-        tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-        tmem_relinquish_1cta();
-      }
-    }
-    if (wid < 4u) bar_sync_tmem_alloc();
-
     pdl_wait();
     mc_enter_two_stage<kWorldSize, 256u>(p);
 
@@ -2504,6 +2496,7 @@ __global__ __launch_bounds__(kP2pThreads, 1) void gemm_rs_p2p_swapped_kernel(
           float r[16];
           tc_ld_32x32b_x16(tmem_base, r);
           tc_fence_before();
+          bar_sync_epilogue();
           if (tid == 0u) mbar_arrive_cta(tmem_empty_mbar);
 #pragma unroll
           for (uint32_t m = 0u; m < 16u; ++m) s_epi[m * kEpiRowStride + tid] = __float2bfloat16_rn(r[m]);
@@ -2512,6 +2505,7 @@ __global__ __launch_bounds__(kP2pThreads, 1) void gemm_rs_p2p_swapped_kernel(
           tc_ld_32x32b_x32(tmem_base, r0);
           tc_ld_32x32b_x32(tmem_base + 32u, r1);
           tc_fence_before();
+          bar_sync_epilogue();
           if (tid == 0u) mbar_arrive_cta(tmem_empty_mbar);
 #pragma unroll
           for (uint32_t m = 0u; m < 32u; ++m) {

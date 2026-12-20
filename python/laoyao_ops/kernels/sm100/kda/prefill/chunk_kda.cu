@@ -2634,6 +2634,7 @@ __device__ __forceinline__ void run_state_segment_body(
   }
   if (warp == 0u) {
     tcgen05_alloc(&S.s_taddr, 512u);
+    tcgen05_relinquish();
   }
   fence_barrier_init();
   __syncthreads();
@@ -3305,7 +3306,6 @@ __device__ __forceinline__ void run_state_segment_body(
   __syncthreads();
   if (warp == 0u) {
     tcgen05_dealloc(taddr, 512u);
-    tcgen05_relinquish();
   }
 }
 
@@ -3359,6 +3359,7 @@ __device__ __forceinline__ void run_ab_segment_body(
   }
   if (warp == 0u) {
     tcgen05_alloc(&S.s_taddr, 512u);
+    tcgen05_relinquish();
   }
   fence_barrier_init();
   __syncthreads();
@@ -3747,7 +3748,6 @@ __device__ __forceinline__ void run_ab_segment_body(
   __syncthreads();
   if (warp == 0u) {
     tcgen05_dealloc(taddr, 512u);
-    tcgen05_relinquish();
   }
 }
 #endif  // LAOYAO_SM100_SPECIFIC_ARCH
@@ -3814,6 +3814,7 @@ __global__ void __launch_bounds__(128, 2) kda_seg_scan_kernel(
   }
   if (warp == 0u) {
     tcgen05_alloc(&S.s_taddr, 32u);
+    tcgen05_relinquish();
   }
   fence_barrier_init();
   __syncthreads();
@@ -3969,7 +3970,6 @@ __global__ void __launch_bounds__(128, 2) kda_seg_scan_kernel(
   __syncthreads();
   if (warp == 0u) {
     tcgen05_dealloc(taddr, 32u);
-    tcgen05_relinquish();
   }
 #endif
 }

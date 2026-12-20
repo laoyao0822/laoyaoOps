@@ -14,7 +14,7 @@
 //            under-fills SMs (`<= 50%`) on `128 < M <= 256`.
 //   2. Medium / Large Decode & Prefill (`M > 288`, plus 1-wave 2-SM medium-M reuse):
 //      - 2A: 1-Wave 2-SM Fast Path (`256_M x 128_N` 9-stage / `256_M x 256_N` 6-stage, zero-loop,
-//            parallel `tmem_alloc`, early dual-rank PDL launch).
+//            parallel `tmem_alloc`, safe exit PDL launch).
 //      - 2B: Unified Persistent / Blackwell-CLC 2-SM `256_M x kBN` (`kBN in {128, 192, 224, 256}`):
 //            pure geometric cost-model selection `waves * (kBN + 40)`, overlapped 2-stage TMEM
 //            for `kBN=256`, 1-arrival SF-shift warp for `192/224`, adaptive L2 pinning + serpentine
@@ -226,6 +226,11 @@ __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
                :: "r"(to_shared(bar)) : "memory");
 }
 
+__device__ __forceinline__ void mbar_arrive_local_cluster(uint64_t* bar) {
+  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];"
+               :: "r"(to_shared(bar)) : "memory");
+}
+
 __device__ __forceinline__ void mbar_arrive_cluster(uint32_t bar_cluster_addr) {
   asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                :: "r"(bar_cluster_addr) : "memory");
@@ -239,6 +244,11 @@ __device__ __forceinline__ void mbar_arrive_cluster_rel(uint32_t bar_cluster_add
 __device__ __forceinline__ void mbar_expect_tx_cta(uint64_t* bar, uint32_t bytes) {
   asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
                :: "r"(to_shared(bar)), "r"(bytes) : "memory");
+}
+
+__device__ __forceinline__ void mbar_expect_tx_cluster(uint32_t bar_cluster_addr, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
+               :: "r"(bar_cluster_addr), "r"(bytes) : "memory");
 }
 
 __device__ __forceinline__ void mbar_wait_sleep_cta(uint64_t* bar, uint32_t parity) {
@@ -642,28 +652,10 @@ __global__ __launch_bounds__(192, 1) void mxfp8_swapped_1cta_kernel(
         }
       };
 
-      if (num_k > 0u) {
-        uint8_t* const sb0 = pipe_base;
-        uint8_t* const sa0 = sb0 + Cfg::kBBytes;
-        uint8_t* const ssf0 = sa0 + Cfg::kABytes;
-        const int32_t k0c = static_cast<int32_t>(k_lo * kBK);
-        const uint64_t sf0 = uint64_t(k_lo) * kAtomBytes;
-        mbar_expect_tx_cta(&full_mbar[0], Cfg::kStageTxBytes);
-        tma_1cta(sb0, &tma_b, k0c, static_cast<int32_t>(n_base), &full_mbar[0]);
-        bulk_1cta(ssf0, b_sf_row + sf0, kAtomBytes, &full_mbar[0]);
-        pdl_wait();
-        tma_1cta(sa0, &tma_a, k0c, a_row, &full_mbar[0]);
-        bulk_1cta(ssf0 + kAtomBytes, a_sf_0 + sf0, kAtomBytes, &full_mbar[0]);
-        if constexpr (Cfg::kSfaAtoms == 2u) {
-          bulk_1cta(ssf0 + 2u * kAtomBytes, a_sf_1 + sf0, kAtomBytes, &full_mbar[0]);
-        }
-      } else {
-        pdl_wait();
-      }
-
+      pdl_wait();
       const uint32_t warm_end = min_u32(num_k, kStages);
 #pragma unroll 4
-      for (uint32_t it = 1u; it < warm_end; ++it) {
+      for (uint32_t it = 0u; it < warm_end; ++it) {
         issue_stage(it, k_lo + it);
       }
       uint32_t ep = 0u;
@@ -740,7 +732,6 @@ __global__ __launch_bounds__(192, 1) void mxfp8_swapped_1cta_kernel(
         do_stage(s, fp, it == 0u);
       }
       tc_commit_1cta(mma_done_mbar);
-      pdl_launch_dependents();
     }
   } else {
     if (wid == 0u) {
@@ -896,6 +887,8 @@ __global__ __launch_bounds__(192, 1) void mxfp8_swapped_1cta_kernel(
       }
     }
   }
+  __syncthreads();
+  if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tma_b; (void)tma_a; (void)p;
   __trap();
@@ -1086,7 +1079,6 @@ __global__ __launch_bounds__(192, 1) void mxfp8_large_128n_kernel(
       const uint32_t full0_base = kIs2Cta ? mapa_rank0(full_mbar) : 0u;
       uint32_t st = 0u;
       uint32_t ep = 1u;
-      bool first_tile_ever = true;
 
       auto issue_tma = [&](uint32_t s, uint32_t kt, int32_t a_row, int32_t b_row,
                            uint32_t m_atom, uint32_t n_tile) {
@@ -1098,7 +1090,11 @@ __global__ __launch_bounds__(192, 1) void mxfp8_large_128n_kernel(
         const int32_t sf_c0 = static_cast<int32_t>(kt * 64u);
         if constexpr (kIs2Cta) {
           const uint32_t full0 = full0_base + s * 8u;
-          mbar_expect_tx_cluster(full0, Cfg::kStageStride);
+          if (rank == 0u) {
+            mbar_expect_tx_cta(&full_mbar[s], Cfg::kStageStride);
+          } else {
+            mbar_expect_tx_cluster(full0, Cfg::kStageStride);
+          }
           tma_2cta(sa, &tma_a, kc, a_row, full0);
           tma_2cta(sb, &tma_b, kc, b_row, full0);
           tma_2cta(ssfa, &tma_sfa, sf_c0, static_cast<int32_t>(m_atom), full0);
@@ -1112,6 +1108,7 @@ __global__ __launch_bounds__(192, 1) void mxfp8_large_128n_kernel(
         }
       };
 
+      pdl_wait();
       for (uint32_t tile_id = cluster_id; tile_id < total_tiles; tile_id += num_clusters) {
         uint32_t m_cl = 0u, n_tile = 0u;
         decode_swizzled_tile(tile_id, m_cl, n_tile);
@@ -1119,33 +1116,8 @@ __global__ __launch_bounds__(192, 1) void mxfp8_large_128n_kernel(
         const int32_t a_row = static_cast<int32_t>(m_atom * 128u);
         const int32_t b_row = static_cast<int32_t>(n_tile * 128u + rank * Cfg::kCtaB);
 
-        uint32_t kt = 0u;
-        if (first_tile_ever) {
-          first_tile_ever = false;
-          uint8_t* const sa = pipe_base;
-          uint8_t* const sb = sa + Cfg::kABytes;
-          uint8_t* const ssfa = sb + Cfg::kBBytes;
-          uint8_t* const ssfb = ssfa + kAtomBytes;
-          if constexpr (kIs2Cta) {
-            mbar_expect_tx_cluster(full0_base, Cfg::kStageStride);
-            tma_2cta(sb, &tma_b, 0, b_row, full0_base);
-            tma_2cta(ssfb, &tma_sfb, 0, static_cast<int32_t>(n_tile), full0_base);
-            pdl_wait();
-            tma_2cta(sa, &tma_a, 0, a_row, full0_base);
-            tma_2cta(ssfa, &tma_sfa, 0, static_cast<int32_t>(m_atom), full0_base);
-          } else {
-            mbar_expect_tx_cta(&full_mbar[0], Cfg::kStageStride);
-            tma_1cta(sb, &tma_b, 0, b_row, &full_mbar[0]);
-            tma_1cta(ssfb, &tma_sfb, 0, static_cast<int32_t>(n_tile), &full_mbar[0]);
-            pdl_wait();
-            tma_1cta(sa, &tma_a, 0, a_row, &full_mbar[0]);
-            tma_1cta(ssfa, &tma_sfa, 0, static_cast<int32_t>(m_atom), &full_mbar[0]);
-          }
-          st = 1u;
-          kt = 1u;
-        }
 #pragma unroll 1
-        for (; kt < k_tiles; ++kt) {
+        for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
           mbar_wait_sleep_cta(&empty_mbar[st], ep);
           issue_tma(st, kt, a_row, b_row, m_atom, n_tile);
           if (++st == kStages) {
@@ -1154,7 +1126,6 @@ __global__ __launch_bounds__(192, 1) void mxfp8_large_128n_kernel(
           }
         }
       }
-      if (first_tile_ever) pdl_wait();
     }
   } else if (wid == 5u) {
     bar_sync_tmem_alloc();
@@ -1476,7 +1447,7 @@ __global__ __launch_bounds__(192, 1) void mxfp8_large_128n_kernel(
     __syncthreads();
     if (wid == 0u) tmem_dealloc_1cta<Cfg::kTmemCols>(*tmem_base_smem);
   }
-  pdl_launch_dependents();
+  if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tma_a; (void)tma_b; (void)tma_sfa; (void)tma_sfb; (void)p;
   __trap();
@@ -1739,7 +1710,7 @@ __device__ __forceinline__ void epilogue_drain_64col_tile(
 // ---------------------------------------------------------------------------
 // Kernel Family 1B: 1-Wave 2-SM Swapped-AB `256_N x {192_M, 128+160_M}`
 //   - Reads large weight B ONCE for all M <= 288 rows (zero Split-K, zero workspace).
-//   - Parallel `tmem_alloc` + `mbar_init`, leader-only `expect_tx`, unrolled K-loop, early PDL.
+//   - Parallel `tmem_alloc` + `mbar_init`, symmetric per-CTA `expect_tx`, unrolled K-loop.
 // ---------------------------------------------------------------------------
 
 template <uint32_t kM0, uint32_t kM1, uint32_t kStages>
@@ -1800,7 +1771,7 @@ __global__ __launch_bounds__(192, 1) void mxfp8_swapped_2cta_kernel(
     tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
     tmem_relinquish_2cta();
   } else if (wid == 1u && lane < kStages) {
-    mbar_init(&full_mbar[lane], 1u);
+    mbar_init(&full_mbar[lane], 2u);
     mbar_init(&empty_mbar[lane], 1u);
     if (lane == 0u) mbar_init(t_full_mbar, 1u);
     fence_barrier_init();
@@ -1825,16 +1796,19 @@ __global__ __launch_bounds__(192, 1) void mxfp8_swapped_2cta_kernel(
       const int32_t a0_row = static_cast<int32_t>(rank * (kM0 / 2u));
       const int32_t a1_row = static_cast<int32_t>(kM0 + rank * (kM1 / 2u));
 
-      auto load_st = [&](uint32_t s, uint32_t kt, bool do_pdl) {
+      auto load_st = [&](uint32_t s, uint32_t kt) {
         uint8_t* const sb = ab_base + s * Cfg::kABStride;
         uint8_t* const ssf = sf_base + s * Cfg::kSfStride;
         const uint32_t fb = f0 + s * 8u;
         const int32_t kc = static_cast<int32_t>(kt * kBK);
         const int32_t sc = static_cast<int32_t>(kt * 64u);
-        if (rank == 0u) mbar_expect_tx_cta(&full_mbar[s], 2u * Cfg::kStageTxBytes);
+        if (rank == 0u) {
+          mbar_expect_tx_cta(&full_mbar[s], Cfg::kStageTxBytes);
+        } else {
+          mbar_expect_tx_cluster(fb, Cfg::kStageTxBytes);
+        }
         tma_2cta(sb, &tma_b, kc, b_row, fb);
         tma_2cta(ssf, &tma_sfb, sc, static_cast<int32_t>(b_atom), fb);
-        if (do_pdl) pdl_wait();
         tma_2cta(sb + Cfg::kBBytes, &tma_a0, kc, a0_row, fb);
         tma_2cta(ssf + kAtomBytes, &tma_sfa, sc, 0, fb);
         if constexpr (Cfg::kSfa0 == 2u) {
@@ -1849,20 +1823,19 @@ __global__ __launch_bounds__(192, 1) void mxfp8_swapped_2cta_kernel(
         }
       };
 
-      load_st(0u, 0u, true);
+      pdl_wait();
       const uint32_t pre_end = min_u32(kStages, k_tiles);
-      for (uint32_t kt = 1u; kt < pre_end; ++kt) load_st(kt, kt, false);
+      for (uint32_t kt = 0u; kt < pre_end; ++kt) load_st(kt, kt);
       uint32_t st = 0u;
       uint32_t ep = 0u;
       for (uint32_t kt = kStages; kt < k_tiles; ++kt) {
         mbar_wait_sleep_cta(&empty_mbar[st], ep);
-        load_st(st, kt, false);
+        load_st(st, kt);
         if (++st == kStages) {
           st = 0u;
           ep ^= 1u;
         }
       }
-      pdl_launch_dependents();
     }
   } else if (wid == 5u) {
     if (elect_one() && rank == 0u) {
@@ -2045,6 +2018,7 @@ __global__ __launch_bounds__(192, 1) void mxfp8_swapped_2cta_kernel(
   }
   cluster_sync();
   if (wid == 0u) tmem_dealloc_2cta<Cfg::kTmemCols>(*tmem_base_smem);
+  if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tma_b; (void)tma_a0; (void)tma_a1; (void)tma_sfb; (void)tma_sfa; (void)p;
   __trap();
@@ -2108,7 +2082,7 @@ __global__ __launch_bounds__(224, 1) void mxfp8_2cta_64n_kernel(
     tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
     tmem_relinquish_2cta();
   } else if (wid == 1u && lane < kStages) {
-    mbar_init(&full_mbar[lane], need_shift ? 3u : 1u);
+    mbar_init(&full_mbar[lane], need_shift ? 4u : 2u);
     mbar_init(&sfb_in_mbar[lane], 1u);
     mbar_init(&empty_mbar[lane], 1u);
     if (lane == 0u) mbar_init(t_full_mbar, 1u);
@@ -2130,14 +2104,17 @@ __global__ __launch_bounds__(224, 1) void mxfp8_2cta_64n_kernel(
       const int32_t a_row = static_cast<int32_t>(m_atom * 128u);
       const int32_t b_row = static_cast<int32_t>(n_tile * 64u + rank * 32u);
 
-      auto load_st = [&](uint32_t s, uint32_t kt, bool do_pdl) {
+      auto load_st = [&](uint32_t s, uint32_t kt) {
         uint8_t* const sa = ab_base + s * Cfg::kABStride;
         uint8_t* const ssf = sf_base + s * Cfg::kSfStride;
         const uint32_t fb = f0 + s * 8u;
         const int32_t kc = static_cast<int32_t>(kt * kBK);
         const int32_t sc = static_cast<int32_t>(kt * 64u);
+        const uint32_t tx_bytes = need_shift ? Cfg::kTxShift : Cfg::kTxNoShift;
         if (rank == 0u) {
-          mbar_expect_tx_cta(&full_mbar[s], need_shift ? (2u * Cfg::kTxShift) : (2u * Cfg::kTxNoShift));
+          mbar_expect_tx_cta(&full_mbar[s], tx_bytes);
+        } else {
+          mbar_expect_tx_cluster(fb, tx_bytes);
         }
         tma_2cta(sa + Cfg::kABytes, &tma_b, kc, b_row, fb);
         if (need_shift) {
@@ -2146,25 +2123,23 @@ __global__ __launch_bounds__(224, 1) void mxfp8_2cta_64n_kernel(
         } else {
           tma_2cta(ssf + kAtomBytes, &tma_sfb, sc, static_cast<int32_t>(b_atom), fb);
         }
-        if (do_pdl) pdl_wait();
         tma_2cta(sa, &tma_a, kc, a_row, fb);
         tma_2cta(ssf, &tma_sfa, sc, static_cast<int32_t>(m_atom), fb);
       };
 
-      load_st(0u, 0u, true);
+      pdl_wait();
       const uint32_t pre_end = min_u32(kStages, k_tiles);
-      for (uint32_t kt = 1u; kt < pre_end; ++kt) load_st(kt, kt, false);
+      for (uint32_t kt = 0u; kt < pre_end; ++kt) load_st(kt, kt);
       uint32_t st = 0u;
       uint32_t ep = 0u;
       for (uint32_t kt = kStages; kt < k_tiles; ++kt) {
         mbar_wait_sleep_cta(&empty_mbar[st], ep);
-        load_st(st, kt, false);
+        load_st(st, kt);
         if (++st == kStages) {
           st = 0u;
           ep ^= 1u;
         }
       }
-      pdl_launch_dependents();
     }
   } else if (wid == 6u) {
     if (need_shift) {
@@ -2251,6 +2226,7 @@ __global__ __launch_bounds__(224, 1) void mxfp8_2cta_64n_kernel(
   }
   cluster_sync();
   if (wid == 0u) tmem_dealloc_2cta<Cfg::kTmemCols>(*tmem_base_smem);
+  if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tma_a; (void)tma_b; (void)tma_sfa; (void)tma_sfb; (void)p;
   __trap();
@@ -2259,7 +2235,7 @@ __global__ __launch_bounds__(224, 1) void mxfp8_2cta_64n_kernel(
 
 // ---------------------------------------------------------------------------
 // Kernel Family 2A: 1-Wave 2-SM Fast Path (`256_M x 128_N` 9-stage / `256_M x 256_N` 6-stage)
-//   - Zero persistent loop, parallel `tmem_alloc` + `mbar_init`, unrolled K-loop, early PDL.
+//   - Zero persistent loop, parallel `tmem_alloc` + `mbar_init`, unrolled K-loop, safe exit PDL.
 //   - Reuses pipe SMEM for epilogue after `t_full`, fitting 9 stages in 225.5 KiB for `128_N`!
 // ---------------------------------------------------------------------------
 
@@ -2316,7 +2292,7 @@ __global__ __launch_bounds__(192, 1) void mxfp8_1wave_2cta_kernel(
     tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
     tmem_relinquish_2cta();
   } else if (wid == 1u && lane < kStages) {
-    mbar_init(&full_mbar[lane], 1u);
+    mbar_init(&full_mbar[lane], 2u);
     mbar_init(&empty_mbar[lane], 1u);
     if (lane == 0u) mbar_init(t_full_mbar, 1u);
     fence_barrier_init();
@@ -2338,37 +2314,39 @@ __global__ __launch_bounds__(192, 1) void mxfp8_1wave_2cta_kernel(
       const int32_t a_row = static_cast<int32_t>(m_atom * 128u);
       const int32_t b_row = static_cast<int32_t>(n_tile * kBN + rank * Cfg::kCtaB);
 
-      auto load_st = [&](uint32_t s, uint32_t kt, bool do_pdl) {
+      auto load_st = [&](uint32_t s, uint32_t kt) {
         uint8_t* const sa = ab_base + s * Cfg::kABStride;
         uint8_t* const ssf = sf_base + s * Cfg::kSfStride;
         const uint32_t fb = f0 + s * 8u;
         const int32_t kc = static_cast<int32_t>(kt * kBK);
         const int32_t sc = static_cast<int32_t>(kt * 64u);
-        if (rank == 0u) mbar_expect_tx_cta(&full_mbar[s], 2u * Cfg::kStageTxBytes);
+        if (rank == 0u) {
+          mbar_expect_tx_cta(&full_mbar[s], Cfg::kStageTxBytes);
+        } else {
+          mbar_expect_tx_cluster(fb, Cfg::kStageTxBytes);
+        }
         tma_2cta(sa + Cfg::kABytes, &tma_b, kc, b_row, fb);
         tma_2cta(ssf + kAtomBytes, &tma_sfb, sc, static_cast<int32_t>(ba0), fb);
         if constexpr (Cfg::kSfbAtoms == 2u) {
           tma_2cta(ssf + 2u * kAtomBytes, &tma_sfb, sc, static_cast<int32_t>(ba1), fb);
         }
-        if (do_pdl) pdl_wait();
         tma_2cta(sa, &tma_a, kc, a_row, fb);
         tma_2cta(ssf, &tma_sfa, sc, static_cast<int32_t>(m_atom), fb);
       };
 
-      load_st(0u, 0u, true);
+      pdl_wait();
       const uint32_t pre_end = min_u32(kStages, k_tiles);
-      for (uint32_t kt = 1u; kt < pre_end; ++kt) load_st(kt, kt, false);
+      for (uint32_t kt = 0u; kt < pre_end; ++kt) load_st(kt, kt);
       uint32_t st = 0u;
       uint32_t ep = 0u;
       for (uint32_t kt = kStages; kt < k_tiles; ++kt) {
         mbar_wait_sleep_cta(&empty_mbar[st], ep);
-        load_st(st, kt, false);
+        load_st(st, kt);
         if (++st == kStages) {
           st = 0u;
           ep ^= 1u;
         }
       }
-      pdl_launch_dependents();
     }
   } else if (wid == 5u) {
     if (elect_one() && rank == 0u) {
@@ -2435,6 +2413,7 @@ __global__ __launch_bounds__(192, 1) void mxfp8_1wave_2cta_kernel(
   }
   cluster_sync();
   if (wid == 0u) tmem_dealloc_2cta<Cfg::kTmemCols>(*tmem_base_smem);
+  if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tma_a; (void)tma_b; (void)tma_sfa; (void)tma_sfb; (void)p;
   __trap();
@@ -2528,7 +2507,7 @@ void mxfp8_large_2cta_kernel(
     tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
     tmem_relinquish_2cta();
   } else if (wid == 1u && lane < kStages) {
-    mbar_init(&full_mbar[lane], kShiftSf ? 3u : 1u);
+    mbar_init(&full_mbar[lane], kShiftSf ? 4u : 2u);
     mbar_init(&sfb_in_mbar[lane], 1u);
     mbar_init(&empty_mbar[lane], 1u);
     if (lane < 2u) {
@@ -2587,7 +2566,11 @@ void mxfp8_large_2cta_kernel(
   const uint32_t ce0 = kUseClc ? mapa_rank0(clc_empty_mbar) : 0u;
 
   auto clc_arrive_one = [&](uint32_t slot) {
-    mbar_arrive_cta(&clc_empty_mbar[slot]);
+    if (rank == 0u) {
+      mbar_arrive_local_cluster(&clc_empty_mbar[slot]);
+    } else {
+      mbar_arrive_cta(&clc_empty_mbar[slot]);
+    }
   };
 
   auto next_tile_one = [&](uint32_t& tile) -> bool {
@@ -2597,6 +2580,7 @@ void mxfp8_large_2cta_kernel(
     } else {
       mbar_wait_sleep_cta(&clc_full_mbar[clc_slot], clc_ph);
       const uint4 r = clc_res[clc_slot];
+      fence_proxy_async_shared_cta();
       clc_arrive_one(clc_slot);
       clc_slot ^= 1u;
       if (clc_slot == 0u) clc_ph ^= 1u;
@@ -2614,6 +2598,7 @@ void mxfp8_large_2cta_kernel(
     } else {
       mbar_wait_sleep_cta(&clc_full_mbar[clc_slot], clc_ph);
       const uint4 r = clc_res[clc_slot];
+      fence_proxy_async_shared_cta();
       __syncwarp();
       if (elect_one()) clc_arrive_one(clc_slot);
       clc_slot ^= 1u;
@@ -2640,6 +2625,7 @@ void mxfp8_large_2cta_kernel(
           if (rank == 0u) clc_try_cancel(&clc_res[0], &clc_full_mbar[0]);
           clc_step = 1u;
         }
+        pdl_wait();
         do {
           uint32_t m_cl = 0u;
           uint32_t n_tile = 0u;
@@ -2664,7 +2650,11 @@ void mxfp8_large_2cta_kernel(
             const uint32_t fb = f0 + st * 8u;
             const int32_t kc = static_cast<int32_t>(kt * kBK);
             const int32_t sc = static_cast<int32_t>(kt * 64u);
-            if (rank == 0u) mbar_expect_tx_cta(&full_mbar[st], 2u * Cfg::kTxMain);
+            if (rank == 0u) {
+              mbar_expect_tx_cta(&full_mbar[st], Cfg::kTxMain);
+            } else {
+              mbar_expect_tx_cluster(fb, Cfg::kTxMain);
+            }
             tma_2cta(sa + Cfg::kABytes, &tma_b, kc, b_row, fb);
             if constexpr (kShiftSf) {
               mbar_expect_tx_cta(&sfb_in_mbar[st], 3u * kAtomBytes);
@@ -2677,7 +2667,6 @@ void mxfp8_large_2cta_kernel(
                 tma_2cta(ssf + 2u * kAtomBytes, &tma_sfb, sc, static_cast<int32_t>(ba1), fb);
               }
             }
-            if (first_ever && kt == 0u) pdl_wait();
             tma_2cta(sa, &tma_a, kc, a_row, fb);
             tma_2cta(ssf, &tma_sfa, sc, static_cast<int32_t>(m_atom), fb);
             if (++st == kStages) {
@@ -2709,7 +2698,6 @@ void mxfp8_large_2cta_kernel(
       } else {
         pdl_wait();
       }
-      pdl_launch_dependents();
     }
   } else if (wid == 6u) {
     if constexpr (kShiftSf) {
@@ -2957,6 +2945,7 @@ void mxfp8_large_2cta_kernel(
   }
   cluster_sync();
   if (wid == 0u) tmem_dealloc_2cta<Cfg::kTmemCols>(*tmem_base_smem);
+  if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tma_a; (void)tma_b; (void)tma_sfa; (void)tma_sfb; (void)tma_d; (void)p;
   __trap();

@@ -114,7 +114,13 @@ constexpr float kLog2E = 1.44269504088896340736f;
 
 std::atomic<int> g_sm_count_cache[kMaxCachedDevices];
 std::atomic<uint64_t> g_smem_configured_mask[kMaxCachedDevices][2];
+struct CounterStreamTable {
+  std::atomic<uintptr_t> keys[kCounterSlots];
+  uint32_t next_slot;
+};
+
 std::atomic<uint32_t*> g_counter_pool[kMaxCachedDevices];
+CounterStreamTable g_counter_streams[kMaxCachedDevices];
 std::mutex g_counter_mutex;
 
 struct RouterGemmTopkParams {
@@ -2236,8 +2242,7 @@ void router_bf16_1cta_w_kernel(
       mbar_init(epi_start_mbar, 1u);
       mbar_init(pipe_free_mbar, 1u);
     }
-    __syncwarp();
-    if (lane == 0u) fence_barrier_init();
+    fence_barrier_init();
   }
   __syncthreads();
 
@@ -2492,8 +2497,7 @@ void router_bf16_2cta_w_kernel(
       mbar_init(epi_start_mbar, 1u);
       mbar_init(pipe_free_mbar, 1u);
     }
-    __syncwarp();
-    if (lane == 0u) fence_barrier_init();
+    fence_barrier_init();
   }
   cluster_sync();
 
@@ -2796,8 +2800,7 @@ void router_fp32_bf16x3_1cta_kernel(
       mbar_init(epi_start_mbar, 1u);
       mbar_init(pipe_free_mbar, 1u);
     }
-    __syncwarp();
-    if (lane == 0u) fence_barrier_init();
+    fence_barrier_init();
   }
   __syncthreads();
 
@@ -3231,11 +3234,36 @@ inline uint32_t* get_device_counters(int dev_id, cudaStream_t stream) {
       cudaThreadExchangeStreamCaptureMode(&mode);
       TVM_FFI_CHECK_CUDA_ERROR(err);
       base = static_cast<uint32_t*>(raw);
+      for (uint32_t i = 0u; i < kCounterSlots; ++i) {
+        g_counter_streams[dev_id].keys[i].store(~uintptr_t(0), std::memory_order_relaxed);
+      }
+      g_counter_streams[dev_id].next_slot = 0u;
       g_counter_pool[dev_id].store(base, std::memory_order_release);
     }
   }
-  const uintptr_t s_hash = (reinterpret_cast<uintptr_t>(stream) >> 4) & (kCounterSlots - 1u);
-  return base + s_hash * kMaxCounterMtiles * kCounterWordsPerMtile;
+  const uintptr_t key = reinterpret_cast<uintptr_t>(stream);
+  auto& tbl = g_counter_streams[dev_id];
+  for (uint32_t i = 0u; i < kCounterSlots; ++i) {
+    if (tbl.keys[i].load(std::memory_order_relaxed) == key) {
+      return base + size_t(i) * kMaxCounterMtiles * kCounterWordsPerMtile;
+    }
+  }
+  uint32_t slot = 0u;
+  {
+    std::lock_guard<std::mutex> lock(g_counter_mutex);
+    slot = kCounterSlots;
+    for (uint32_t i = 0u; i < kCounterSlots; ++i) {
+      if (tbl.keys[i].load(std::memory_order_relaxed) == key) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot == kCounterSlots) {
+      slot = tbl.next_slot++ & (kCounterSlots - 1u);
+      tbl.keys[slot].store(key, std::memory_order_relaxed);
+    }
+  }
+  return base + size_t(slot) * kMaxCounterMtiles * kCounterWordsPerMtile;
 }
 
 template <uint32_t kBit, typename KernelFn>

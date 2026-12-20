@@ -822,8 +822,7 @@ void router_fp32_bf16x3_1cta_kernel(
       mbar_init(acc_full_mbar, 1u);
       mbar_init(acc_empty_mbar, 4u);
     }
-    __syncwarp();
-    if (lane == 0u) fence_barrier_init();
+    fence_barrier_init();
   }
   __syncthreads();
 
@@ -1311,8 +1310,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_w_kernel(
     } else if (lane == kStages) {
       mbar_init(mma_done_mbar, 1u);
     }
-    __syncwarp();
-    if (lane == 0u) fence_barrier_init();
+    fence_barrier_init();
   }
   cluster_sync();
 
@@ -1510,8 +1508,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_256m_kernel(
     } else if (lane == kStages) {
       mbar_init(mma_done_mbar, 1u);
     }
-    __syncwarp();
-    if (lane == 0u) fence_barrier_init();
+    fence_barrier_init();
   }
   cluster_sync();
 

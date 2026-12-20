@@ -412,7 +412,7 @@ __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t tx_bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
                :: "r"(to_shared(bar)), "r"(tx_bytes) : "memory");
 #endif
 }
@@ -424,7 +424,7 @@ __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t phase) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "LAB_WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra LAB_WAIT_CTA_%=;\n\t"
       "}"
       :: "r"(addr), "r"(phase) : "memory");
@@ -460,13 +460,13 @@ __device__ __forceinline__ void cp_async_bulk_evict(
 
 __device__ __forceinline__ void cluster_arrive_relaxed() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
 #endif
 }
 
 __device__ __forceinline__ void cluster_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+  asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 #endif
 }
 
@@ -1101,13 +1101,17 @@ void kda_decode_cluster_kernel(const __grid_constant__ KdaDecodeParams p) {
   if (tid == 0u) {
     if (partition == 0u) {
       mbar_init(&sm.out_mbar, 1u);
-      mbar_arrive_expect_tx(&sm.out_mbar, kDim * sizeof(float));
     }
     if constexpr (kFuseFb) {
       mbar_init(&sm.decay_mbar, 1u);
-      mbar_arrive_expect_tx(&sm.decay_mbar, kDim * sizeof(float));
     }
     mbar_init_fence();
+    if (partition == 0u) {
+      mbar_arrive_expect_tx(&sm.out_mbar, kDim * sizeof(float));
+    }
+    if constexpr (kFuseFb) {
+      mbar_arrive_expect_tx(&sm.decay_mbar, kDim * sizeof(float));
+    }
   }
   cluster_arrive_relaxed();
 
@@ -1637,16 +1641,20 @@ void kda_decode_cluster2_kernel(const __grid_constant__ KdaDecodeParams p) {
   if (tid == 0u) {
     if (partition == 0u) {
       mbar_init(&sm.out_mbar, 1u);
-      mbar_arrive_expect_tx(&sm.out_mbar, kDim * sizeof(float));
     }
     if constexpr (kFuseFb) {
       mbar_init(&sm.decay_mbar, 1u);
-      mbar_arrive_expect_tx(&sm.decay_mbar, kDim * sizeof(float));
     }
     if (use_init) {
       mbar_init(&sm.state_mbar, 1u);
     }
     mbar_init_fence();
+    if (partition == 0u) {
+      mbar_arrive_expect_tx(&sm.out_mbar, kDim * sizeof(float));
+    }
+    if constexpr (kFuseFb) {
+      mbar_arrive_expect_tx(&sm.decay_mbar, kDim * sizeof(float));
+    }
     if (use_init) {
       mbar_arrive_expect_tx(&sm.state_mbar, kStateBytes);
       cp_async_bulk_evict(sm.s_state, ssm_in_base, kStateBytes, &sm.state_mbar, evict_pol);

@@ -436,7 +436,7 @@ __device__ __forceinline__ void large_exit_sync(
     }
   }
   if (threadIdx.x == 0u) {
-    const uint32_t done = atomicAdd(&p.epochs[1], 1u) + 1u;
+    const uint32_t done = atomic_add_acq_rel_gpu(&p.epochs[1], 1u) + 1u;
     if (done == gridDim.x) {
       const uint32_t d0 = static_cast<uint32_t>(
           used_packs < p.stage_packs ? used_packs : p.stage_packs);
@@ -535,6 +535,7 @@ __device__ __forceinline__ void finish_direct_epoch(
       asm volatile("fence.acq_rel.gpu;" ::: "memory");
     }
   }
+  __syncthreads();
 }
 
 // ---------------------------------------------------------------------------
@@ -921,7 +922,6 @@ lamport_gather_indices_kernel(LamportParams p) {
     full_out[static_cast<uint64_t>(p.rank) * p.rank_stride_packs + idx] =
         static_cast<int32_t>(val);
   }
-  pdl_trigger();
 
   if (ctx.dirty_packs > 0u) {
     clear_stage_sentinel_strided(ctx.dirty_local, ctx.dirty_packs, tid, stride);
@@ -949,6 +949,7 @@ lamport_gather_indices_kernel(LamportParams p) {
   }
 
   finish_direct_epoch(p, ctx, rank_packs * static_cast<uint32_t>(kWorldSize));
+  pdl_trigger();
 }
 
 // --- Direct 3-Stage Lamport AllGather (contiguous & fused Direct-Scatter) ---
@@ -995,7 +996,6 @@ lamport_all_gather_kernel(LamportParams p) {
       st_cs_u32x4(p.out_ptr + static_cast<uint64_t>(p.rank) * p.rank_stride_packs + idx, local_v);
     }
   }
-  pdl_trigger();
 
   if (ctx.dirty_packs > 0u) {
     clear_stage_sentinel_strided(ctx.dirty_local, ctx.dirty_packs, tid, stride);
@@ -1037,6 +1037,7 @@ lamport_all_gather_kernel(LamportParams p) {
   }
 
   finish_direct_epoch(p, ctx, n * static_cast<uint32_t>(kWorldSize));
+  pdl_trigger();
 }
 
 // --- Shared L2-Preserving Copy & Direct-Scatter Helpers for Large AG (MC & Ring) ---
@@ -2812,7 +2813,6 @@ lamport_reduce_scatter_kernel(LamportParams p) {
     st_relaxed_sys_u32x4(
         reinterpret_cast<uint4*>(peer_base) + ctx.cur_off + ctx.rank_off + idx, send_v);
   }
-  pdl_trigger();
 
   if (ctx.dirty_packs > 0u) {
     clear_stage_sentinel_strided(ctx.dirty_local, ctx.dirty_packs, tid, stride);
@@ -2840,6 +2840,7 @@ lamport_reduce_scatter_kernel(LamportParams p) {
   }
 
   finish_direct_epoch(p, ctx, n * static_cast<uint32_t>(kWorldSize));
+  pdl_trigger();
 }
 
 // --- Large-Payload 1-Hop Peer-Burst Exact-FP32 ReduceScatter (W in {2, 4, 6, 8}) ---

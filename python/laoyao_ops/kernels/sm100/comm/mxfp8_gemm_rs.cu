@@ -1219,6 +1219,7 @@ __global__ __launch_bounds__(kSmallThreads, 1) void mxfp8_gemm_rs_direct_small12
           s_epi[(32u + m) * kEpiStride + tid] = __float2bfloat16_rn(r1[m]);
         }
       }
+      tc_fence_before();
       bar_sync_epilogue();
 
       const bool is_last_tile = (bid_n + gridDim.x >= grid_n);
@@ -1296,7 +1297,6 @@ __global__ __launch_bounds__(kSmallThreads, 1) void mxfp8_gemm_rs_direct_small12
       if (!is_last_tile) {
         bar_sync_epilogue();
         if (tid == 0u) {
-          tc_fence_before();
           mbar_arrive_cta(epi_done_mbar);
         }
       }
@@ -1655,7 +1655,15 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
   const uint32_t num_ctas = gridDim.x;
   const uint32_t c_rank = (kCtaGroup == 2u) ? cluster_rank() : 0u;
 
-  if (wid == 0u && elect_one()) {
+  if (wid == 0u) {
+    if constexpr (kCtaGroup == 2u) {
+      tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_2cta();
+    } else {
+      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_1cta();
+    }
+  } else if (wid == 1u && elect_one()) {
 #pragma unroll
     for (uint32_t s = 0u; s < kStages; ++s) {
       mbar_init(&full_mbar[s], kCtaGroup);
@@ -1667,7 +1675,7 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
       mbar_init(&tmem_empty_mbar[e], 128u * kCtaGroup);
     }
     fence_barrier_init();
-  } else if (wid == 1u && elect_one()) {
+  } else if (wid == 2u && elect_one()) {
     prefetch_tensormap(&tma_a);
     prefetch_tensormap(&tma_b);
     prefetch_tensormap(&tma_sfa);
@@ -1745,7 +1753,6 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
       }
     }
   } else if (wid == 10u) {
-    bar_sync_tmem_alloc();
     if (elect_one() && c_rank == 0u) {
       const uint32_t tmem_base = *tmem_base_smem;
       const uint32_t pbase = to_shared(pipe_base);
@@ -1802,17 +1809,6 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
       }
     }
   } else {
-    if (wid == 0u) {
-      if constexpr (kCtaGroup == 2u) {
-        tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-        tmem_relinquish_2cta();
-      } else {
-        tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-        tmem_relinquish_1cta();
-      }
-    }
-    if (wid < 4u) bar_sync_tmem_alloc();
-
     pdl_wait();
     uint64_t cur_off = 0ull;
     uint4* cur_local = nullptr;
@@ -2083,7 +2079,15 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
   const uint32_t num_ctas = gridDim.x;
   const uint32_t c_rank = (kCtaGroup == 2u) ? cluster_rank() : 0u;
 
-  if (wid == 0u && elect_one()) {
+  if (wid == 0u) {
+    if constexpr (kCtaGroup == 2u) {
+      tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_2cta();
+    } else {
+      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_1cta();
+    }
+  } else if (wid == 1u && elect_one()) {
 #pragma unroll
     for (uint32_t s = 0u; s < kStages; ++s) {
       mbar_init(&full_mbar[s], kCtaGroup);
@@ -2095,7 +2099,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
       mbar_init(&tmem_empty_mbar[e], 128u * kCtaGroup);
     }
     fence_barrier_init();
-  } else if (wid == 1u && elect_one()) {
+  } else if (wid == 2u && elect_one()) {
     prefetch_tensormap(&tma_a);
     prefetch_tensormap(&tma_b);
     prefetch_tensormap(&tma_sfa);
@@ -2183,7 +2187,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
       }
     }
   } else if (wid == 8u) {
-    bar_sync_tmem_alloc();
     if (elect_one() && c_rank == 0u) {
       const uint32_t tmem_base = *tmem_base_smem;
       const uint32_t pbase = to_shared(pipe_base);
@@ -2250,17 +2253,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
       }
     }
   } else {
-    if (wid == 0u) {
-      if constexpr (kCtaGroup == 2u) {
-        tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-        tmem_relinquish_2cta();
-      } else {
-        tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-        tmem_relinquish_1cta();
-      }
-    }
-    if (wid < 4u) bar_sync_tmem_alloc();
-
     pdl_wait();
     ctx = enter_direct_stage<256u>(p);
 
@@ -2574,7 +2566,15 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
   const uint32_t num_ctas = gridDim.x;
   const uint32_t c_rank = (kCtaGroup == 2u) ? cluster_rank() : 0u;
 
-  if (wid == 0u && elect_one()) {
+  if (wid == 0u) {
+    if constexpr (kCtaGroup == 2u) {
+      tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_2cta();
+    } else {
+      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_1cta();
+    }
+  } else if (wid == 1u && elect_one()) {
 #pragma unroll
     for (uint32_t s = 0u; s < kStages; ++s) {
       mbar_init(&full_mbar[s], kCtaGroup);
@@ -2586,7 +2586,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
       mbar_init(&tmem_empty_mbar[e], 128u * kCtaGroup);
     }
     fence_barrier_init();
-  } else if (wid == 1u && elect_one()) {
+  } else if (wid == 2u && elect_one()) {
     prefetch_tensormap(&tma_a);
     prefetch_tensormap(&tma_b);
     prefetch_tensormap(&tma_sfa);
@@ -2673,7 +2673,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
       }
     }
   } else if (wid == 8u) {
-    bar_sync_tmem_alloc();
     if (elect_one() && c_rank == 0u) {
       const uint32_t tmem_base = *tmem_base_smem;
       const uint32_t pbase = to_shared(pipe_base);
@@ -2740,17 +2739,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
       }
     }
   } else {
-    if (wid == 0u) {
-      if constexpr (kCtaGroup == 2u) {
-        tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-        tmem_relinquish_2cta();
-      } else {
-        tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-        tmem_relinquish_1cta();
-      }
-    }
-    if (wid < 4u) bar_sync_tmem_alloc();
-
     pdl_wait();
     mc_enter_two_stage<kWorldSize, 256u>(p);
 

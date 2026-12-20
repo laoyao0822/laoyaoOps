@@ -41,7 +41,10 @@ def _get_local_state(comm_buf: LamportCommBuffer) -> torch.Tensor:
     if state is not None:
         return state
     if torch.cuda.is_current_stream_capturing():
-        return torch.zeros((_LOCAL_STATE_WORDS,), dtype=torch.int32, device=comm_buf.device)
+        raise RuntimeError(
+            "gemm_reduce_scatter: local state for comm_buf is not initialized; "
+            "run one eager warmup call with this LamportCommBuffer before CUDA Graph capture"
+        )
     state = torch.zeros((_LOCAL_STATE_WORDS,), dtype=torch.int32, device=comm_buf.device)
     _STATE_CACHE[key] = state
     weakref.finalize(comm_buf, _STATE_CACHE.pop, key, None)

@@ -683,7 +683,7 @@ __device__ __forceinline__ void mbarrier_init(uint64_t& bar, int count) {
 
 __device__ __forceinline__ void mbarrier_expect_tx(uint64_t& bar, uint32_t bytes) {
   uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
                ::"r"(addr), "r"(bytes)
                : "memory");
 }
@@ -731,7 +731,7 @@ __device__ __forceinline__ void mbarrier_wait_cluster(uint64_t& bar, int phase) 
 }
 
 __device__ __forceinline__ void cluster_arrive_relaxed() {
-  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+  asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
 }
 
 __device__ __forceinline__ void cluster_wait() {
@@ -822,8 +822,8 @@ void attn_res_decode_nvb0_kernel(FastParams p) {
   if constexpr (HAS_OUT_NORM) {
     if (tid == 0) {
       mbarrier_init(s_bar, 1);
-      mbarrier_expect_tx(s_bar, static_cast<uint32_t>(C * 4));
       fence_mbarrier_init();
+      mbarrier_expect_tx(s_bar, static_cast<uint32_t>(C * 4));
     }
     cluster_arrive_relaxed();
   }
@@ -925,12 +925,14 @@ void attn_res_decode_coop_v4_kernel(FastParams p) {
 
   if (tid == 0) {
     mbarrier_init(s_bars[0], 1);
-    mbarrier_expect_tx(s_bars[0], static_cast<uint32_t>(C * N_STATS * 4));
     if constexpr (HAS_OUT_NORM) {
       mbarrier_init(s_bars[1], 1);
-      mbarrier_expect_tx(s_bars[1], static_cast<uint32_t>(C * 4));
     }
     fence_mbarrier_init();
+    mbarrier_expect_tx(s_bars[0], static_cast<uint32_t>(C * N_STATS * 4));
+    if constexpr (HAS_OUT_NORM) {
+      mbarrier_expect_tx(s_bars[1], static_cast<uint32_t>(C * 4));
+    }
   }
   cluster_arrive_relaxed();
 
@@ -1562,6 +1564,10 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
             constexpr int n = n_tok.value;
             constexpr int src_idx = NS + n;
             if constexpr (src_idx < N - 1) {
+              if (!pdl_waited) {
+                pdl_wait();
+                pdl_waited = true;
+              }
               cp_async_bulk(
                   buf_ptr(chunk_slot, n),
                   bank_tok + static_cast<int64_t>(src_idx) * p.bank_stride_r,
@@ -1603,7 +1609,6 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
           ++gci;
         });
       }
-      pdl_launch_dependents();
     }
   } else {
     // --- 8 Consumer Warps (2 groups x 128 threads, 28 elems/thread) ---
@@ -1957,6 +1962,7 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
                 constexpr int n = n_tok.value;
                 float2 f_cur[4];
                 tmem_load_f32<8>(my_v_tmem, static_cast<uint32_t>((SI * NC + n) * 8), f_cur);
+                tmem_load_wait();
                 const float2 wn = make_float2(w_n[n], w_n[n]);
                 if constexpr (IS_FIRST && n == 0) {
 #pragma unroll
@@ -1972,6 +1978,7 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
               for (int n = 0; n < AN; ++n) {
                 tmem_load_f32<8>(my_v_tmem, static_cast<uint32_t>((SI * NC + n) * 8), f_cache[n]);
               }
+              tmem_load_wait();
               if constexpr (IS_FIRST) {
                 const float2 w0 = make_float2(w_n[0], w_n[0]);
 #pragma unroll
@@ -2008,6 +2015,7 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
                 constexpr int n = n_tok.value;
                 float2 f_cur[2];
                 tmem_load_f32<4>(my_v_tmem, static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cur);
+                tmem_load_wait();
                 const float2 wn = make_float2(w_n[n], w_n[n]);
                 if constexpr (IS_FIRST && n == 0) {
                   acc32[12] = f32x2_mul(wn, f_cur[0]);
@@ -2023,6 +2031,7 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
               for (int n = 0; n < AN; ++n) {
                 tmem_load_f32<4>(my_v_tmem, static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cache[n]);
               }
+              tmem_load_wait();
               if constexpr (IS_FIRST) {
                 const float2 w0 = make_float2(w_n[0], w_n[0]);
                 acc32[12] = f32x2_mul(w0, f_cache[0][0]);
@@ -2136,6 +2145,7 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
   if (wid == 1) {
     tmem_free(plan.tmem_base, Cfg::TMEM_COLS_ALLOC);
   }
+  pdl_launch_dependents();
 #else
   (void)p;
 #endif

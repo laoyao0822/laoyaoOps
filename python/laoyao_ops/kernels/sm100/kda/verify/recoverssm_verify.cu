@@ -442,7 +442,7 @@ __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
                ::"r"(to_shared(bar)), "r"(bytes)
                : "memory");
 }
@@ -1689,6 +1689,7 @@ kda_verify_bf16_tcgen05_kernel(
           const uint32_t sf = quant_store_q_only_get_sf(qp, o_smem[t][tid]);
           if (lane == 0u) store_d128_group_scale1(p, sf, o_row, head, warp);
         }
+        __syncthreads();
 #endif
       } else {
         if (slot <= 0 && qlen > 0u) {
@@ -4122,15 +4123,21 @@ __global__ void __launch_bounds__(256, (kQ <= 5u) ? 2 : 1) kda_verify_fp32_split
     mbar_init(&smem.state_full, 1u);
     if constexpr (kSplit > 1u) {
       mbar_init(&smem.exchange, 1u);
-      mbar_arrive_expect_tx(&smem.exchange, kSplit * kQ * sizeof(float));
     }
 #if LAOYAO_KDA_OUT_MXFP8
     if constexpr (kSplit == 8u) {
       mbar_init(&smem.amax_exchange, 1u);
-      mbar_arrive_expect_tx(&smem.amax_exchange, kQ * sizeof(float));
     }
 #endif
     fence_barrier_init();
+    if constexpr (kSplit > 1u) {
+      mbar_arrive_expect_tx(&smem.exchange, kSplit * kQ * sizeof(float));
+    }
+#if LAOYAO_KDA_OUT_MXFP8
+    if constexpr (kSplit == 8u) {
+      mbar_arrive_expect_tx(&smem.amax_exchange, kQ * sizeof(float));
+    }
+#endif
     constexpr uint32_t kTotalBytes = kRC * kHeadDim * sizeof(float);
     mbar_arrive_expect_tx(&smem.state_full, kTotalBytes);
     if constexpr (kTotalBytes <= 16384u) {

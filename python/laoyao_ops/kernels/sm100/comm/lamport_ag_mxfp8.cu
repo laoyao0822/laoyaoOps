@@ -732,7 +732,7 @@ __device__ __forceinline__ void large_exit_sync(
     }
   }
   if (threadIdx.x == 0u) {
-    const uint32_t done = atomicAdd(&p.epochs[1], 1u) + 1u;
+    const uint32_t done = atomic_add_acq_rel_gpu(&p.epochs[1], 1u) + 1u;
     if (done == gridDim.x) {
       const uint32_t d0 = static_cast<uint32_t>(
           used_packs < p.stage_packs ? used_packs : p.stage_packs);
@@ -827,6 +827,7 @@ __device__ __forceinline__ void finish_direct_epoch_reload(
       asm volatile("fence.acq_rel.gpu;" ::: "memory");
     }
   }
+  __syncthreads();
 }
 
 // ---------------------------------------------------------------------------
@@ -967,7 +968,6 @@ lamport_mxfp8_gather_indices_kernel(Mxfp8AgParams p) {
     }
     full_out[static_cast<uint64_t>(p.rank) * p.num_rows + idx] = static_cast<int32_t>(val);
   }
-  pdl_trigger();
 
   if (ctx.dirty_packs > 0u) {
     clear_stage_sentinel_strided(ctx.dirty_local, ctx.dirty_packs, tid, stride);
@@ -994,6 +994,7 @@ lamport_mxfp8_gather_indices_kernel(Mxfp8AgParams p) {
   }
 
   finish_direct_epoch_reload(p, rank_packs * static_cast<uint32_t>(kWorldSize));
+  pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,8 +1247,6 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
     }
   }
 
-  pdl_trigger();
-
   // Clear previous dirty stage; `epochs[0..6]` is committed lock-free by the last CTA at exit.
   {
     const uint32_t cur_stage = p.epochs[0];
@@ -1470,6 +1469,7 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
   }
 
   finish_direct_epoch_reload(p, shard_n * static_cast<uint32_t>(kWorldSize));
+  pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
