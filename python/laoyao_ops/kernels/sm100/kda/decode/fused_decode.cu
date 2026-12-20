@@ -406,7 +406,7 @@ __device__ __forceinline__ void fence_async_shared_read_drain(const float2 h[8])
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(to_shared(bar)) : "memory");
+  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" :: "r"(to_shared(bar)) : "memory");
 #endif
 }
 

@@ -151,18 +151,6 @@ __device__ __forceinline__ void mbar_arrive_cta0(uint64_t* bar, uint32_t cta_ran
   }
 }
 
-__device__ __forceinline__ void mbar_wait_parity_cta(uint64_t* bar, uint32_t parity) {
-  asm volatile(
-      "{\n\t"
-      ".reg .pred p;\n\t"
-      "WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
-      "@!p bra WAIT_CTA_%=;\n\t"
-      "}"
-      ::"r"(to_shared(bar)), "r"(parity)
-      : "memory");
-}
-
 __device__ __forceinline__ void mbar_wait_parity_cluster(uint64_t* bar, uint32_t parity) {
   asm volatile(
       "{\n\t"

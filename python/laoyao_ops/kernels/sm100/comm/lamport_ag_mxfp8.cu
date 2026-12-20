@@ -1613,7 +1613,7 @@ __device__ __forceinline__ void tma_copy_pipe(
   {
     const uint32_t m_cur = stg ? m1 : m0;
     const uint32_t s_cur = stg ? s1 : s0;
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+    asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
                  :
                  : "r"(m_cur), "r"(cur0)
                  : "memory");
@@ -1645,7 +1645,7 @@ __device__ __forceinline__ void tma_copy_pipe(
       const uint32_t nm = nxt ? m1 : m0;
       const uint32_t ns = nxt ? s1 : s0;
       asm volatile("cp.async.bulk.wait_group.read 1;" ::: "memory");
-      asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+      asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
                    :
                    : "r"(nm), "r"(ncur)
                    : "memory");
@@ -1670,7 +1670,7 @@ __device__ __forceinline__ void tma_copy_pipe(
     uint32_t done = 0u;
     while (!done) {
       asm volatile(
-          "{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; "
+          "{ .reg .pred p; mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], %2; "
           "selp.u32 %0, 1, 0, p; }"
           : "=r"(done)
           : "r"(cm), "r"(cph));
@@ -1726,7 +1726,7 @@ __device__ __forceinline__ void tma_scatter_rows_pipe(
   {
     const uint32_t m_cur = stg ? m1 : m0;
     const uint32_t s_cur = stg ? s1 : s0;
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+    asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
                  :
                  : "r"(m_cur), "r"(row_bytes)
                  : "memory");
@@ -1745,7 +1745,7 @@ __device__ __forceinline__ void tma_scatter_rows_pipe(
       const uint32_t nm = nxt ? m1 : m0;
       const uint32_t ns = nxt ? s1 : s0;
       asm volatile("cp.async.bulk.wait_group.read 1;" ::: "memory");
-      asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+      asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
                    :
                    : "r"(nm), "r"(row_bytes)
                    : "memory");
@@ -1764,7 +1764,7 @@ __device__ __forceinline__ void tma_scatter_rows_pipe(
     uint32_t done = 0u;
     while (!done) {
       asm volatile(
-          "{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; "
+          "{ .reg .pred p; mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], %2; "
           "selp.u32 %0, 1, 0, p; }"
           : "=r"(done)
           : "r"(cm), "r"(cph));

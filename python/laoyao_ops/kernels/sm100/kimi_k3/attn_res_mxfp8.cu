@@ -1793,7 +1793,7 @@ constexpr int kFirstUserBar = 8;
 
 __device__ __forceinline__ void mbarrier_arrive_cta(uint64_t& bar) {
   uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
-  asm volatile("{\n\t.reg .b64 st;\n\tmbarrier.arrive.shared::cta.b64 st, [%0];\n\t}"
+  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];"
                ::"r"(addr)
                : "memory");
 }
@@ -1804,7 +1804,7 @@ __device__ __forceinline__ void mbarrier_wait_cta(uint64_t& bar, int phase) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "L_WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra L_WAIT_CTA_%=;\n\t"
       "}"
       ::"r"(addr), "r"(phase)

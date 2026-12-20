@@ -311,11 +311,11 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
+  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t tx_bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
                ::"r"(to_shared(bar)), "r"(tx_bytes)
                : "memory");
 }
@@ -334,7 +334,7 @@ __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t parity) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
       "@!p bra WAIT_CTA_%=;\n\t"
       "}"
       ::"r"(to_shared(bar)), "r"(parity)
@@ -1128,12 +1128,6 @@ sparse_mla_fp8_kernel(
 
       __nv_bfloat16* const out_tok = p.out + int64_t(t_idx) * p.out_stride_t;
       float* const lse_tok = (p.return_lse != 0u) ? (p.out_lse + int64_t(t_idx) * p.lse_stride_t) : nullptr;
-
-      if constexpr (kSplitKV) {
-        if (task + 1u >= loop_end) {
-          pdl_trigger_secondary();
-        }
-      }
       const int64_t slot_base = int64_t(blockIdx.x) * int64_t(kN);
 
       auto emit_epi_d = [&](const float* r, const float* inv_l, uint32_t h_off, uint32_t d,
@@ -1225,7 +1219,6 @@ sparse_mla_fp8_kernel(
         }
       }
     }
-    pdl_trigger_secondary();
   } else if (warp < kMmaWarp) {
     // =========================================================================
     // ROLE 2: Continuous Cross-Token 2-Part KV_V Producer WGs (8 warps = 256t, 16 rows/warp!)
@@ -1530,6 +1523,9 @@ sparse_mla_fp8_kernel(
   __syncthreads();
   if (warp == kMmaWarp) {
     tmem_dealloc(smem.tmem_base, kTmemCols);
+    if ((threadIdx.x & 31u) == 0u) {
+      pdl_trigger_secondary();
+    }
   }
 #else
   (void)p;

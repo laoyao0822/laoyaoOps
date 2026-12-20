@@ -764,9 +764,6 @@ __global__ __launch_bounds__(kResThreads) void hisparse_resolve_residency_kernel
     }
   }
 
-  // Trigger secondary grid preamble while Phase 5 writes back LRU order.
-  pdl_launch_dependents();
-
   // =========================================================================
   // Phase 5: Write back LRU order: [untouched evictables | misses | hits].
   // =========================================================================
@@ -795,6 +792,10 @@ __global__ __launch_bounds__(kResThreads) void hisparse_resolve_residency_kernel
             K, tid, warp_id, lane_id, lanes_before, s_compact, s_compact_warp);
       }
     }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    pdl_launch_dependents();
   }
 }
 
