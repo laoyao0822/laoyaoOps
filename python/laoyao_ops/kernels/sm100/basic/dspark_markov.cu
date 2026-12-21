@@ -161,7 +161,7 @@ __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
 }
 
 __device__ __forceinline__ void mbar_expect_tx_cta(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;"
                :: "r"(to_shared(bar)), "r"(bytes) : "memory");
 }
 
@@ -170,7 +170,7 @@ __device__ __forceinline__ void mbar_wait_sleep_cta(uint64_t* bar, uint32_t pari
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_SLEEP_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
       "@!p bra WAIT_SLEEP_%=;\n\t"
       "}"
       :: "r"(to_shared(bar)), "r"(parity) : "memory");
@@ -2444,6 +2444,8 @@ void RunDsparkMarkovSampleStep(
   p.pos_is_i64 = (has_temperatures != 0 && is_i64(pos)) ? 1u : 0u;
   p.apply_temperature = (apply_temperature != 0) ? 1u : 0u;
   p.is_drafting = (is_drafting != 0) ? 1u : 0u;
+
+  ensure_dynamic_smem(dev_id);
 
   // Regime 1: B == 1 && R == 512 -> 4-CTA/SM quad-balanced register-FMA Split-V GEMV
   if (B == 1u && R == 512u) {

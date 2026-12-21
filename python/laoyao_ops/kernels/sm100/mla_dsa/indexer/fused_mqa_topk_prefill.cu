@@ -501,7 +501,7 @@ __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
                ::"r"(to_shared(bar)), "r"(bytes)
                : "memory");
 }
@@ -3072,11 +3072,7 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
   const uint32_t warp_id = __shfl_sync(0xFFFFFFFFu, tid >> 5, 0);
   const uint32_t lane_id = get_lane_id();
 
-  if (warp_id == kEpiWarps + 2u) {
-    TCGen05::alloc(&sm.tmem_base, kTmemCols);
-    TCGen05::relinquish_alloc_permit();
-    TCGen05::fence_before_thread_sync();
-  } else if (warp_id == kEpiWarps + 1u && lane_id == 0u) {
+  if (warp_id == kEpiWarps + 1u && lane_id == 0u) {
 #pragma unroll
     for (uint32_t q = 0u; q < kQStages; ++q) {
       mbar_init(&sm.q_full[q], 2u);
@@ -3102,6 +3098,11 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
     prefetch_tensormap(&tmap_k);
   }
   pdl_wait();
+  if (warp_id == kEpiWarps + 2u) {
+    TCGen05::alloc(&sm.tmem_base, kTmemCols);
+    TCGen05::relinquish_alloc_permit();
+    TCGen05::fence_before_thread_sync();
+  }
   __syncthreads();
   TCGen05::fence_after_thread_sync();
   const uint32_t tmem_base = __shfl_sync(0xFFFFFFFFu, sm.tmem_base, 0);
@@ -3951,8 +3952,8 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
   if (warp_id == kEpiWarps + 2u) {
     TCGen05::fence_after_thread_sync();
     TCGen05::dealloc(tmem_base, kTmemCols);
+    if (elect_one_lane()) pdl_launch_dependents();
   }
-  if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tmap_q;
   (void)tmap_k;

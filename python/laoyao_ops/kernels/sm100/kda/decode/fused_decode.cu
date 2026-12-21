@@ -417,6 +417,13 @@ __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t tx
 #endif
 }
 
+__device__ __forceinline__ void mbar_arrive_expect_tx_cta(uint64_t* bar, uint32_t tx_bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
+               :: "r"(to_shared(bar)), "r"(tx_bytes) : "memory");
+#endif
+}
+
 __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t phase) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   uint32_t addr = to_shared(bar);
@@ -2321,7 +2328,7 @@ __device__ __forceinline__ void ws_load_page_hb(
   meta_dst->out_slot = out_slot;
   meta_dst->use_init = use_init ? 1u : 0u;
   if (use_init) {
-    mbar_arrive_expect_tx(mbar, kPageBytes);
+    mbar_arrive_expect_tx_cta(mbar, kPageBytes);
     const StateT* src = p.ssm_state + int64_t(in_slot) * p.ssm_slot_stride + int64_t(h) * kPageElems;
     constexpr uint32_t kChunkBytes = 16384u;
     constexpr uint32_t kNumChunks = kPageBytes / kChunkBytes;
@@ -2331,7 +2338,7 @@ __device__ __forceinline__ void ws_load_page_hb(
       cp_async_bulk_evict(page_dst + i * kElemsPerChunk, src + i * kElemsPerChunk, kChunkBytes, mbar, pol);
     }
   } else {
-    mbar_arrive_expect_tx(mbar, 0u);
+    mbar_arrive_expect_tx_cta(mbar, 0u);
   }
 }
 

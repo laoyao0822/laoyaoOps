@@ -180,17 +180,18 @@ struct WorkspaceLayout {
   uint32_t act_ring_blocks;
 };
 
+constexpr uint32_t kMaxClusters2Sm = 96u;
+
 inline uint32_t compute_act_ring_blocks(uint32_t H, uint32_t I_local, uint32_t block_n) {
   (void)block_n;
-  constexpr uint32_t kMaxClusters = 96u;
   const uint32_t b1 = I_local >> 7;
   const uint32_t b2 = ((H >> 7) + 1u) >> 1;
   const uint32_t target = 48u;
-  const uint32_t lead_v = div_ceil_u32(kMaxClusters, b2) + 1u;
-  const uint32_t warmup_fc1 = div_ceil_u32(lead_v * b1, kMaxClusters) + 1u;
+  const uint32_t lead_v = div_ceil_u32(kMaxClusters2Sm, b2) + 1u;
+  const uint32_t warmup_fc1 = div_ceil_u32(lead_v * b1, kMaxClusters2Sm) + 1u;
   const uint32_t min_safe =
-      lead_v + div_ceil_u32(kMaxClusters * (warmup_fc1 + 1u), b1) +
-      div_ceil_u32(kInfoDepth2Sm * kMaxClusters, b1 + b2) + 8u;
+      lead_v + div_ceil_u32(kMaxClusters2Sm * (warmup_fc1 + 1u), b1) +
+      div_ceil_u32(kInfoDepth2Sm * kMaxClusters2Sm, b1 + b2) + 8u;
   return (target >= min_safe) ? target : min_safe;
 }
 
@@ -3407,6 +3408,7 @@ inline void launch_mega_moe_2sm_impl(
         << "2-SM cooperative cluster MegaMoE cannot fit any active cluster (smem=" << kSmemBytes << ")";
     max_coop_ctas = static_cast<uint32_t>(max_clusters) * 2u;
     if (max_coop_ctas > (grid_sms & ~1u)) max_coop_ctas = grid_sms & ~1u;
+    if (max_coop_ctas > kMaxClusters2Sm * 2u) max_coop_ctas = kMaxClusters2Sm * 2u;
     if (dev_id >= 0 && static_cast<uint32_t>(dev_id) < kMaxCachedDevices) {
       max_2sm_ctas_cache[dev_id].store(max_coop_ctas, std::memory_order_release);
     }

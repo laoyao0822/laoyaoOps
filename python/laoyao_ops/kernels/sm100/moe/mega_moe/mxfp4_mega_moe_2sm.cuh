@@ -717,7 +717,8 @@ __device__ __forceinline__ bool exec_2sm_warp_tma(
 
   while (true) {
     mbar_wait_parity_cluster(&smem.info_full[iring.stage], iring.phase);
-    const Info2Sm& inf = smem.info[iring.stage];
+    const Info2Sm inf = smem.info[iring.stage];
+    if (cta_rank == 1u) fence_proxy_async_shared();
     const uint32_t n_fc1 = inf.n_fc1;
     const uint32_t n_fc2 = inf.n_fc2;
     if ((n_fc1 | n_fc2) == 0u) {
@@ -1077,7 +1078,8 @@ __device__ __forceinline__ bool exec_2sm_warp_sf(
 
   while (true) {
     mbar_wait_parity_cluster(&smem.info_full[iring.stage], iring.phase);
-    const Info2Sm& inf = smem.info[iring.stage];
+    const Info2Sm inf = smem.info[iring.stage];
+    if (cta_rank == 1u) fence_proxy_async_shared();
     const uint32_t n_fc1 = inf.n_fc1;
     const uint32_t n_fc2 = inf.n_fc2;
     const uint32_t n_tok = n_fc1 | n_fc2;
@@ -1311,12 +1313,14 @@ __device__ __forceinline__ bool exec_2sm_epilogue(
 
   auto release_tmem = [&]() {
     TCGen05::fence_before_thread_sync();
+    __syncwarp();
     if (lane_id == 0u) mbar_arrive_cta0(&smem.tmem_empty[acc_stage], cta_rank);
   };
 
   while (true) {
     mbar_wait_parity_cluster(&smem.info_full[iring.stage], iring.phase);
-    const Info2Sm& inf = smem.info[iring.stage];
+    const Info2Sm inf = smem.info[iring.stage];
+    if (cta_rank == 1u) fence_proxy_async_shared();
     const uint32_t v = inf.v;
     const uint32_t tile = inf.tile;
     const uint32_t n_fc1 = inf.n_fc1;

@@ -1278,6 +1278,7 @@ __device__ __forceinline__ void fast_mqa_epilogue_pass(
     [[maybe_unused]] float kscale = 1.0f;
     if constexpr (!kIsFp4) {
       const uint32_t raw_sc = smem.sSc[st * kTileK + lt];
+      fence_proxy_async_shared();
       __syncwarp();
       if (elect_one()) mbar_arrive_addr(sc_empty_base + st * 8u);
       kscale = decode_fp8_k_scale(raw_sc, p.mx_scale);

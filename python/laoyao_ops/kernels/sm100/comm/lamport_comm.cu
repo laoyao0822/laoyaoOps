@@ -628,7 +628,9 @@ inline uint64_t max_large_chunk_packs(
     uint64_t stage_packs, int64_t world_size, uint32_t large_ctas) {
   const uint64_t cta_cap = ((2ull * stage_packs) / static_cast<uint64_t>(kLargeCtas)) & ~31ull;
   const uint64_t max_cta_packs = (cta_cap / static_cast<uint64_t>(world_size - 1)) & ~31ull;
-  return max_cta_packs * static_cast<uint64_t>(large_ctas);
+  const uint64_t packs = max_cta_packs * static_cast<uint64_t>(large_ctas);
+  constexpr uint64_t kMaxChunkPacks = 0xFFFFFFE0ull;
+  return (packs < kMaxChunkPacks) ? packs : kMaxChunkPacks;
 }
 #endif
 

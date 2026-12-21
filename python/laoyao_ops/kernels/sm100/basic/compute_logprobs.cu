@@ -1165,14 +1165,13 @@ compute_logprobs_split_stage2_kernel(LogprobsParams p) {
   const int32_t row_id = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
 
-  // Prefetch sampled logit BEFORE pdl_wait (overlaps with Stage 1 tail).
+  pdl_wait();
+
   float x_sampled = -INFINITY;
   if (tid == 0) {
     const void* row_ptr = get_row_ptr(p, row_id);
     x_sampled = load_sampled_logit_sanitized(p, row_ptr, row_id);
   }
-
-  pdl_wait();
 
   const int64_t row_slot_base = static_cast<int64_t>(row_id) * p.splits;
 

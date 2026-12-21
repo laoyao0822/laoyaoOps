@@ -678,14 +678,7 @@ __global__ __launch_bounds__(kDynThreads, 4) void attn_res_dynamic_kernel(DynPar
 
 __device__ __forceinline__ void mbarrier_init(uint64_t& bar, int count) {
   uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(addr), "r"(count));
-}
-
-__device__ __forceinline__ void mbarrier_expect_tx(uint64_t& bar, uint32_t bytes) {
-  uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
-               ::"r"(addr), "r"(bytes)
-               : "memory");
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(addr), "r"(count) : "memory");
 }
 
 __device__ __forceinline__ void fence_mbarrier_init() {
@@ -716,6 +709,13 @@ struct FastParams {
 // ===========================================================================
 
 #if LAOYAO_ATTN_RES_MODE == 1
+
+__device__ __forceinline__ void mbarrier_expect_tx(uint64_t& bar, uint32_t bytes) {
+  uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+               ::"r"(addr), "r"(bytes)
+               : "memory");
+}
 
 __device__ __forceinline__ void mbarrier_wait_cluster(uint64_t& bar, int phase) {
   uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
@@ -1210,11 +1210,26 @@ constexpr int kConsumerWarps = 8;
 constexpr int kConsumerGroupThreads = 128;
 constexpr int kFirstUserBar = 8;
 
+__device__ __forceinline__ void mbarrier_expect_tx_cta(uint64_t& bar, uint32_t bytes) {
+  uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;"
+               ::"r"(addr), "r"(bytes)
+               : "memory");
+}
+
 __device__ __forceinline__ void mbarrier_arrive_cta(uint64_t& bar) {
   uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
   asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];"
                ::"r"(addr)
                : "memory");
+}
+
+__device__ __forceinline__ void fence_proxy_async_shared() {
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
+
+__device__ __forceinline__ void tmem_fence_before_sync() {
+  asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
 }
 
 __device__ __forceinline__ void mbarrier_wait_cta(uint64_t& bar, int phase) {
@@ -1549,7 +1564,7 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
             if constexpr (Cfg::OW_IN_SMEM) tx_bytes += kFastH * static_cast<int>(sizeof(bf16_t));
             if constexpr (Cfg::CW_IN_SMEM) tx_bytes += kFastH * static_cast<int>(sizeof(bf16_t));
           }
-          mbarrier_expect_tx(plan.bar_ready[chunk_slot], static_cast<uint32_t>(tx_bytes));
+          mbarrier_expect_tx_cta(plan.bar_ready[chunk_slot], static_cast<uint32_t>(tx_bytes));
 
           if (load_weights) {
             if constexpr (Cfg::OW_IN_SMEM) {
@@ -1785,6 +1800,7 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
         }
 
         // Release SMEM stage immediately so producer TMA overlaps with reductions & Pass B.
+        fence_proxy_async_shared();
         __syncwarp();
         if (lane == 0) mbarrier_arrive_cta(plan.bar_consumed[chunk_slot]);
 
@@ -2127,6 +2143,7 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
         }
       }
     }
+    tmem_fence_before_sync();
   }
 
   __syncthreads();

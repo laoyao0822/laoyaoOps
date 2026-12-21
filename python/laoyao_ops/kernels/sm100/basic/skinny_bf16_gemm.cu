@@ -124,6 +124,11 @@ __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
 }
 
 __device__ __forceinline__ void mbar_expect_tx_cta(uint64_t* bar, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;"
+               :: "r"(to_shared(bar)), "r"(bytes) : "memory");
+}
+
+__device__ __forceinline__ void mbar_expect_tx_local_cluster(uint64_t* bar, uint32_t bytes) {
   asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
                :: "r"(to_shared(bar)), "r"(bytes) : "memory");
 }
@@ -138,7 +143,7 @@ __device__ __forceinline__ bool mbar_try_wait_cta(uint64_t* bar, uint32_t parity
   asm volatile(
       "{\n\t"
       ".reg .pred p;\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], %2;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%1], %2;\n\t"
       "selp.b32 %0, 1, 0, p;\n\t"
       "}"
       : "=r"(done) : "r"(to_shared(bar)), "r"(parity) : "memory");
@@ -150,7 +155,7 @@ __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t parity) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra WAIT_CTA_%=;\n\t"
       "}"
       :: "r"(to_shared(bar)), "r"(parity) : "memory");
@@ -160,9 +165,20 @@ __device__ __forceinline__ void mbar_wait_sleep_cta(uint64_t* bar, uint32_t pari
   asm volatile(
       "{\n\t"
       ".reg .pred p;\n\t"
-      "WAIT_SLEEP_%=:\n\t"
+      "WAIT_SLEEP_CTA_%=:\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
+      "@!p bra WAIT_SLEEP_CTA_%=;\n\t"
+      "}"
+      :: "r"(to_shared(bar)), "r"(parity) : "memory");
+}
+
+__device__ __forceinline__ void mbar_wait_sleep_cluster(uint64_t* bar, uint32_t parity) {
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "WAIT_SLEEP_CL_%=:\n\t"
       "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
-      "@!p bra WAIT_SLEEP_%=;\n\t"
+      "@!p bra WAIT_SLEEP_CL_%=;\n\t"
       "}"
       :: "r"(to_shared(bar)), "r"(parity) : "memory");
 }
@@ -787,6 +803,7 @@ __global__ __launch_bounds__(256, 1) void bf16_warp_splitk_mma_kernel(
       cp_async_mbar_arrive(&full_bar[st]);
     }
   } else {
+    pdl_wait();
     const uint32_t cw = wid - 4u;
     const uint32_t wk_off = cw * kPerWarpK;
 
@@ -1724,7 +1741,7 @@ __global__ __launch_bounds__(192, 1) void bf16_gemm_2cta_256m_kernel(
       const uint32_t full0_base = mapa_rank0(full_mbar);
       auto expect_tx = [&](uint32_t s, uint32_t full0) {
         if (rank == 0u) {
-          mbar_expect_tx_cta(&full_mbar[s], kStageStride);
+          mbar_expect_tx_local_cluster(&full_mbar[s], kStageStride);
         } else {
           mbar_expect_tx_cluster(full0, kStageStride);
         }
@@ -1745,7 +1762,7 @@ __global__ __launch_bounds__(192, 1) void bf16_gemm_2cta_256m_kernel(
       for (; it + kStages <= num_tiles; it += kStages) {
 #pragma unroll
         for (uint32_t s = 0u; s < kStages; ++s) {
-          mbar_wait_sleep_cta(&empty_mbar[s], ep);
+          mbar_wait_sleep_cluster(&empty_mbar[s], ep);
           uint8_t* sa = pipe_base + s * kStageStride;
           const int32_t kc = static_cast<int32_t>((tile_begin + it + s) * kBK);
           const uint32_t full0 = full0_base + s * 8u;
@@ -1756,7 +1773,7 @@ __global__ __launch_bounds__(192, 1) void bf16_gemm_2cta_256m_kernel(
         ep ^= 1u;
       }
       for (uint32_t s = 0u; it < num_tiles; ++it, ++s) {
-        mbar_wait_sleep_cta(&empty_mbar[s], ep);
+        mbar_wait_sleep_cluster(&empty_mbar[s], ep);
         uint8_t* sa = pipe_base + s * kStageStride;
         const int32_t kc = static_cast<int32_t>((tile_begin + it) * kBK);
         const uint32_t full0 = full0_base + s * 8u;
@@ -1770,7 +1787,7 @@ __global__ __launch_bounds__(192, 1) void bf16_gemm_2cta_256m_kernel(
       const uint32_t base_a = make_sw128_desc_lo(to_shared(pipe_base));
       const uint32_t base_b = make_sw128_desc_lo(to_shared(pipe_base) + kABytes);
       auto do_stage = [&](uint32_t s, uint32_t fp, bool first_iter) {
-        mbar_wait_sleep_cta(&full_mbar[s], fp);
+        mbar_wait_sleep_cluster(&full_mbar[s], fp);
         const uint32_t da_lo = base_a + s * (kStageStride >> 4);
         const uint32_t db_lo = base_b + s * (kStageStride >> 4);
 #pragma unroll
@@ -1801,7 +1818,7 @@ __global__ __launch_bounds__(192, 1) void bf16_gemm_2cta_256m_kernel(
       tc_commit_2cta(mma_done_mbar);
     }
   } else {
-    mbar_wait_sleep_cta(mma_done_mbar, 0u);
+    mbar_wait_sleep_cluster(mma_done_mbar, 0u);
     tc_fence_after();
     float* s_epi = reinterpret_cast<float*>(pipe_base);
 #pragma unroll

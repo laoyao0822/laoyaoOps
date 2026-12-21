@@ -447,6 +447,12 @@ __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t by
                : "memory");
 }
 
+__device__ __forceinline__ void mbar_arrive_expect_tx_cta(uint64_t* bar, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
+               ::"r"(to_shared(bar)), "r"(bytes)
+               : "memory");
+}
+
 __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t parity) {
   asm volatile(
       "{\n\t"
@@ -2824,7 +2830,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           const uint32_t wave2_bytes =
               (live ? (conv_all_bytes + kNumActTensors * qlen * (kHeadDim * 2u)) : 0u) +
               (do_fold ? (n_pend * (kHeadDim * 4u + 2u * kHeadDim * 2u)) : 0u);
-          mbar_arrive_expect_tx(&smem.act_full, wave2_bytes);
+          mbar_arrive_expect_tx_cta(&smem.act_full, wave2_bytes);
           if (live) {
             const __nv_bfloat16* src_slot =
                 static_cast<const __nv_bfloat16*>(p.conv_state) + int64_t(slot) * p.conv_stride_slot;
@@ -2880,7 +2886,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
               (live ? (kNumActTensors * qlen * (kHeadDim * 2u)) : 0u) +
               (do_fold ? (n_pend * (kHeadDim * 4u + 2u * kHeadDim * 2u)) : 0u) +
               (need_head_w ? kHeadWeightBytes : 0u);
-          mbar_arrive_expect_tx(&smem.act_full, act_w_bytes);
+          mbar_arrive_expect_tx_cta(&smem.act_full, act_w_bytes);
           if (live) {
             issue_act_loads(head, bos, qlen);
             if (do_fold) {
@@ -5469,7 +5475,7 @@ __global__ void __launch_bounds__(512, 1) kda_verify_fp32_ws_kernel(const Verify
       smem.page_live[j_idx & 1u] = live_p ? 1 : 0;
       if (live_p) {
         constexpr uint32_t kPageBytes = kHeadDim * kHeadDim * sizeof(float);
-        mbar_arrive_expect_tx(&smem.state_full, kPageBytes);
+        mbar_arrive_expect_tx_cta(&smem.state_full, kPageBytes);
         const float* src =
             static_cast<const float*>(p.ssm_state) + int64_t(slot) * p.ssm_stride_slot + int64_t(head) * p.ssm_stride_head;
 #pragma unroll
@@ -5478,7 +5484,7 @@ __global__ void __launch_bounds__(512, 1) kda_verify_fp32_ws_kernel(const Verify
               &smem.page[i * 32u * kHeadDim], src + size_t(i * 32u) * kHeadDim, 16384u, &smem.state_full);
         }
       } else {
-        mbar_arrive_expect_tx(&smem.state_full, 0u);
+        mbar_arrive_expect_tx_cta(&smem.state_full, 0u);
       }
       if (j_idx + 1u < count) {
         uint32_t n_head, n_req;

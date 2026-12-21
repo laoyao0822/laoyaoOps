@@ -13,7 +13,7 @@ import torch
 
 from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
-from laoyao_ops._core.workspace import get_dummy_tensor, get_workspace
+from laoyao_ops._core.workspace import _is_capturing_on, get_dummy_tensor, get_workspace
 from laoyao_ops.kernels.sm100.moe.router_gemm_topk import (
     moe_router_gemm_topk_counter_bytes,
     moe_router_gemm_topk_workspace_bytes,
@@ -30,9 +30,6 @@ _SM_COUNT_CACHE: dict[int, int] = {}
 _get_raw_stream = getattr(
     torch._C, "_cuda_getCurrentRawStream", lambda idx: torch.cuda.current_stream(idx).cuda_stream
 )
-_is_capturing = getattr(
-    torch._C, "_cuda_isCurrentStreamCapturing", torch.cuda.is_current_stream_capturing
-)
 # Per-device pre-zeroed counter slab for CUDA Graph capture so captured graphs get disjoint
 # self-resetting counters without inserting a `cudaMemsetAsync` node into the graph.
 _GRAPH_COUNTER_SLAB_BYTES = 512 * 1024
@@ -46,11 +43,13 @@ def _alloc_counters(dev: torch.device, counter_bytes: int) -> torch.Tensor:
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     aligned = max(256, (counter_bytes + 255) & ~255)
     cur_stream = _get_raw_stream(dev_idx)
-    if _is_capturing():
+    if _is_capturing_on(dev_idx):
         entry = _GRAPH_COUNTER_SLABS.get(dev_idx)
         if entry is not None:
-            buf, off, _, alloc_stream, is_ready = entry
-            if off + aligned <= buf.numel() and (is_ready or cur_stream == alloc_stream):
+            if not entry[4] and entry[2].query():
+                entry[4] = True
+            buf, off = entry[0], entry[1]
+            if off + aligned <= buf.numel() and entry[4]:
                 entry[1] = off + aligned
                 return buf[off : off + counter_bytes]
         return get_workspace("moe_router_gemm_topk_counters", counter_bytes, dev, zero_init=True)

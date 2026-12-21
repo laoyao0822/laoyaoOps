@@ -914,17 +914,13 @@ __global__ __launch_bounds__(256) void mxfp8_splitk_reduce_kernel(Mxfp8GemmParam
   const uint64_t stride = uint64_t(gridDim.x) * uint64_t(blockDim.x);
   const uint64_t idx0 = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  uint4 ru0{};
-  if (vec8_ok && p.residual != nullptr && idx0 < total_v8) {
-    ru0 = reinterpret_cast<const uint4*>(p.residual)[idx0];
-  }
   pdl_wait();
 
   if (vec8_ok) {
     for (uint64_t idx = idx0; idx < total_v8; idx += stride) {
       uint4 ru{};
       if (p.residual != nullptr) {
-        ru = (idx == idx0) ? ru0 : reinterpret_cast<const uint4*>(p.residual)[idx];
+        ru = reinterpret_cast<const uint4*>(p.residual)[idx];
       }
       const float* ws_base = p.workspace + (idx << 3);
       float acc[8];
@@ -976,7 +972,8 @@ __global__ __launch_bounds__(256) void mxfp8_splitk_reduce_kernel(Mxfp8GemmParam
       }
     }
   }
-  pdl_launch_dependents();
+  __syncthreads();
+  if (threadIdx.x == 0u) pdl_launch_dependents();
 }
 
 // ---------------------------------------------------------------------------

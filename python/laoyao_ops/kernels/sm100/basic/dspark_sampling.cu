@@ -2836,6 +2836,24 @@ dspark_rej_logits_stage3b_kernel(LogitsRejectParams p) {
   pdl_launch_dependents();
 }
 
+inline void ensure_mask_bf16_hot_smem(int dev_id) {
+  if constexpr (sizeof(MaskSmemBf16Hot) > 49152u) {
+    static std::atomic<uint64_t> configured_mask{0ull};
+    const uint64_t bit = (dev_id >= 0 && dev_id < 64) ? (1ull << dev_id) : 0ull;
+    if (bit == 0ull || (configured_mask.load(std::memory_order_acquire) & bit) == 0ull) {
+      TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
+          dspark_rej_logits_mask_bf16_hot_kernel<false>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(sizeof(MaskSmemBf16Hot))));
+      TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
+          dspark_rej_logits_mask_bf16_hot_kernel<true>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(sizeof(MaskSmemBf16Hot))));
+      if (bit != 0ull) configured_mask.fetch_or(bit, std::memory_order_release);
+    }
+  }
+}
+
 template <bool kTargetBf16, bool kDraftBf16>
 inline void launch_logits_rejection(
     const LogitsRejectParams& params, int dev_id, cudaStream_t stream, cudaLaunchAttribute* pdl_attr) {
@@ -2846,23 +2864,7 @@ inline void launch_logits_rejection(
   static_assert(sizeof(MaskSmemBf16Cold) <= 45056u, "MaskSmemBf16Cold must fit in 48 KiB SMEM");
   static_assert(sizeof(MaskSmemFp32) <= 45056u, "MaskSmemFp32 must fit in 48 KiB SMEM");
 
-  if constexpr (kTargetBf16 && sizeof(MaskSmemBf16Hot) > 49152u) {
-    if (use_mask) {
-      static std::atomic<uint64_t> configured_mask{0ull};
-      const uint64_t bit = (dev_id >= 0 && dev_id < 64) ? (1ull << dev_id) : 0ull;
-      if (bit == 0ull || (configured_mask.load(std::memory_order_acquire) & bit) == 0ull) {
-        TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
-            dspark_rej_logits_mask_bf16_hot_kernel<false>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(sizeof(MaskSmemBf16Hot))));
-        TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
-            dspark_rej_logits_mask_bf16_hot_kernel<true>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(sizeof(MaskSmemBf16Hot))));
-        if (bit != 0ull) configured_mask.fetch_or(bit, std::memory_order_release);
-      }
-    }
-  }
+  ensure_mask_bf16_hot_smem(dev_id);
 
   const uint32_t B = static_cast<uint32_t>(params.B);
   const uint32_t K = static_cast<uint32_t>(params.K_max);

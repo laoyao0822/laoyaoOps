@@ -637,15 +637,17 @@ class Mxfp4GroupedGemmPrefillSm100:
 
                 tile_idx = tile_idx + grid_size
 
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_launch_dependents()
-            if warp_idx == Int32(0):
-                with cute.arch.elect_one():
-                    tma_store_pipeline.producer_tail()
-
             tmem.relinquish_alloc_permit()
             epi_barrier.arrive_and_wait()
             tmem.free(epi_tmem_base)
+
+            if cutlass.const_expr(self.use_pdl):
+                if warp_idx == Int32(0):
+                    with cute.arch.elect_one():
+                        cute.arch.griddepcontrol_launch_dependents()
+            if warp_idx == Int32(0):
+                with cute.arch.elect_one():
+                    tma_store_pipeline.producer_tail()
 
     @cute.jit
     def __call__(
@@ -1308,15 +1310,17 @@ class Mxfp4GroupedGemmPrefillSwap2CtaSm100:
 
                 tile_idx = tile_idx + num_clusters
 
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_launch_dependents()
-            if warp_idx == Int32(0):
-                with cute.arch.elect_one():
-                    tma_store_pipeline.producer_tail()
-
             tmem.relinquish_alloc_permit()
             epi_barrier.arrive_and_wait()
             tmem.free(epi_tmem_base)
+
+            if cutlass.const_expr(self.use_pdl):
+                if warp_idx == Int32(0):
+                    with cute.arch.elect_one():
+                        cute.arch.griddepcontrol_launch_dependents()
+            if warp_idx == Int32(0):
+                with cute.arch.elect_one():
+                    tma_store_pipeline.producer_tail()
 
     @cute.jit
     def __call__(

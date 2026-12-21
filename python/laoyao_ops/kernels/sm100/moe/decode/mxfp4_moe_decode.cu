@@ -825,7 +825,6 @@ template <uint32_t kBlockN>
 __global__ void __launch_bounds__(kRouteThreads, 1) route_kernel_fast(const RouteParams p) {
   const uint32_t tid = threadIdx.x;
   if (blockIdx.x == 1) {
-    pdl_trigger_secondary();
     pdl_wait_primary();
     // Zero fc1_done, claim1, claim2, split1_done, split2_done via vectorized 16B stores (CTA 0 writes num_v).
     const uint32_t n_zero = p.zero_words;
@@ -837,6 +836,8 @@ __global__ void __launch_bounds__(kRouteThreads, 1) route_kernel_fast(const Rout
     for (uint32_t i = (n_vec << 2) + tid; i < n_zero; i += kRouteThreads) {
       p.counters[i] = 0u;
     }
+    __syncthreads();
+    if (tid == 0u) pdl_trigger_secondary();
     return;
   }
 
@@ -847,7 +848,6 @@ __global__ void __launch_bounds__(kRouteThreads, 1) route_kernel_fast(const Rout
   __shared__ uint64_t s_scan[32];
   __shared__ uint32_t s_total_rows;
 
-  pdl_trigger_secondary();
   const uint32_t E = p.num_local_experts;
   const uint32_t lane_id = tid & 31u;
   const uint32_t warp_id = tid >> 5;
@@ -1021,6 +1021,8 @@ __global__ void __launch_bounds__(kRouteThreads, 1) route_kernel_fast(const Rout
       p.out_token_map[slot] = mapped;
     }
   }
+  __syncthreads();
+  if (tid == 0u) pdl_trigger_secondary();
 }
 
 // General routing kernel for arbitrary E_local > 1024 using workspace scratch.
@@ -1028,7 +1030,6 @@ template <uint32_t kBlockN>
 __global__ void __launch_bounds__(kRouteThreads, 1) route_kernel_large_e(const RouteParams p) {
   const uint32_t tid = threadIdx.x;
   if (blockIdx.x == 1) {
-    pdl_trigger_secondary();
     pdl_wait_primary();
     const uint32_t n_zero = p.zero_words;
     const uint32_t n_vec = n_zero >> 2;
@@ -1039,11 +1040,12 @@ __global__ void __launch_bounds__(kRouteThreads, 1) route_kernel_large_e(const R
     for (uint32_t i = (n_vec << 2) + tid; i < n_zero; i += kRouteThreads) {
       p.counters[i] = 0u;
     }
+    __syncthreads();
+    if (tid == 0u) pdl_trigger_secondary();
     return;
   }
 
   __shared__ uint64_t s_scan[32];
-  pdl_trigger_secondary();
   pdl_wait_primary();
 
   const uint32_t E = p.num_local_experts;
@@ -1118,6 +1120,8 @@ __global__ void __launch_bounds__(kRouteThreads, 1) route_kernel_large_e(const R
     }
     p.out_token_map[slot] = mapped;
   }
+  __syncthreads();
+  if (tid == 0u) pdl_trigger_secondary();
 }
 
 // Fast 3-stage P=16 partitioned zero-global-atomic router for E_local <= 1024 and total_slots > 4096.
@@ -1478,12 +1482,8 @@ __global__ void __launch_bounds__(kNumThreads, 1) moe_kernel(
   constexpr uint32_t kTmemCols = (kTmemNeed <= 128u) ? 128u : ((kTmemNeed <= 256u) ? 256u : 512u);
   static_assert(kTmemNeed <= 512u, "TMEM requirement exceeds Blackwell 512-column limit");
 
-  // Prologue runs ahead of PDL wait (touches nothing from route_kernel).
-  if (warp_id == WARP_SF) {
-    TCGen05::alloc(&smem.tmem_base, kTmemCols);
-    TCGen05::relinquish_alloc_permit();
-    TCGen05::fence_before_thread_sync();
-  } else if (warp_id == WARP_MMA && lane_id == 0u) {
+  // Prologue runs ahead of PDL wait (touches nothing from route_kernel); TMEM alloc runs after PDL wait.
+  if (warp_id == WARP_MMA && lane_id == 0u) {
     for (uint32_t s = 0; s < kStages; ++s) {
       mbar_init(&smem.full[s], 2u);   // WARP_TMA + WARP_SF
       mbar_init(&smem.empty[s], 1u);  // WARP_MMA tcgen05::commit
@@ -1505,6 +1505,11 @@ __global__ void __launch_bounds__(kNumThreads, 1) moe_kernel(
   }
 
   pdl_wait_primary();
+  if (warp_id == WARP_SF) {
+    TCGen05::alloc(&smem.tmem_base, kTmemCols);
+    TCGen05::relinquish_alloc_permit();
+    TCGen05::fence_before_thread_sync();
+  }
   __syncthreads();
   TCGen05::fence_after_thread_sync();
 
@@ -2915,11 +2920,11 @@ __global__ void __launch_bounds__(kNumThreads, 1) moe_kernel(
     }
   }
 
-  pdl_trigger_secondary();
   __syncthreads();
   if (warp_id == WARP_SF) {
     TCGen05::fence_after_thread_sync();
     TCGen05::dealloc(tmem_base, kTmemCols);
+    if (lane_id == 0u) pdl_trigger_secondary();
   }
 #else
   (void)tmap_w13;

@@ -139,7 +139,7 @@ __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
 }
 
 __device__ __forceinline__ void mbar_expect_tx_cta(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;"
                :: "r"(to_shared(bar)), "r"(bytes) : "memory");
 }
 
@@ -153,14 +153,29 @@ __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t parity) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra WAIT_CTA_%=;\n\t"
+      "}"
+      :: "r"(to_shared(bar)), "r"(parity) : "memory");
+}
+
+__device__ __forceinline__ void mbar_wait_cluster(uint64_t* bar, uint32_t parity) {
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "WAIT_CL_%=:\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "@!p bra WAIT_CL_%=;\n\t"
       "}"
       :: "r"(to_shared(bar)), "r"(parity) : "memory");
 }
 
 __device__ __forceinline__ void fence_barrier_init() {
   asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+}
+
+__device__ __forceinline__ void fence_proxy_async_shared() {
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
 
 __device__ __forceinline__ void bar_sync_epilogue() {
@@ -915,6 +930,7 @@ void router_fp32_bf16x3_1cta_kernel(
       for (uint32_t c = 0u; c < 8u; ++c) {
         fv[c] = *reinterpret_cast<const float4*>(s_w_half + ((c ^ row_xor) * 16u));
       }
+      fence_proxy_async_shared();
       __syncwarp();
       if (lane == 0u) mbar_arrive_cta(&sw_empty_mbar[tma_s]);
 
@@ -1045,6 +1061,7 @@ void router_fp32_bf16x3_1cta_kernel(
         }
       }
     }
+    tc_fence_before();
   }
 
   __syncthreads();
@@ -1192,6 +1209,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_1cta_w_kernel(
     }
     emit_w_as_m_1cta_epilogue<kBM_W, kBN_X, (kTerms == 2u), kSplitK>(
         tmem_base, m_base, n_base, sk, num_tiles, p);
+    tc_fence_before();
   }
 
   __syncthreads();
@@ -1301,7 +1319,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_w_kernel(
       const int32_t w_row = static_cast<int32_t>(n_base_cta);
       const int32_t x_row = static_cast<int32_t>(m_base_pair + rank * kCtaX);
       for (uint32_t iter = 0u; iter < num_tiles; ++iter) {
-        if (iter >= kStages) mbar_wait_cta(&empty_mbar[s], empty_p);
+        if (iter >= kStages) mbar_wait_cluster(&empty_mbar[s], empty_p);
         uint8_t* st = pipe_base + s * kStageStride;
         const int32_t k_coord = static_cast<int32_t>((tile_begin + iter) * kBK);
         const uint32_t full0 = mapa_rank0(&full_mbar[s]);
@@ -1319,7 +1337,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_w_kernel(
       uint32_t s = 0u;
       uint32_t full_p = 0u;
       for (uint32_t iter = 0u; iter < num_tiles; ++iter) {
-        mbar_wait_cta(&full_mbar[s], full_p);
+        mbar_wait_cluster(&full_mbar[s], full_p);
         const uint32_t s_whi = to_shared(pipe_base + s * kStageStride);
         const uint32_t s_wlo = s_whi + kWBytes;
         const uint32_t s_x = s_whi + kTerms * kWBytes;
@@ -1340,7 +1358,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_w_kernel(
     }
   } else {
     if (num_tiles > 0u) {
-      mbar_wait_cta(mma_done_mbar, 0u);
+      mbar_wait_cluster(mma_done_mbar, 0u);
       tc_fence_after();
     }
     const uint32_t w_group = wid & 1u;   // 0: rows 0..31, 1: rows 32..63
@@ -1384,6 +1402,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_w_kernel(
         }
       }
     }
+    tc_fence_before();
   }
 
   cluster_sync();
@@ -1489,7 +1508,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_256m_kernel(
       const int32_t x_row = static_cast<int32_t>(m_base);
       const int32_t w_row = static_cast<int32_t>(n_base + rank * kCtaW);
       for (uint32_t iter = 0u; iter < num_tiles; ++iter) {
-        if (iter >= kStages) mbar_wait_cta(&empty_mbar[s], empty_p);
+        if (iter >= kStages) mbar_wait_cluster(&empty_mbar[s], empty_p);
         uint8_t* st = pipe_base + s * kStageStride;
         const int32_t k_coord = static_cast<int32_t>((tile_begin + iter) * kBK);
         const uint32_t full0 = mapa_rank0(&full_mbar[s]);
@@ -1507,7 +1526,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_256m_kernel(
       uint32_t s = 0u;
       uint32_t full_p = 0u;
       for (uint32_t iter = 0u; iter < num_tiles; ++iter) {
-        mbar_wait_cta(&full_mbar[s], full_p);
+        mbar_wait_cluster(&full_mbar[s], full_p);
         const uint32_t s_x = to_shared(pipe_base + s * kStageStride);
         const uint32_t s_whi = s_x + kXBytes;
         const uint32_t s_wlo = s_whi + kWBytes;
@@ -1528,11 +1547,12 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_256m_kernel(
     }
   } else {
     if (num_tiles > 0u) {
-      mbar_wait_cta(mma_done_mbar, 0u);
+      mbar_wait_cluster(mma_done_mbar, 0u);
       tc_fence_after();
     }
     emit_x_as_m_epilogue<kTerms, kBN_W, kSplitK>(
         reinterpret_cast<float*>(pipe_base), tmem_base, m_base, n_base, sk, num_tiles, p);
+    tc_fence_before();
   }
 
   cluster_sync();

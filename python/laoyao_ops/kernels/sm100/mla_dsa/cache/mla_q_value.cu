@@ -636,6 +636,10 @@ __device__ __forceinline__ void tmem_dealloc_1cta(uint32_t addr) {
                :: "r"(addr), "n"(kCols) : "memory");
 }
 
+__device__ __forceinline__ void tc_fence_before() {
+  asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+}
+
 __device__ __forceinline__ void tc_fence_after() {
   asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
 }
@@ -1301,6 +1305,7 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_64v_kernel(
         for (uint32_t i = 0u; i < 32u; ++i) s_epi[(32u + i) * kEpiStride + v_local] = r1[i];
       }
     }
+    tc_fence_before();
     bar_sync_epilogue();
 
     if constexpr (kSplitK) {
@@ -1717,6 +1722,7 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
         *reinterpret_cast<uint4*>(my_row + 96u + g * 8u) = pack_8f32_to_bf16_u4(&r3[g * 8u]);
       }
     }
+    tc_fence_before();
     bar_sync_epilogue();
 
     const __nv_bfloat16* gate_h =
@@ -1894,6 +1900,7 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
         }
       }
     }
+    tc_fence_before();
 
     bool fast_swiz4 = false;
     if constexpr (kBV == 128u) {

@@ -311,6 +311,10 @@ __device__ __forceinline__ void fence_barrier_init() {
   asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 }
 
+__device__ __forceinline__ void fence_proxy_async_shared() {
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
+
 __device__ __forceinline__ void bar_sync_128() {
   asm volatile("bar.sync 1, 128;" ::: "memory");
 }
@@ -2291,7 +2295,10 @@ void router_bf16_1cta_w_kernel(
       uint32_t s = 0u, full_p = 0u, tile_idx = 0u;
 
       for (uint32_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += num_workers, ++tile_idx) {
-        if (tile_idx > 0u) mbar_wait_cta(tmem_free_mbar, (tile_idx - 1u) & 1u);
+        if (tile_idx > 0u) {
+          mbar_wait_cta(tmem_free_mbar, (tile_idx - 1u) & 1u);
+          tc_fence_after();
+        }
         const uint32_t m_tile = tile_id / tiles_per_m;
         const uint32_t rem = tile_id - m_tile * tiles_per_m;
         const uint32_t sk = rem / p.num_n_tiles;
@@ -2391,6 +2398,7 @@ void router_bf16_1cta_w_kernel(
 
       route_and_exit_cas<kRouteWarpsTc, false>(p, epi, pipe_base, route_wid);
       if (tile_id + num_workers < total_tiles) {
+        fence_proxy_async_shared();
         bar_sync_384();
         if (tid == 0u) mbar_arrive_cta(pipe_free_mbar);
       }
@@ -2539,7 +2547,10 @@ void router_bf16_2cta_w_kernel(
       uint32_t s = 0u, full_p = 0u, tile_idx = 0u;
 
       for (uint32_t ptid = cluster_id; ptid < total_pair_tiles; ptid += num_clusters, ++tile_idx) {
-        if (tile_idx > 0u) mbar_wait_cluster(tmem_free_mbar, (tile_idx - 1u) & 1u);
+        if (tile_idx > 0u) {
+          mbar_wait_cluster(tmem_free_mbar, (tile_idx - 1u) & 1u);
+          tc_fence_after();
+        }
         const uint32_t m_tile = ptid / pairs_per_m;
         const uint32_t rem = ptid - m_tile * pairs_per_m;
         const uint32_t sk = rem / num_n_pairs;
@@ -2671,6 +2682,7 @@ void router_bf16_2cta_w_kernel(
 
       route_and_exit_cas<kRouteWarpsTc, false>(p, epi, pipe_base, route_wid);
       if (ptid + num_clusters < total_pair_tiles) {
+        fence_proxy_async_shared();
         bar_sync_384();
         if (tid == 0u) mbar_arrive_cta(pipe_free_mbar);
       }
@@ -2909,6 +2921,7 @@ void router_fp32_bf16x3_1cta_kernel(
         for (uint32_t c = 0u; c < 8u; ++c) {
           fv[c] = *reinterpret_cast<const float4*>(s_w_half + ((c ^ row_xor) * 16u));
         }
+        fence_proxy_async_shared();
         __syncwarp();
         if (lane == 0u) mbar_arrive_cta(&sw_empty_mbar[tma_s]);
 
@@ -2944,7 +2957,10 @@ void router_fp32_bf16x3_1cta_kernel(
       // Join Warps 0..3 as routing warps `4..11` once `epi_start_mbar` fires!
       mbar_wait_cta(epi_start_mbar, tile_idx & 1u);
       route_and_exit_cas<kRouteWarpsTc, false>(p, epi, pipe_base, wid);
-      if (tile_id + num_workers < total_tiles) bar_sync_384();
+      if (tile_id + num_workers < total_tiles) {
+        fence_proxy_async_shared();
+        bar_sync_384();
+      }
     }
   } else {
     if constexpr (kRegRealloc) warpgroup_reg_alloc<232u>();
@@ -3113,6 +3129,7 @@ void router_fp32_bf16x3_1cta_kernel(
 
       route_and_exit_cas<kRouteWarpsTc, false>(p, epi, pipe_base, wid);
       if (tile_id + num_workers < total_tiles) {
+        fence_proxy_async_shared();
         bar_sync_384();
         if (tid == 0u) mbar_arrive_cta(pipe_free_mbar);
       }

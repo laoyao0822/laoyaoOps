@@ -792,12 +792,8 @@ __global__ void __launch_bounds__(512, 1) dsa_mqa_prefill_h32_d128_kernel(
   const uint32_t warp_id = __shfl_sync(0xFFFFFFFFu, tid >> 5, 0);
   const uint32_t lane_id = get_lane_id();
 
-  // Prologue: TMEM alloc + barrier init + tensormap prefetch
-  if (warp_id == 14u) {
-    TCGen05::alloc(&smem.tmem_base, kTmemCols);
-    TCGen05::relinquish_alloc_permit();
-    TCGen05::fence_before_thread_sync();
-  } else if (warp_id == 13u && lane_id == 0u) {
+  // Prologue: barrier init + tensormap prefetch before PDL wait; TMEM alloc after PDL wait.
+  if (warp_id == 13u && lane_id == 0u) {
 #pragma unroll
     for (uint32_t s = 0u; s < kQStages; ++s) {
       mbar_init(&smem.q_full[s], 2u);    // 1 TMA Q expect_tx + 1 Warp 12 weights/q_sf arrive
@@ -821,6 +817,11 @@ __global__ void __launch_bounds__(512, 1) dsa_mqa_prefill_h32_d128_kernel(
   }
 
   pdl_wait_primary();
+  if (warp_id == 14u) {
+    TCGen05::alloc(&smem.tmem_base, kTmemCols);
+    TCGen05::relinquish_alloc_permit();
+    TCGen05::fence_before_thread_sync();
+  }
   __syncthreads();
   TCGen05::fence_after_thread_sync();
   const uint32_t tmem_base = smem.tmem_base;
@@ -1175,11 +1176,7 @@ __global__ void __launch_bounds__(192, 1) dsa_mqa_prefill_general_kernel(
   const uint32_t warp_id = __shfl_sync(0xFFFFFFFFu, tid >> 5, 0);
   const uint32_t lane_id = get_lane_id();
 
-  if (warp_id == 5u) {
-    TCGen05::alloc(&smem.tmem_base, kTmemCols);
-    TCGen05::relinquish_alloc_permit();
-    TCGen05::fence_before_thread_sync();
-  } else if (warp_id == 4u && lane_id == 0u) {
+  if (warp_id == 4u && lane_id == 0u) {
 #pragma unroll
     for (uint32_t s = 0u; s < kStages; ++s) {
       mbar_init(&smem.stage_full[s], 1u);
@@ -1197,6 +1194,11 @@ __global__ void __launch_bounds__(192, 1) dsa_mqa_prefill_general_kernel(
   }
 
   pdl_wait_primary();
+  if (warp_id == 5u) {
+    TCGen05::alloc(&smem.tmem_base, kTmemCols);
+    TCGen05::relinquish_alloc_permit();
+    TCGen05::fence_before_thread_sync();
+  }
   __syncthreads();
   TCGen05::fence_after_thread_sync();
   const uint32_t tmem_base = smem.tmem_base;

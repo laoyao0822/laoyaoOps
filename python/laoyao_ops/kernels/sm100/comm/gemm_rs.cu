@@ -279,6 +279,10 @@ __device__ __forceinline__ void fence_barrier_init() {
   asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 }
 
+__device__ __forceinline__ void fence_proxy_async_shared() {
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
+
 __device__ __forceinline__ void bar_sync_epilogue() {
   asm volatile("bar.sync 1, 128;" ::: "memory");
 }
@@ -1094,10 +1098,10 @@ __global__ __launch_bounds__(kSmallThreads, 2) void gemm_rs_direct_small64n_kern
       const uint32_t base_b = make_sw128_desc_lo(to_shared(pipe_base));
       const uint32_t base_a = make_sw128_desc_lo(to_shared(pipe_base) + kBBytes);
       for (uint32_t bid_n = blockIdx.x; bid_n < grid_n; bid_n += gridDim.x, ++tile_iter) {
-        tc_fence_after();
 #pragma unroll 1
         for (uint32_t kt = 0u; kt < num_k_tiles; ++kt) {
           mbar_wait_sleep_cta(&full_mbar[st], ph);
+          if (kt == 0u) tc_fence_after();
           const uint32_t db_lo = base_b + st * (kStageStride >> 4);
           const uint32_t da_lo = base_a + st * (kStageStride >> 4);
 #pragma unroll
@@ -1255,6 +1259,7 @@ __global__ __launch_bounds__(kSmallThreads, 2) void gemm_rs_direct_small64n_kern
       if (!is_last_tile) {
         bar_sync_epilogue();
         if (tid == 0u) {
+          fence_proxy_async_shared();
           mbar_arrive_cta(epi_done_mbar);
         }
       }

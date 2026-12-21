@@ -153,7 +153,7 @@ def mxfp8_gemm_reduce_scatter(
     min_row_slice = ((n * 2 + 255) // 256) * 256
     min_req_bytes = (
         world_size * n * 2
-        if (comm_buf.mc_base != 0 and stage_even)
+        if (comm_buf.mc_base != 0 and stage_even and (world_size >= 6 or num_stages == 2))
         else (world_size - 1) * min_row_slice
     )
     if p > 0 and 2 * comm_buf.stage_bytes < min_req_bytes:
