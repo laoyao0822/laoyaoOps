@@ -1458,6 +1458,112 @@ def test_general_exact_ge_and_evicted_mla_remap_regression(dev: torch.device) ->
     print("  OK")
 
 
+def test_long_context_cluster_uncached(dev: torch.device) -> None:
+    """Verify long-context cluster uncached paths (Cluster2 >163K, Cluster4 >327K, Cluster8 >655K),
+    adversarial !cached radix recovery (constant plateau / all-zero / NaN), and CUDA Graph replay."""
+    print("[13/13] Long-context cluster uncached (Cluster2/4/8, adversarial recovery, CUDA Graph 512K)...")
+    torch.manual_seed(9005)
+
+    # 1. Mixed cached + uncached cluster boundary cases across MXFP4 & FP8
+    long_cases = [
+        # (fmt, B, Q, s_list, label)
+        (KVCacheFormat.MXFP4, 4, 8, [200_000, 327_680, 327_681, 450_000], "cluster4_mxfp4_boundary"),
+        (KVCacheFormat.FP8_E4M3, 4, 8, [327_680, 400_000, 450_003, 524_288], "cluster4_fp8_512k"),
+        (KVCacheFormat.MXFP4, 2, 8, [655_360, 700_007], "cluster8_mxfp4_700k"),
+        (KVCacheFormat.MXFP4, 8, 8, [163_840, 200_005, 163_841, 220_000, 100_000, 250_000, 2048, 180_000], "cluster2_mxfp4_250k"),
+    ]
+    for fmt, b, q_dim, s_list, label in long_cases:
+        kv, bt, ctx = _make_kv_cache_and_table(s_list, fmt=fmt, shared_pool_blocks=512, dev=dev)
+        mla_bt = _make_mla_block_table(b, int(bt.size(1)), dev)
+        q_bf = _make_bf16_q(b, q_dim, 32, dev)
+        w = torch.randn((b, q_dim, 32), dtype=torch.float32, device=dev) * 0.5
+        _run_case(
+            q_bf, kv, w, ctx, bt, label,
+            weight_scale=128.0**-0.5, kv_format=fmt, mla_block_table=mla_bt,
+        )
+
+    # 2. Adversarial Cluster4 !cached (L=400,000): constant plateau + all-zero + NaN row + recency spike
+    #    Forces Cluster-TP overflow/underflow into vectorized Exact Radix Recovery + deterministic ties!
+    b, q_dim, s_adv = 4, 8, 400_000
+    n_pages = (s_adv + 63) // 64
+    for fmt in (KVCacheFormat.MXFP4, KVCacheFormat.FP8_E4M3):
+        is_fp4 = fmt == KVCacheFormat.MXFP4
+        entry_bytes = 68 if is_fp4 else 132
+        pool = torch.zeros((4, 64, entry_bytes), dtype=torch.uint8, device=dev)
+        if is_fp4:
+            pool[1, :, :64].fill_(0x22)
+            pool[1, :, 64:].fill_(127)
+            pool[2, :, :64].fill_(0x77)
+            pool[2, :, 64:].fill_(132)
+            q_t = torch.full((b, q_dim, 32, 64), 0x22, dtype=torch.uint8, device=dev)
+            q_sc = torch.full((b, q_dim, 32), 0x7F7F7F7F, dtype=torch.int32, device=dev)
+        else:
+            one_u8 = torch.ones((1,), dtype=torch.float8_e4m3fn, device=dev).view(torch.uint8).item()
+            hi_u8 = torch.full((1,), 16.0, dtype=torch.float8_e4m3fn, device=dev).view(torch.uint8).item()
+            pool[1, :, :128].fill_(one_u8)
+            pool[1, :, 128:].fill_(127)
+            pool[2, :, :128].fill_(hi_u8)
+            pool[2, :, 128:].fill_(131)
+            q_t = torch.ones((b, q_dim, 32, 128), dtype=torch.float8_e4m3fn, device=dev)
+            q_sc = None
+        bt = torch.ones((b, n_pages), dtype=torch.int32, device=dev)
+        bt[3, -10:] = 2  # recency spike (640 hot keys + 399,360 tied background keys -> exact ties!)
+        ctx = torch.full((b,), s_adv, dtype=torch.int32, device=dev)
+        w = torch.ones((b, q_dim, 32), dtype=torch.float32, device=dev)
+        w[1, :, :] = 0.0            # all-zero plateau
+        w[2, 0, 0] = float("nan")   # NaN row -> tau_key == 0 -> exact recovery
+        _run_case(
+            q_t, pool, w, ctx, bt, f"adv_cluster4_uncached({fmt.value})",
+            q_scales=q_sc, kv_format=fmt,
+        )
+
+    # 3. CUDA Graph capture at bs=4, Q=8, max_k_cap=524,288 replayed across short / cached / uncached!
+    b, q_dim, max_cap = 4, 8, 524_288
+    kv, bt, ctx = _make_kv_cache_and_table([max_cap] * b, fmt=KVCacheFormat.MXFP4, shared_pool_blocks=512, dev=dev)
+    mla_bt = _make_mla_block_table(b, int(bt.size(1)), dev)
+    q_bf = _make_bf16_q(b, q_dim, 32, dev)
+    w = torch.randn((b, q_dim, 32), dtype=torch.float32, device=dev) * 0.5
+    out_i = torch.empty((b * q_dim, 2048), dtype=torch.int32, device=dev)
+    out_v = torch.empty((b * q_dim,), dtype=torch.int32, device=dev)
+
+    dsa_fused_mqa_topk_paged(
+        q_bf, kv, w, ctx, bt,
+        weight_scale=128.0**-0.5, kv_format=KVCacheFormat.MXFP4,
+        mla_block_table=mla_bt, out_indices=out_i, out_valid_counts=out_v,
+    )
+    torch.cuda.synchronize(dev)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        dsa_fused_mqa_topk_paged(
+            q_bf, kv, w, ctx, bt,
+            weight_scale=128.0**-0.5, kv_format=KVCacheFormat.MXFP4,
+            mla_block_table=mla_bt, out_indices=out_i, out_valid_counts=out_v,
+        )
+
+    for step, lens in enumerate([
+        [1024] * b,
+        [200_000] * b,
+        [450_000] * b,
+        [524_288] * b,
+        [1024, 200_000, 327_680, 450_000],
+    ]):
+        ctx.copy_(torch.tensor(lens, dtype=torch.int32, device=dev))
+        out_i.fill_(-777)
+        out_v.fill_(-777)
+        g.replay()
+        torch.cuda.synchronize(dev)
+        ref_i, ref_v = _ref_chain(
+            q_bf, kv, w, ctx, bt,
+            weight_scale=128.0**-0.5, kv_format=KVCacheFormat.MXFP4, mla_block_table=mla_bt,
+        )
+        vl = _compute_valid_lens_1d(ctx, b, q_dim, max_cap, True, None)
+        _assert_exact_match(out_i, out_v, ref_i, ref_v, vl, 2048, f"cudagraph_512k(step={step})", has_mla_bt=True)
+
+    clear_workspaces()
+    print("  OK")
+
+
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA required"
     dev = torch.device("cuda:0")
@@ -1476,6 +1582,7 @@ def main() -> None:
     test_pdl_chained_context_lens_writer(dev)
     test_aux_stream_sm_contention_hang_stress(dev)
     test_general_exact_ge_and_evicted_mla_remap_regression(dev)
+    test_long_context_cluster_uncached(dev)
 
     print("ALL test_dsa_fused_mqa_topk_paged TESTS PASSED!")
 

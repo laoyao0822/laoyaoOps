@@ -73,6 +73,7 @@ constexpr uint32_t kTileDataBytes = kTileK * kRowBytes;              // 8192 (MX
 constexpr uint32_t kMaxChunkReqs = 512u;
 constexpr uint32_t kClusterCacheBytes = 160u * 1024u;
 constexpr uint32_t kClusterCacheCap = kClusterCacheBytes / sizeof(uint16_t); // 81920 BF16 keys
+constexpr uint32_t kClusterTpSlots = 48u;                                    // 512 * 48 = 24576 slots (144 KiB <= 160 KiB union!)
 [[maybe_unused]] constexpr uint32_t kTpSlots = 22u;                          // 512 * 22 = 11264 slots -> 3 CTAs/SM!
 [[maybe_unused]] constexpr uint32_t kTpDirectCacheCap = 16384u;              // L <= 16384 direct SMEM cache (aliased in union!)
 [[maybe_unused]] constexpr uint32_t kMaxFastTopK = 6144u;
@@ -274,7 +275,7 @@ inline Stage2Mode choose_stage2_mode(
   if (chunk_rows <= 64u && max_k_cap >= 8192u && max_k_cap > top_k) {
     if (chunk_rows * 8u <= sm_count && max_k_cap >= 32768u) return kStage2Cluster8;
     if (chunk_rows * 4u <= sm_count && (max_k_cap >= 16384u || chunk_rows <= 16u)) return kStage2Cluster4;
-    if (chunk_rows * 2u <= sm_count && max_k_cap > 8192u && max_k_cap <= 2u * kClusterCacheCap) return kStage2Cluster2;
+    if (chunk_rows * 2u <= sm_count && max_k_cap > 8192u) return kStage2Cluster2;
   }
   return kStage2Tp;
 }
@@ -2402,46 +2403,6 @@ __device__ __forceinline__ void emit_warp_coalesced_i32(
   }
 }
 
-template <uint32_t kThreads, typename PredFn, typename MapFn>
-__device__ __forceinline__ void emit_deterministic_ties_map(
-    uint32_t len,
-    uint32_t index_offset,
-    uint32_t quota,
-    uint32_t* warp_sum,
-    int32_t* out_eq,
-    PredFn pred,
-    MapFn map_fn) {
-  constexpr uint32_t kNumWarps = kThreads / 32u;
-  const uint32_t tid = threadIdx.x;
-  const uint32_t lane = tid & 31u;
-  const uint32_t warp = tid >> 5;
-  uint32_t written = 0u;
-
-  for (uint32_t base = 0u; base < len && written < quota; base += kThreads) {
-    const uint32_t idx = base + tid;
-    const bool hit = (idx < len) && pred(idx);
-    const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
-    if (lane == 0u) warp_sum[warp] = static_cast<uint32_t>(__popc(mask));
-    __syncthreads();
-    if (warp == 0u) {
-      const uint32_t wv = (lane < kNumWarps) ? warp_sum[lane] : 0u;
-      const uint32_t wi = warp_inclusive_sum_u32(wv, lane);
-      if (lane < kNumWarps) warp_sum[lane] = wi;
-    }
-    __syncthreads();
-    const uint32_t chunk_total = warp_sum[kNumWarps - 1u];
-    if (chunk_total > 0u) {
-      const uint32_t before_warp = (warp == 0u) ? 0u : warp_sum[warp - 1u];
-      const uint32_t rank = before_warp + static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
-      if (hit && written + rank < quota) {
-        out_eq[written + rank] = map_fn(index_offset + idx);
-      }
-      written += chunk_total;
-    }
-    __syncthreads();
-  }
-}
-
 // Prefix-sum helper across 512 threads (16 warps): returns thread's exclusive offset + CTA total.
 __device__ __forceinline__ uint32_t cta_exclusive_sum_512(
     uint32_t my_val, uint32_t* warp_sum, uint32_t lane, uint32_t warp, uint32_t& out_total) {
@@ -2456,6 +2417,359 @@ __device__ __forceinline__ uint32_t cta_exclusive_sum_512(
   __syncthreads();
   out_total = warp_sum[15];
   return ((warp > 0u) ? warp_sum[warp - 1u] : 0u) + (w_incl - my_val);
+}
+
+// Vectorized 128-bit (`uint4`, 8 BF16/thread) warp-coalesced emit for 16B-aligned ordered/raw BF16.
+template <bool kIsOrdered, typename PredKeyFn, typename MapFn>
+__device__ __forceinline__ void emit_vec_512(
+    const uint16_t* ptr,
+    uint32_t len,
+    uint32_t index_offset,
+    uint32_t* shared_cnt,
+    int32_t* out_base,
+    PredKeyFn pred_key,
+    MapFn map_fn) {
+  constexpr uint32_t kThreads = 512u;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t n_vec = len >> 3;
+  const uint4* const vptr = reinterpret_cast<const uint4*>(ptr);
+  const uint32_t n_iters = (n_vec + kThreads - 1u) / kThreads;
+
+  auto tst = [&](uint16_t raw) -> uint32_t {
+    const uint32_t k = kIsOrdered
+        ? static_cast<uint32_t>(raw)
+        : static_cast<uint32_t>(bf16_bits_to_ordered(raw));
+    return pred_key(k) ? 1u : 0u;
+  };
+
+  for (uint32_t it = 0u; it < n_iters; ++it) {
+    const uint32_t v = it * kThreads + tid;
+    uint32_t hmask = 0u;
+    if (v < n_vec) {
+      const uint4 w = vptr[v];
+      hmask = (tst(static_cast<uint16_t>(w.x & 0xFFFFu)) << 0) |
+              (tst(static_cast<uint16_t>(w.x >> 16)) << 1) |
+              (tst(static_cast<uint16_t>(w.y & 0xFFFFu)) << 2) |
+              (tst(static_cast<uint16_t>(w.y >> 16)) << 3) |
+              (tst(static_cast<uint16_t>(w.z & 0xFFFFu)) << 4) |
+              (tst(static_cast<uint16_t>(w.z >> 16)) << 5) |
+              (tst(static_cast<uint16_t>(w.w & 0xFFFFu)) << 6) |
+              (tst(static_cast<uint16_t>(w.w >> 16)) << 7);
+    }
+    const uint32_t cnt = static_cast<uint32_t>(__popc(hmask));
+    if (__any_sync(0xFFFFFFFFu, cnt)) {
+      const uint32_t w_incl = warp_inclusive_sum_u32(cnt, lane);
+      const uint32_t w_tot = __shfl_sync(0xFFFFFFFFu, w_incl, 31u);
+      uint32_t base_out = 0u;
+      if (lane == 0u) base_out = atomicAdd(shared_cnt, w_tot);
+      base_out = __shfl_sync(0xFFFFFFFFu, base_out, 0);
+      uint32_t pos = base_out + (w_incl - cnt);
+      const uint32_t idx_base = index_offset + (v << 3);
+      while (hmask) {
+        const uint32_t j = static_cast<uint32_t>(__ffs(static_cast<int>(hmask)) - 1);
+        out_base[pos++] = map_fn(idx_base + j);
+        hmask &= (hmask - 1u);
+      }
+    }
+  }
+
+  const uint32_t tail_base = n_vec << 3;
+  if (tail_base < len) {
+    const uint32_t i = tail_base + tid;
+    bool hit = false;
+    int32_t mapped = 0;
+    if (i < len) {
+      hit = (tst(ptr[i]) != 0u);
+      if (hit) mapped = map_fn(index_offset + i);
+    }
+    emit_warp_coalesced_i32(hit, mapped, shared_cnt, out_base);
+  }
+}
+
+// Vectorized 128-bit (`uint4`, 4096 elems/step) deterministic smallest-index tie emitter.
+// Empty 4096-element chunks execute only 1 `__syncthreads_or` (24x fewer barriers than scalar!).
+template <bool kIsOrdered, typename MapFn>
+__device__ __forceinline__ void emit_deterministic_ties_vec_512(
+    const uint16_t* ptr,
+    uint32_t len,
+    uint32_t index_offset,
+    uint32_t pivot,
+    uint32_t quota,
+    uint32_t* warp_sum,
+    int32_t* out_eq,
+    MapFn map_fn) {
+  constexpr uint32_t kThreads = 512u;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t warp = tid >> 5;
+  const uint32_t n_vec = len >> 3;
+  const uint4* const vptr = reinterpret_cast<const uint4*>(ptr);
+  uint32_t written = 0u;
+
+  auto eq_key = [&](uint16_t raw) -> uint32_t {
+    const uint32_t k = kIsOrdered
+        ? static_cast<uint32_t>(raw)
+        : static_cast<uint32_t>(bf16_bits_to_ordered(raw));
+    return (k == pivot) ? 1u : 0u;
+  };
+
+  for (uint32_t v_base = 0u; v_base < n_vec && written < quota; v_base += kThreads) {
+    const uint32_t v = v_base + tid;
+    uint32_t hmask = 0u;
+    if (v < n_vec) {
+      const uint4 w = vptr[v];
+      hmask = (eq_key(static_cast<uint16_t>(w.x & 0xFFFFu)) << 0) |
+              (eq_key(static_cast<uint16_t>(w.x >> 16)) << 1) |
+              (eq_key(static_cast<uint16_t>(w.y & 0xFFFFu)) << 2) |
+              (eq_key(static_cast<uint16_t>(w.y >> 16)) << 3) |
+              (eq_key(static_cast<uint16_t>(w.z & 0xFFFFu)) << 4) |
+              (eq_key(static_cast<uint16_t>(w.z >> 16)) << 5) |
+              (eq_key(static_cast<uint16_t>(w.w & 0xFFFFu)) << 6) |
+              (eq_key(static_cast<uint16_t>(w.w >> 16)) << 7);
+    }
+    if (__syncthreads_or(hmask != 0u) != 0) {
+      const uint32_t cnt = static_cast<uint32_t>(__popc(hmask));
+      uint32_t chunk_total = 0u;
+      uint32_t pos = written + cta_exclusive_sum_512(cnt, warp_sum, lane, warp, chunk_total);
+      const uint32_t idx_base = index_offset + (v << 3);
+      while (hmask && pos < quota) {
+        const uint32_t j = static_cast<uint32_t>(__ffs(static_cast<int>(hmask)) - 1);
+        out_eq[pos++] = map_fn(idx_base + j);
+        hmask &= (hmask - 1u);
+      }
+      written += chunk_total;
+      __syncthreads();
+    }
+  }
+
+  const uint32_t tail_base = n_vec << 3;
+  if (written < quota && tail_base < len) {
+    const uint32_t idx = tail_base + tid;
+    const bool hit = (idx < len) && (eq_key(ptr[idx]) != 0u);
+    uint32_t chunk_total = 0u;
+    const uint32_t pos = written + cta_exclusive_sum_512(hit ? 1u : 0u, warp_sum, lane, warp, chunk_total);
+    if (hit && pos < quota) {
+      out_eq[pos] = map_fn(index_offset + idx);
+    }
+    __syncthreads();
+  }
+}
+
+// Stratified 4096-BF16 sample (`n_vec >= 32`) into `cand_key[0..4095]` + 2048-bin coarse hist.
+__device__ __forceinline__ void sample_4096_hist_bf16(
+    const uint16_t* ptr, uint32_t len, uint32_t* hist, uint16_t* cand_key) {
+  constexpr uint32_t kThreads = 512u;
+  constexpr uint32_t kChunkVecs = 32u;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t warp = tid >> 5;
+  const uint32_t n_vec = len >> 3;
+
+  const uint32_t c_vbase = static_cast<uint32_t>((uint64_t(warp) * uint64_t(n_vec - kChunkVecs)) / 15u);
+  const uint4 sw = reinterpret_cast<const uint4*>(ptr)[c_vbase + lane];
+  uint16_t sk[8];
+  sk[0] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.x & 0xFFFFu));
+  sk[1] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.x >> 16));
+  sk[2] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.y & 0xFFFFu));
+  sk[3] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.y >> 16));
+  sk[4] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.z & 0xFFFFu));
+  sk[5] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.z >> 16));
+  sk[6] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.w & 0xFFFFu));
+  sk[7] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.w >> 16));
+  uint32_t s_z0 = 0u, s_p0 = 0u;
+#pragma unroll
+  for (uint32_t j = 0u; j < 8u; ++j) {
+    cand_key[j * kThreads + tid] = sk[j];
+    const uint32_t b = static_cast<uint32_t>(sk[j]) >> 5;
+    if (b == 0u) ++s_z0;
+    else if (b == 1024u) ++s_p0;
+    else atomicAdd(&hist[b], 1u);
+  }
+  const uint32_t ws_z0 = warp_reduce_sum_u32(s_z0);
+  const uint32_t ws_p0 = warp_reduce_sum_u32(s_p0);
+  if (lane == 0u) {
+    if (ws_z0 > 0u) atomicAdd(&hist[0u], ws_z0);
+    if (ws_p0 > 0u) atomicAdd(&hist[1024u], ws_p0);
+  }
+}
+
+// 2x-unrolled XOR-swizzled `uint4` `__hge2` scan into thread-private SMEM (0 atomics/barriers).
+template <uint32_t kSlots>
+__device__ __forceinline__ uint32_t scan_tp_candidates_512(
+    const uint16_t* ptr,
+    uint32_t len,
+    uint32_t index_offset,
+    uint32_t tau_key,
+    uint32_t* my_idx,
+    uint16_t* my_key) {
+  constexpr uint32_t kThreads = 512u;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t n_vec = len >> 3;
+  const uint4* const vptr = reinterpret_cast<const uint4*>(ptr);
+  const __nv_bfloat16 tau_b = ordered_to_bf16(static_cast<uint16_t>(tau_key));
+  const __nv_bfloat162 tau2 = __bfloat162bfloat162(tau_b);
+  uint32_t r_cnt = 0u;
+
+  auto proc_tp_vec = [&](uint4 w, uint32_t base) {
+    const __nv_bfloat162 c0 = __hge2(*reinterpret_cast<const __nv_bfloat162*>(&w.x), tau2);
+    const __nv_bfloat162 c1 = __hge2(*reinterpret_cast<const __nv_bfloat162*>(&w.y), tau2);
+    const __nv_bfloat162 c2 = __hge2(*reinterpret_cast<const __nv_bfloat162*>(&w.z), tau2);
+    const __nv_bfloat162 c3 = __hge2(*reinterpret_cast<const __nv_bfloat162*>(&w.w), tau2);
+    const uint32_t packed = ((*reinterpret_cast<const uint32_t*>(&c0)) & 0x00800080u) |
+                            (((*reinterpret_cast<const uint32_t*>(&c1)) & 0x00800080u) << 1) |
+                            (((*reinterpret_cast<const uint32_t*>(&c2)) & 0x00800080u) << 2) |
+                            (((*reinterpret_cast<const uint32_t*>(&c3)) & 0x00800080u) << 3);
+    if (packed != 0u) {
+      if (packed & 0x0780u) {
+        if (packed & (1u << 7))  { if (r_cnt < kSlots) { my_idx[r_cnt * kThreads] = base + 0u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.x & 0xFFFFu); } ++r_cnt; }
+        if (packed & (1u << 8))  { if (r_cnt < kSlots) { my_idx[r_cnt * kThreads] = base + 2u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.y & 0xFFFFu); } ++r_cnt; }
+        if (packed & (1u << 9))  { if (r_cnt < kSlots) { my_idx[r_cnt * kThreads] = base + 4u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.z & 0xFFFFu); } ++r_cnt; }
+        if (packed & (1u << 10)) { if (r_cnt < kSlots) { my_idx[r_cnt * kThreads] = base + 6u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.w & 0xFFFFu); } ++r_cnt; }
+      }
+      if (packed & 0x07800000u) {
+        if (packed & (1u << 23)) { if (r_cnt < kSlots) { my_idx[r_cnt * kThreads] = base + 1u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.x >> 16); } ++r_cnt; }
+        if (packed & (1u << 24)) { if (r_cnt < kSlots) { my_idx[r_cnt * kThreads] = base + 3u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.y >> 16); } ++r_cnt; }
+        if (packed & (1u << 25)) { if (r_cnt < kSlots) { my_idx[r_cnt * kThreads] = base + 5u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.z >> 16); } ++r_cnt; }
+        if (packed & (1u << 26)) { if (r_cnt < kSlots) { my_idx[r_cnt * kThreads] = base + 7u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.w >> 16); } ++r_cnt; }
+      }
+    }
+  };
+
+  const uint32_t full_pairs = n_vec >> 10;
+  for (uint32_t p_it = 0u; p_it < full_pairs; ++p_it) {
+    // Warp-coalesced XOR bijection breaks page-periodic (mod 64/512) load imbalance across threads!
+    const uint32_t swz0 = (p_it * 37u) & 511u;
+    const uint32_t swz1 = (p_it * 37u + 19u) & 511u;
+    const uint32_t v0 = (p_it << 10) + (tid ^ swz0);
+    const uint32_t v1 = (p_it << 10) + kThreads + (tid ^ swz1);
+    const uint4 w0 = vptr[v0];
+    const uint4 w1 = vptr[v1];
+    proc_tp_vec(w0, index_offset + (v0 << 3));
+    proc_tp_vec(w1, index_offset + (v1 << 3));
+  }
+  const uint32_t rem_start = full_pairs << 10;
+  for (uint32_t v_base = rem_start; v_base < n_vec; v_base += kThreads) {
+    const uint32_t v = v_base + tid;
+    if (v < n_vec) proc_tp_vec(vptr[v], index_offset + (v << 3));
+  }
+  const uint32_t tail_base = n_vec << 3;
+  if (tail_base + tid < len) {
+    const uint16_t raw = ptr[tail_base + tid];
+    if (static_cast<uint32_t>(bf16_bits_to_ordered(raw)) >= tau_key) {
+      if (r_cnt < kSlots) {
+        my_idx[r_cnt * kThreads] = index_offset + tail_base + tid;
+        my_key[r_cnt * kThreads] = raw;
+      }
+      ++r_cnt;
+    }
+  }
+  return r_cnt;
+}
+
+// Exact deterministic smallest-index tie emitter over thread-private SMEM candidates (0 GMEM reads).
+template <typename MapFn>
+__device__ __forceinline__ void emit_tp_deterministic_ties_512(
+    const uint32_t* my_idx,
+    const uint16_t* my_key,
+    uint32_t r_cnt,
+    uint32_t pivot,
+    uint32_t local_eq,
+    uint32_t quota,
+    uint32_t* hist,
+    uint32_t* warp_sum,
+    BinMatch* match,
+    int32_t* out_eq,
+    MapFn map_fn) {
+  constexpr uint32_t kThreads = 512u;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t warp = tid >> 5;
+
+  if (local_eq <= 64u) {
+    // Zero-atomic gather into SMEM `hist[0..n_ties)` + zero-barrier exact rank-count select.
+    // All logical indices are strictly distinct, so `rank(v) = count(hist[m] < v)` is exact & unique!
+    uint32_t my_eq = 0u;
+    for (uint32_t s = 0u; s < r_cnt; ++s) {
+      if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot) ++my_eq;
+    }
+    uint32_t n_ties = 0u;
+    uint32_t tpos = cta_exclusive_sum_512(my_eq, warp_sum, lane, warp, n_ties);
+    for (uint32_t s = 0u; s < r_cnt; ++s) {
+      if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot) {
+        hist[tpos++] = my_idx[s * kThreads];
+      }
+    }
+    __syncthreads();
+    if (tid < n_ties) {
+      const uint32_t v = hist[tid];
+      uint32_t rnk = 0u;
+      for (uint32_t m = 0u; m < n_ties; ++m) {
+        if (hist[m] < v) ++rnk;
+      }
+      if (rnk < quota) {
+        out_eq[rnk] = map_fn(v);
+      }
+    }
+    __syncthreads();
+  } else {
+    // Large plateau inside candidates: 3-pass inverted-index radix select on `~idx` (100% exact!).
+    for (uint32_t b = tid; b < 2048u; b += kThreads) hist[b] = 0u;
+    __syncthreads();
+    for (uint32_t s = 0u; s < r_cnt; ++s) {
+      if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot) {
+        atomicAdd(&hist[(~my_idx[s * kThreads]) >> 21], 1u);
+      }
+    }
+    __syncthreads();
+    find_threshold_bin_bf16<kThreads, 2048u>(hist, warp_sum, quota, match);
+    const uint32_t ib0 = match->bin;
+    uint32_t irem = quota - match->above;
+    uint32_t inv_piv = ib0 << 21;
+    if (match->eq != irem) {
+      for (uint32_t b = tid; b < 2048u; b += kThreads) hist[b] = 0u;
+      __syncthreads();
+      for (uint32_t s = 0u; s < r_cnt; ++s) {
+        if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot) {
+          const uint32_t ik = ~my_idx[s * kThreads];
+          if ((ik >> 21) == ib0) atomicAdd(&hist[(ik >> 10) & 0x7FFu], 1u);
+        }
+      }
+      __syncthreads();
+      find_threshold_bin_bf16<kThreads, 2048u>(hist, warp_sum, irem, match);
+      const uint32_t ib1 = match->bin;
+      irem -= match->above;
+      inv_piv = (ib0 << 21) | (ib1 << 10);
+      if (match->eq != irem) {
+        for (uint32_t b = tid; b < 1024u; b += kThreads) hist[b] = 0u;
+        __syncthreads();
+        const uint32_t ip22 = (ib0 << 11) | ib1;
+        for (uint32_t s = 0u; s < r_cnt; ++s) {
+          if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot) {
+            const uint32_t ik = ~my_idx[s * kThreads];
+            if ((ik >> 10) == ip22) atomicAdd(&hist[ik & 0x3FFu], 1u);
+          }
+        }
+        __syncthreads();
+        find_threshold_bin_bf16<kThreads, 1024u>(hist, warp_sum, irem, match);
+        inv_piv = (ib0 << 21) | (ib1 << 10) | match->bin;
+      }
+    }
+    uint32_t my_t = 0u;
+    for (uint32_t s = 0u; s < r_cnt; ++s) {
+      if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot && (~my_idx[s * kThreads]) >= inv_piv) {
+        ++my_t;
+      }
+    }
+    uint32_t t_tot_unused = 0u;
+    uint32_t tpos = cta_exclusive_sum_512(my_t, warp_sum, lane, warp, t_tot_unused);
+    for (uint32_t s = 0u; s < r_cnt; ++s) {
+      if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot && (~my_idx[s * kThreads]) >= inv_piv) {
+        out_eq[tpos++] = map_fn(my_idx[s * kThreads]);
+      }
+    }
+    __syncthreads();
+  }
 }
 
 // Zero-stack-frame exact in-SMEM selection over thread-private strided candidates
@@ -2569,90 +2883,9 @@ __device__ __forceinline__ void select_from_tp_candidates_512(
   __syncthreads();
 
   if (!take_all_ge && need_ties > 0u) {
-    if (total_eq <= 64u) {
-      // Zero-atomic gather into SMEM `hist[0..n_ties)` + zero-barrier exact rank-count select.
-      // All logical indices are strictly distinct, so `rank(v) = count(hist[m] < v)` is exact & unique!
-      uint32_t my_eq = 0u;
-      for (uint32_t s = 0u; s < r_cnt; ++s) {
-        if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot) ++my_eq;
-      }
-      uint32_t n_ties = 0u;
-      uint32_t tpos = cta_exclusive_sum_512(my_eq, warp_sum, lane, warp, n_ties);
-      for (uint32_t s = 0u; s < r_cnt; ++s) {
-        if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot) {
-          hist[tpos++] = my_idx[s * kThreads];
-        }
-      }
-      __syncthreads();
-      if (tid < n_ties) {
-        const uint32_t v = hist[tid];
-        uint32_t rank = 0u;
-        for (uint32_t m = 0u; m < n_ties; ++m) {
-          if (hist[m] < v) ++rank;
-        }
-        if (rank < need_ties) {
-          out_row[total_gt + rank] = map_fn(v);
-        }
-      }
-      __syncthreads();
-    } else {
-      // Large plateau inside candidates: 3-pass inverted-index radix select on `~idx` (100% exact!).
-      for (uint32_t b = tid; b < 2048u; b += kThreads) hist[b] = 0u;
-      __syncthreads();
-      for (uint32_t s = 0u; s < r_cnt; ++s) {
-        if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot) {
-          atomicAdd(&hist[(~my_idx[s * kThreads]) >> 21], 1u);
-        }
-      }
-      __syncthreads();
-      find_threshold_bin_bf16<kThreads, 2048u>(hist, warp_sum, need_ties, match);
-      const uint32_t ib0 = match->bin;
-      uint32_t irem = need_ties - match->above;
-      uint32_t inv_piv = ib0 << 21;
-      if (match->eq != irem) {
-        for (uint32_t b = tid; b < 2048u; b += kThreads) hist[b] = 0u;
-        __syncthreads();
-        for (uint32_t s = 0u; s < r_cnt; ++s) {
-          if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot) {
-            const uint32_t ik = ~my_idx[s * kThreads];
-            if ((ik >> 21) == ib0) atomicAdd(&hist[(ik >> 10) & 0x7FFu], 1u);
-          }
-        }
-        __syncthreads();
-        find_threshold_bin_bf16<kThreads, 2048u>(hist, warp_sum, irem, match);
-        const uint32_t ib1 = match->bin;
-        irem -= match->above;
-        inv_piv = (ib0 << 21) | (ib1 << 10);
-        if (match->eq != irem) {
-          for (uint32_t b = tid; b < 1024u; b += kThreads) hist[b] = 0u;
-          __syncthreads();
-          const uint32_t ip22 = (ib0 << 11) | ib1;
-          for (uint32_t s = 0u; s < r_cnt; ++s) {
-            if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot) {
-              const uint32_t ik = ~my_idx[s * kThreads];
-              if ((ik >> 10) == ip22) atomicAdd(&hist[ik & 0x3FFu], 1u);
-            }
-          }
-          __syncthreads();
-          find_threshold_bin_bf16<kThreads, 1024u>(hist, warp_sum, irem, match);
-          inv_piv = (ib0 << 21) | (ib1 << 10) | match->bin;
-        }
-      }
-      uint32_t my_t = 0u;
-      for (uint32_t s = 0u; s < r_cnt; ++s) {
-        if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot && (~my_idx[s * kThreads]) >= inv_piv) {
-          ++my_t;
-        }
-      }
-      uint32_t t_tot_unused = 0u;
-      uint32_t tpos = cta_exclusive_sum_512(my_t, warp_sum, lane, warp, t_tot_unused);
-      for (uint32_t s = 0u; s < r_cnt; ++s) {
-        if (static_cast<uint32_t>(my_key[s * kThreads]) == pivot && (~my_idx[s * kThreads]) >= inv_piv) {
-          out_row[total_gt + tpos++] = map_fn(my_idx[s * kThreads]);
-        }
-      }
-      __syncthreads();
-    }
+    emit_tp_deterministic_ties_512(
+        my_idx, my_key, r_cnt, pivot, total_eq, need_ties,
+        hist, warp_sum, match, out_row + total_gt, map_fn);
   }
 }
 
@@ -2802,54 +3035,14 @@ __global__ void __launch_bounds__(512u, 3) topk_tp_exact_remap_kernel(
     const uint32_t need_ties = exact_ge ? 0u : (top_k - total_gt);
     const bool take_all_ge = exact_ge || (need_ties == total_eq);
     // Vectorized `uint4` SMEM emit (8 keys/thread/iter -> 2 iters for L=8192!).
-    const uint32_t n_vec = L >> 3;
-    const uint4* const svptr = reinterpret_cast<const uint4*>(sm->buf.direct_keys);
-    const uint32_t n_iters = (n_vec + kThreads - 1u) / kThreads;
-    for (uint32_t it = 0u; it < n_iters; ++it) {
-      const uint32_t v = it * kThreads + tid;
-      uint32_t hmask = 0u;
-      if (v < n_vec) {
-        const uint4 w = svptr[v];
-        auto tst = [&](uint32_t k) -> uint32_t { return take_all_ge ? (k >= pivot) : (k > pivot); };
-        hmask = (tst(w.x & 0xFFFFu) << 0) | (tst(w.x >> 16) << 1) |
-                (tst(w.y & 0xFFFFu) << 2) | (tst(w.y >> 16) << 3) |
-                (tst(w.z & 0xFFFFu) << 4) | (tst(w.z >> 16) << 5) |
-                (tst(w.w & 0xFFFFu) << 6) | (tst(w.w >> 16) << 7);
-      }
-      const uint32_t cnt = static_cast<uint32_t>(__popc(hmask));
-      if (__any_sync(0xFFFFFFFFu, cnt)) {
-        const uint32_t w_incl = warp_inclusive_sum_u32(cnt, lane);
-        const uint32_t w_tot = __shfl_sync(0xFFFFFFFFu, w_incl, 31u);
-        uint32_t base_out = 0u;
-        if (lane == 0u) base_out = atomicAdd(&sm->gt_cnt, w_tot);
-        base_out = __shfl_sync(0xFFFFFFFFu, base_out, 0);
-        uint32_t pos = base_out + (w_incl - cnt);
-        const uint32_t idx_base = v << 3;
-        while (hmask) {
-          const uint32_t j = static_cast<uint32_t>(__ffs(static_cast<int>(hmask)) - 1);
-          out_row[pos++] = map_fn(idx_base + j);
-          hmask &= (hmask - 1u);
-        }
-      }
-    }
-    const uint32_t tail_base = n_vec << 3;
-    if (tail_base < L) {
-      const uint32_t i = tail_base + tid;
-      bool hit = false;
-      int32_t mapped = 0;
-      if (i < L) {
-        const uint32_t k = static_cast<uint32_t>(sm->buf.direct_keys[i]);
-        hit = take_all_ge ? (k >= pivot) : (k > pivot);
-        if (hit) mapped = map_fn(i);
-      }
-      emit_warp_coalesced_i32(hit, mapped, &sm->gt_cnt, out_row);
-    }
+    emit_vec_512<true>(
+        sm->buf.direct_keys, L, 0u, &sm->gt_cnt, out_row,
+        [&](uint32_t k) { return take_all_ge ? (k >= pivot) : (k > pivot); },
+        map_fn);
     __syncthreads();
     if (!take_all_ge && need_ties > 0u) {
-      emit_deterministic_ties_map<kThreads>(
-          L, 0u, need_ties, sm->warp_sum, out_row + total_gt,
-          [&](uint32_t i) { return static_cast<uint32_t>(sm->buf.direct_keys[i]) == pivot; },
-          map_fn);
+      emit_deterministic_ties_vec_512<true>(
+          sm->buf.direct_keys, L, 0u, pivot, need_ties, sm->warp_sum, out_row + total_gt, map_fn);
     }
     if (p.has_mla_bt != 0u && __syncthreads_or(static_cast<int>(any_inv)) != 0) {
       compact_and_count_remapped_row<kThreads>(
@@ -2867,38 +3060,11 @@ __global__ void __launch_bounds__(512u, 3) topk_tp_exact_remap_kernel(
   // Fast Path 2: Sampled-Threshold Thread-Private Zero-Sync Scan (`L > 16384`, `top_k <= 6144`)!
   if (top_k <= kMaxFastTopK) {
     constexpr uint32_t kNumSamples = kThreads * 8u;  // 4096 BF16 samples
-    constexpr uint32_t kChunkVecs = 32u;
-    const uint32_t n_vec = L >> 3;
 
     for (uint32_t b = tid; b < 2048u; b += kThreads) sm->hist[b] = 0u;
     __syncthreads();
 
-    const uint32_t c_vbase = static_cast<uint32_t>((uint64_t(warp) * uint64_t(n_vec - kChunkVecs)) / 15u);
-    const uint4 sw = reinterpret_cast<const uint4*>(get_row_ptr())[c_vbase + lane];
-    uint16_t sk[8];
-    sk[0] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.x & 0xFFFFu));
-    sk[1] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.x >> 16));
-    sk[2] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.y & 0xFFFFu));
-    sk[3] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.y >> 16));
-    sk[4] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.z & 0xFFFFu));
-    sk[5] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.z >> 16));
-    sk[6] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.w & 0xFFFFu));
-    sk[7] = bf16_bits_to_ordered(static_cast<uint16_t>(sw.w >> 16));
-    uint32_t s_z0 = 0u, s_p0 = 0u;
-#pragma unroll
-    for (uint32_t j = 0u; j < 8u; ++j) {
-      sm->buf.tp.cand_key[j * kThreads + tid] = sk[j];
-      const uint32_t b = static_cast<uint32_t>(sk[j]) >> 5;
-      if (b == 0u) ++s_z0;
-      else if (b == 1024u) ++s_p0;
-      else atomicAdd(&sm->hist[b], 1u);
-    }
-    const uint32_t ws_z0 = warp_reduce_sum_u32(s_z0);
-    const uint32_t ws_p0 = warp_reduce_sum_u32(s_p0);
-    if (lane == 0u) {
-      if (ws_z0 > 0u) atomicAdd(&sm->hist[0u], ws_z0);
-      if (ws_p0 > 0u) atomicAdd(&sm->hist[1024u], ws_p0);
-    }
+    sample_4096_hist_bf16(get_row_ptr(), L, sm->hist, sm->buf.tp.cand_key);
     __syncthreads();
 
     // Target ~2816 candidates (~5.5/thread vs 22 slots -> P(any thread > 22) ~ 3e-5!).
@@ -2936,67 +3102,10 @@ __global__ void __launch_bounds__(512u, 3) topk_tp_exact_remap_kernel(
     __syncthreads();
 
     if (tau_key > 0u) {
-      const uint16_t* const row_ptr = get_row_ptr();
-      const uint4* const vptr = reinterpret_cast<const uint4*>(row_ptr);
-      const __nv_bfloat16 tau_b = ordered_to_bf16(static_cast<uint16_t>(tau_key));
-      const __nv_bfloat162 tau2 = __bfloat162bfloat162(tau_b);
       uint32_t* const my_idx = sm->buf.tp.cand_idx + tid;
       uint16_t* const my_key = sm->buf.tp.cand_key + tid;
-      uint32_t r_cnt = 0u;
-
-      auto proc_tp_vec = [&](uint4 w, uint32_t base) {
-        const __nv_bfloat162 c0 = __hge2(*reinterpret_cast<const __nv_bfloat162*>(&w.x), tau2);
-        const __nv_bfloat162 c1 = __hge2(*reinterpret_cast<const __nv_bfloat162*>(&w.y), tau2);
-        const __nv_bfloat162 c2 = __hge2(*reinterpret_cast<const __nv_bfloat162*>(&w.z), tau2);
-        const __nv_bfloat162 c3 = __hge2(*reinterpret_cast<const __nv_bfloat162*>(&w.w), tau2);
-        const uint32_t packed = ((*reinterpret_cast<const uint32_t*>(&c0)) & 0x00800080u) |
-                                (((*reinterpret_cast<const uint32_t*>(&c1)) & 0x00800080u) << 1) |
-                                (((*reinterpret_cast<const uint32_t*>(&c2)) & 0x00800080u) << 2) |
-                                (((*reinterpret_cast<const uint32_t*>(&c3)) & 0x00800080u) << 3);
-        if (packed != 0u) {
-          if (packed & 0x0780u) {
-            if (packed & (1u << 7))  { if (r_cnt < kTpSlots) { my_idx[r_cnt * kThreads] = base + 0u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.x & 0xFFFFu); } ++r_cnt; }
-            if (packed & (1u << 8))  { if (r_cnt < kTpSlots) { my_idx[r_cnt * kThreads] = base + 2u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.y & 0xFFFFu); } ++r_cnt; }
-            if (packed & (1u << 9))  { if (r_cnt < kTpSlots) { my_idx[r_cnt * kThreads] = base + 4u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.z & 0xFFFFu); } ++r_cnt; }
-            if (packed & (1u << 10)) { if (r_cnt < kTpSlots) { my_idx[r_cnt * kThreads] = base + 6u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.w & 0xFFFFu); } ++r_cnt; }
-          }
-          if (packed & 0x07800000u) {
-            if (packed & (1u << 23)) { if (r_cnt < kTpSlots) { my_idx[r_cnt * kThreads] = base + 1u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.x >> 16); } ++r_cnt; }
-            if (packed & (1u << 24)) { if (r_cnt < kTpSlots) { my_idx[r_cnt * kThreads] = base + 3u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.y >> 16); } ++r_cnt; }
-            if (packed & (1u << 25)) { if (r_cnt < kTpSlots) { my_idx[r_cnt * kThreads] = base + 5u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.z >> 16); } ++r_cnt; }
-            if (packed & (1u << 26)) { if (r_cnt < kTpSlots) { my_idx[r_cnt * kThreads] = base + 7u; my_key[r_cnt * kThreads] = static_cast<uint16_t>(w.w >> 16); } ++r_cnt; }
-          }
-        }
-      };
-
-      const uint32_t full_pairs = n_vec >> 10;
-      for (uint32_t p_it = 0u; p_it < full_pairs; ++p_it) {
-        // Warp-coalesced XOR bijection breaks page-periodic (mod 64/512) load imbalance across threads!
-        const uint32_t swz0 = (p_it * 37u) & 511u;
-        const uint32_t swz1 = (p_it * 37u + 19u) & 511u;
-        const uint32_t v0 = (p_it << 10) + (tid ^ swz0);
-        const uint32_t v1 = (p_it << 10) + kThreads + (tid ^ swz1);
-        const uint4 w0 = vptr[v0];
-        const uint4 w1 = vptr[v1];
-        proc_tp_vec(w0, v0 << 3);
-        proc_tp_vec(w1, v1 << 3);
-      }
-      const uint32_t rem_start = full_pairs << 10;
-      for (uint32_t v_base = rem_start; v_base < n_vec; v_base += kThreads) {
-        const uint32_t v = v_base + tid;
-        if (v < n_vec) proc_tp_vec(vptr[v], v << 3);
-      }
-      const uint32_t tail_base = n_vec << 3;
-      if (tail_base + tid < L) {
-        const uint16_t raw = row_ptr[tail_base + tid];
-        if (static_cast<uint32_t>(bf16_bits_to_ordered(raw)) >= tau_key) {
-          if (r_cnt < kTpSlots) {
-            my_idx[r_cnt * kThreads] = tail_base + tid;
-            my_key[r_cnt * kThreads] = raw;
-          }
-          ++r_cnt;
-        }
-      }
+      const uint32_t r_cnt = scan_tp_candidates_512<kTpSlots>(
+          get_row_ptr(), L, 0u, tau_key, my_idx, my_key);
 
       const bool any_overflow = (__syncthreads_or(r_cnt > kTpSlots) != 0);
       uint32_t total_cand = 0u;
@@ -3092,64 +3201,15 @@ __global__ void __launch_bounds__(512u, 3) topk_tp_exact_remap_kernel(
   const uint32_t need_ties = exact_ge ? 0u : (top_k - total_gt);
   const bool take_all_ge = exact_ge || (need_ties == total_eq);
   if (take_all_ge || total_gt > 0u) {
-    const uint16_t* const row_ptr = get_row_ptr();
-    const uint32_t n_vec = L >> 3;
-    const uint4* const vptr = reinterpret_cast<const uint4*>(row_ptr);
-    const uint32_t n_iters = (n_vec + kThreads - 1u) / kThreads;
-    for (uint32_t it = 0u; it < n_iters; ++it) {
-      const uint32_t v = it * kThreads + tid;
-      uint32_t hmask = 0u;
-      if (v < n_vec) {
-        const uint4 w = vptr[v];
-        auto tst = [&](uint16_t raw) -> uint32_t {
-          const uint32_t k = static_cast<uint32_t>(bf16_bits_to_ordered(raw));
-          return take_all_ge ? (k >= pivot) : (k > pivot);
-        };
-        hmask = (tst(static_cast<uint16_t>(w.x & 0xFFFFu)) << 0) |
-                (tst(static_cast<uint16_t>(w.x >> 16)) << 1) |
-                (tst(static_cast<uint16_t>(w.y & 0xFFFFu)) << 2) |
-                (tst(static_cast<uint16_t>(w.y >> 16)) << 3) |
-                (tst(static_cast<uint16_t>(w.z & 0xFFFFu)) << 4) |
-                (tst(static_cast<uint16_t>(w.z >> 16)) << 5) |
-                (tst(static_cast<uint16_t>(w.w & 0xFFFFu)) << 6) |
-                (tst(static_cast<uint16_t>(w.w >> 16)) << 7);
-      }
-      const uint32_t cnt = static_cast<uint32_t>(__popc(hmask));
-      if (__any_sync(0xFFFFFFFFu, cnt)) {
-        const uint32_t w_incl = warp_inclusive_sum_u32(cnt, lane);
-        const uint32_t w_tot = __shfl_sync(0xFFFFFFFFu, w_incl, 31u);
-        uint32_t base_out = 0u;
-        if (lane == 0u) base_out = atomicAdd(&sm->gt_cnt, w_tot);
-        base_out = __shfl_sync(0xFFFFFFFFu, base_out, 0);
-        uint32_t pos = base_out + (w_incl - cnt);
-        const uint32_t idx_base = v << 3;
-        while (hmask) {
-          const uint32_t j = static_cast<uint32_t>(__ffs(static_cast<int>(hmask)) - 1);
-          out_row[pos++] = map_fn(idx_base + j);
-          hmask &= (hmask - 1u);
-        }
-      }
-    }
-    const uint32_t tail_base = n_vec << 3;
-    if (tail_base < L) {
-      const uint32_t i = tail_base + tid;
-      bool hit = false;
-      int32_t mapped = 0;
-      if (i < L) {
-        const uint32_t k = static_cast<uint32_t>(load_ordered_bf16(row_ptr, i));
-        hit = take_all_ge ? (k >= pivot) : (k > pivot);
-        if (hit) mapped = map_fn(i);
-      }
-      emit_warp_coalesced_i32(hit, mapped, &sm->gt_cnt, out_row);
-    }
+    emit_vec_512<false>(
+        get_row_ptr(), L, 0u, &sm->gt_cnt, out_row,
+        [&](uint32_t k) { return take_all_ge ? (k >= pivot) : (k > pivot); },
+        map_fn);
     __syncthreads();
   }
   if (!take_all_ge && need_ties > 0u) {
-    const uint16_t* const row_ptr = get_row_ptr();
-    emit_deterministic_ties_map<kThreads>(
-        L, 0u, need_ties, sm->warp_sum, out_row + sm->meta_total_gt,
-        [&](uint32_t i) { return static_cast<uint32_t>(load_ordered_bf16(row_ptr, i)) == pivot; },
-        map_fn);
+    emit_deterministic_ties_vec_512<false>(
+        get_row_ptr(), L, 0u, pivot, need_ties, sm->warp_sum, out_row + sm->meta_total_gt, map_fn);
   }
 
   if (p.has_mla_bt != 0u && __syncthreads_or(static_cast<int>(any_inv)) != 0) {
@@ -3168,8 +3228,13 @@ __global__ void __launch_bounds__(512u, 3) topk_tp_exact_remap_kernel(
 #endif
 }
 
-// Kernel 2C: Portable SM103 DSMEM Cluster Cooperative Radix Select + Inline MLA Remap
-//   (CS in {2, 4, 8}, 512t/CTA, 160 KiB SMEM key cache/CTA -> 1 L2 read up to 640K BF16 at CS=8!)
+// Kernel 2C: Portable SM103 DSMEM Cluster Cooperative Select + Inline MLA Remap
+//   (CS in {2, 4, 8}, 512t/CTA, 160 KiB SMEM union/CTA):
+//   - Cached (`slice <= 81920`): 1 L2 read into SMEM key cache + histogram-derived rank counts (no Pass 3)
+//     + single-scan `uint4` emit.
+//   - Uncached (`slice > 81920`, e.g. L = 328K..1M+): Cluster Sampled-Threshold Single-Pass `__hge2` scan
+//     into 48-slot/thread SMEM union (0 atomics, 1 L2/HBM read, full cluster SM occupancy!) + seamless
+//     vectorized `uint4` exact radix recovery.
 struct alignas(128) ClusterRemapSmem {
   uint32_t hist_local[2048u];
   uint32_t hist_global[2048u];
@@ -3182,7 +3247,15 @@ struct alignas(128) ClusterRemapSmem {
   uint32_t my_gt_base;
   uint32_t my_eq_base;
   uint32_t rank_any_inv;
-  alignas(128) uint16_t s_keys[kClusterCacheCap];
+  uint32_t rank_cand_cnt;
+  uint32_t rank_overflow;
+  alignas(128) union {
+    uint16_t s_keys[kClusterCacheCap];
+    struct {
+      uint32_t cand_idx[kClusterTpSlots * 512u];
+      uint16_t cand_key[kClusterTpSlots * 512u];
+    } tp;
+  } buf;
 };
 
 static_assert(sizeof(ClusterRemapSmem) <= 227u * 1024u, "ClusterRemapSmem exceeds SM103 227 KiB limit");
@@ -3216,6 +3289,28 @@ __device__ __forceinline__ void cluster_reduce_and_find_bf16(
   cluster_sync();
 }
 
+template <uint32_t kCS>
+__device__ __forceinline__ void cluster_prefix_gt_eq(
+    ClusterRemapSmem* sm, uint32_t rank, uint32_t tid) {
+  __syncthreads();
+  cluster_sync();
+  if (tid == 0u) {
+    uint32_t gt_b = 0u;
+    uint32_t eq_b = 0u;
+#pragma unroll
+    for (uint32_t r = 0u; r < kCS; ++r) {
+      if (r < rank) {
+        gt_b += dsmem_ld_u32(&sm->rank_gt, r);
+        eq_b += dsmem_ld_u32(&sm->rank_eq, r);
+      }
+    }
+    sm->my_gt_base = gt_b;
+    sm->my_eq_base = eq_b;
+  }
+  __syncthreads();
+  cluster_sync();
+}
+
 #endif  // LAOYAO_SM100_SPECIFIC_ARCH
 
 template <uint32_t kCS>
@@ -3234,7 +3329,7 @@ __global__ void __launch_bounds__(512u, 1) topk_cluster_remap_kernel(
   const uint32_t warp = tid >> 5;
   extern __shared__ __align__(128) uint8_t smem_raw[];
   auto* sm = reinterpret_cast<ClusterRemapSmem*>(smem_raw);
-  uint16_t* const s_keys = sm->s_keys;
+  uint16_t* const s_keys = sm->buf.s_keys;
 
   pdl_wait_primary();
 
@@ -3268,217 +3363,344 @@ __global__ void __launch_bounds__(512u, 1) topk_cluster_remap_kernel(
   const bool cached = (slice <= kClusterCacheCap);
   const uint16_t* const my_ptr = p.scores + int64_t(row_l) * p.score_stride + my_start;
 
-  for (uint32_t b = tid; b < 2048u; b += kThreads) sm->hist_local[b] = 0u;
-  __syncthreads();
-
-  if (my_len > 0u) {
-    if (cached) {
-      scan_r0_hist_and_cache_bf16<kThreads, true>(my_ptr, my_len, tid, sm->hist_local, s_keys);
-    } else {
-      scan_r0_hist_and_cache_bf16<kThreads, false>(my_ptr, my_len, tid, sm->hist_local, nullptr);
-    }
-  }
-  __syncthreads();
-
-  cluster_reduce_and_find_bf16<kCS, 2048u>(sm, rank, top_k);
-  const uint32_t b0 = sm->match.bin;
-  const uint32_t above0 = sm->match.above;
-  const uint32_t eq0 = sm->match.eq;
-  const uint32_t rem = top_k - above0;
-
-  uint32_t pivot = b0 << 5;
-  uint32_t total_gt = above0;
-  const bool exact_ge = (eq0 == rem);
-
-  if (!exact_ge) {
-    if (tid < 32u) sm->hist_local[tid] = 0u;
-    __syncthreads();
-    if (my_len > 0u) {
-      if (cached) {
-        for_each_smem_bf16<kThreads>(s_keys, my_len, tid, [&](uint32_t, uint16_t key) {
-          const uint32_t k = static_cast<uint32_t>(key);
-          if ((k >> 5) == b0) atomicAdd(&sm->hist_local[k & 31u], 1u);
-        });
-      } else {
-        for_each_logit_bf16<kThreads>(my_ptr, my_len, tid, [&](uint32_t, uint16_t key) {
-          const uint32_t k = static_cast<uint32_t>(key);
-          if ((k >> 5) == b0) atomicAdd(&sm->hist_local[k & 31u], 1u);
-        });
-      }
-    }
-    __syncthreads();
-    cluster_reduce_and_find_bf16<kCS, 32u>(sm, rank, rem);
-    pivot = (b0 << 5) | sm->match.bin;
-    total_gt = above0 + sm->match.above;
-  }
-
-  uint32_t my_gt = 0u;
-  uint32_t my_eq = 0u;
-  if (my_len > 0u) {
-    if (cached) {
-      for_each_smem_bf16<kThreads>(s_keys, my_len, tid, [&](uint32_t, uint16_t key) {
-        const uint32_t k = static_cast<uint32_t>(key);
-        if (exact_ge) {
-          if (k >= pivot) ++my_gt;
-        } else {
-          if (k > pivot) ++my_gt;
-          else if (k == pivot) ++my_eq;
-        }
-      });
-    } else {
-      for_each_logit_bf16<kThreads>(my_ptr, my_len, tid, [&](uint32_t, uint16_t key) {
-        const uint32_t k = static_cast<uint32_t>(key);
-        if (exact_ge) {
-          if (k >= pivot) ++my_gt;
-        } else {
-          if (k > pivot) ++my_gt;
-          else if (k == pivot) ++my_eq;
-        }
-      });
-    }
-  }
-
-  const uint32_t w_gt = warp_reduce_sum_u32(my_gt);
-  const uint32_t w_eq = warp_reduce_sum_u32(my_eq);
-  if (lane == 0u) {
-    sm->warp_sum[warp] = w_gt;
-    sm->hist_global[warp] = w_eq;
-  }
-  __syncthreads();
-
-  if (warp == 0u) {
-    const uint32_t b_gt = warp_reduce_sum_u32((lane < kWarps) ? sm->warp_sum[lane] : 0u);
-    const uint32_t b_eq = warp_reduce_sum_u32((lane < kWarps) ? sm->hist_global[lane] : 0u);
-    if (lane == 0u) {
-      sm->rank_gt = b_gt;
-      sm->rank_eq = b_eq;
-      sm->gt_cnt = 0u;
-      sm->eq_cnt = 0u;
-    }
-  }
-  __syncthreads();
-  cluster_sync();
-
-  if (tid == 0u) {
-    uint32_t gt_b = 0u;
-    uint32_t eq_b = 0u;
-#pragma unroll
-    for (uint32_t r = 0u; r < kCS; ++r) {
-      if (r < rank) {
-        gt_b += dsmem_ld_u32(&sm->rank_gt, r);
-        eq_b += dsmem_ld_u32(&sm->rank_eq, r);
-      }
-    }
-    sm->my_gt_base = gt_b;
-    sm->my_eq_base = eq_b;
-  }
-  __syncthreads();
-  cluster_sync();
-
-  const uint32_t my_gt_base = sm->my_gt_base;
-  const uint32_t my_eq_base = sm->my_eq_base;
-  const uint32_t local_gt = sm->rank_gt;
-  const uint32_t local_eq = sm->rank_eq;
-
-  const uint32_t need_ties = exact_ge ? 0u : (top_k - total_gt);
-  const uint32_t my_eq_quota =
-      (!exact_ge && my_eq_base < need_ties)
-          ? ((local_eq < (need_ties - my_eq_base)) ? local_eq : (need_ties - my_eq_base))
-          : 0u;
-
   uint32_t any_inv = 0u;
   auto map_fn = [&](uint32_t idx) -> int32_t {
     return map_logical_inline(p, mla_bt_row, idx, any_inv);
   };
 
-  if (local_gt > 0u) {
-    if (cached) {
-      const uint32_t n_vec = my_len >> 3;
-      const uint4* vptr = reinterpret_cast<const uint4*>(s_keys);
-      const uint32_t n_iters = (n_vec + kThreads - 1u) / kThreads;
-      for (uint32_t it = 0u; it < n_iters; ++it) {
-        const uint32_t v = it * kThreads + tid;
-        uint32_t hmask = 0u;
-        if (v < n_vec) {
-          const uint4 w = vptr[v];
-          auto tst = [&](uint32_t k) -> uint32_t { return exact_ge ? (k >= pivot) : (k > pivot); };
-          hmask = (tst(w.x & 0xFFFFu) << 0) | (tst(w.x >> 16) << 1) |
-                  (tst(w.y & 0xFFFFu) << 2) | (tst(w.y >> 16) << 3) |
-                  (tst(w.z & 0xFFFFu) << 4) | (tst(w.z >> 16) << 5) |
-                  (tst(w.w & 0xFFFFu) << 6) | (tst(w.w >> 16) << 7);
+  bool tp_done = false;
+
+  // Uncached Fast Path (`slice > 81920`, e.g. L = 328K..1M+):
+  //   Cluster Sampled-Threshold Single-Pass `uint4` `__hge2` scan into 48-slot/thread SMEM union.
+  //   1 L2/HBM read, 0 atomics during scan, 0 GMEM re-reads, full cluster SM occupancy!
+  if (!cached && top_k <= kMaxFastTopK) {
+    constexpr uint32_t kRankSamples = kThreads * 8u;         // 4096 samples / rank
+    constexpr uint32_t kTotalSamples = kCS * kRankSamples;   // 8192 / 16384 / 32768 total
+
+    for (uint32_t b = tid; b < 2048u; b += kThreads) sm->hist_local[b] = 0u;
+    __syncthreads();
+    sample_4096_hist_bf16(my_ptr, my_len, sm->hist_local, sm->buf.tp.cand_key);
+    __syncthreads();
+
+    uint32_t target_cand = top_k + 1536u;
+    if (target_cand < top_k + (top_k >> 2) + 512u) target_cand = top_k + (top_k >> 2) + 512u;
+    const uint32_t max_target = kCS * 4096u;
+    if (target_cand > max_target) target_cand = max_target;
+    if (target_cand < top_k + 512u) target_cand = top_k + 512u;
+
+    uint32_t s_rank = static_cast<uint32_t>(
+        (uint64_t(kTotalSamples) * uint64_t(target_cand) + L - 1ull) / L) + 8u;
+    if (s_rank > kTotalSamples) s_rank = kTotalSamples;
+    if (s_rank < 1u) s_rank = 1u;
+
+    cluster_reduce_and_find_bf16<kCS, 2048u>(sm, rank, s_rank);
+    const uint32_t sb0 = sm->match.bin;
+    const uint32_t s_rem = s_rank - sm->match.above;
+
+    if (tid < 32u) sm->hist_local[tid] = 0u;
+    __syncthreads();
+    uint32_t sf0 = 0u;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+      const uint32_t k = static_cast<uint32_t>(sm->buf.tp.cand_key[j * kThreads + tid]);
+      if ((k >> 5) == sb0) {
+        const uint32_t lo = k & 31u;
+        if (lo == 0u) ++sf0;
+        else atomicAdd(&sm->hist_local[lo], 1u);
+      }
+    }
+    const uint32_t wsf0 = warp_reduce_sum_u32(sf0);
+    if (lane == 0u && wsf0 > 0u) atomicAdd(&sm->hist_local[0u], wsf0);
+    __syncthreads();
+    cluster_reduce_and_find_bf16<kCS, 32u>(sm, rank, s_rem);
+    const uint32_t tau_key = (sb0 << 5) | sm->match.bin;
+
+    if (tau_key > 0u) {
+      uint32_t* const my_idx = sm->buf.tp.cand_idx + tid;
+      uint16_t* const my_key = sm->buf.tp.cand_key + tid;
+      const uint32_t r_cnt = scan_tp_candidates_512<kClusterTpSlots>(
+          my_ptr, my_len, my_start, tau_key, my_idx, my_key);
+
+      const uint32_t my_ov = (__syncthreads_or(r_cnt > kClusterTpSlots) != 0) ? 1u : 0u;
+      const uint32_t ws_c = warp_reduce_sum_u32(r_cnt);
+      if (lane == 0u) sm->warp_sum[warp] = ws_c;
+      __syncthreads();
+      if (warp == 0u) {
+        const uint32_t b_cand = warp_reduce_sum_u32((lane < kWarps) ? sm->warp_sum[lane] : 0u);
+        if (lane == 0u) {
+          sm->rank_cand_cnt = b_cand;
+          sm->rank_overflow = my_ov;
         }
-        const uint32_t cnt = static_cast<uint32_t>(__popc(hmask));
-        if (__any_sync(0xFFFFFFFFu, cnt)) {
-          const uint32_t w_incl = warp_inclusive_sum_u32(cnt, lane);
-          const uint32_t w_tot = __shfl_sync(0xFFFFFFFFu, w_incl, 31u);
-          uint32_t base_out = 0u;
-          if (lane == 0u) base_out = atomicAdd(&sm->gt_cnt, w_tot);
-          base_out = __shfl_sync(0xFFFFFFFFu, base_out, 0);
-          uint32_t pos = base_out + (w_incl - cnt);
-          const uint32_t idx_base = my_start + (v << 3);
-          while (hmask) {
-            const uint32_t j = static_cast<uint32_t>(__ffs(static_cast<int>(hmask)) - 1);
-            out_row[my_gt_base + pos++] = map_fn(idx_base + j);
-            hmask &= (hmask - 1u);
+      }
+      __syncthreads();
+      cluster_sync();
+      if (tid == 0u) {
+        uint32_t tot_c = 0u;
+        uint32_t any_ov = 0u;
+#pragma unroll
+        for (uint32_t r = 0u; r < kCS; ++r) {
+          tot_c += dsmem_ld_u32(&sm->rank_cand_cnt, r);
+          any_ov |= dsmem_ld_u32(&sm->rank_overflow, r);
+        }
+        sm->gt_cnt = tot_c;
+        sm->eq_cnt = any_ov;
+      }
+      __syncthreads();
+      cluster_sync();
+
+      if (sm->eq_cnt == 0u && sm->gt_cnt >= top_k) {
+        // Exact in-SMEM cluster selection over ~2 candidates/thread (ZERO GMEM reads!).
+        sm->hist_local[tid] = 0u;
+        __syncthreads();
+        uint32_t d0_cnt = 0u;
+        uint32_t ov_cnt = 0u;
+        for (uint32_t s = 0u; s < r_cnt; ++s) {
+          const uint16_t ok = bf16_bits_to_ordered(my_key[s * kThreads]);
+          my_key[s * kThreads] = ok;
+          const uint32_t k_u = static_cast<uint32_t>(ok);
+          const uint32_t d = (k_u >= tau_key) ? (k_u - tau_key) : 0u;
+          if (d == 0u) ++d0_cnt;
+          else if (d >= 511u) ++ov_cnt;
+          else atomicAdd(&sm->hist_local[d], 1u);
+        }
+        const uint32_t wd0 = warp_reduce_sum_u32(d0_cnt);
+        const uint32_t wov = warp_reduce_sum_u32(ov_cnt);
+        if (lane == 0u) {
+          if (wd0 > 0u) atomicAdd(&sm->hist_local[0u], wd0);
+          if (wov > 0u) atomicAdd(&sm->hist_local[511u], wov);
+        }
+        __syncthreads();
+
+        cluster_reduce_and_find_bf16<kCS, 512u>(sm, rank, top_k);
+
+        uint32_t pivot = 0u;
+        uint32_t total_gt = 0u;
+        uint32_t total_eq = 0u;
+        bool take_all_ge = false;
+
+        if (sm->match.bin < 511u) {
+          pivot = tau_key + sm->match.bin;
+          total_gt = sm->match.above;
+          total_eq = sm->match.eq;
+          take_all_ge = ((top_k - total_gt) == total_eq);
+        } else {
+          // Extreme dynamic range (>16x span above tau_key): in-SMEM 2048+32 cluster radix select.
+          for (uint32_t b = tid; b < 2048u; b += kThreads) sm->hist_local[b] = 0u;
+          __syncthreads();
+          for (uint32_t s = 0u; s < r_cnt; ++s) {
+            atomicAdd(&sm->hist_local[static_cast<uint32_t>(my_key[s * kThreads]) >> 5], 1u);
+          }
+          __syncthreads();
+          cluster_reduce_and_find_bf16<kCS, 2048u>(sm, rank, top_k);
+          const uint32_t b0 = sm->match.bin;
+          const uint32_t above0 = sm->match.above;
+          const uint32_t eq0 = sm->match.eq;
+          const uint32_t rem = top_k - above0;
+          if (eq0 == rem) {
+            pivot = b0 << 5;
+            total_gt = above0;
+            total_eq = eq0;
+            take_all_ge = true;
+          } else {
+            if (tid < 32u) sm->hist_local[tid] = 0u;
+            __syncthreads();
+            for (uint32_t s = 0u; s < r_cnt; ++s) {
+              const uint32_t k = static_cast<uint32_t>(my_key[s * kThreads]);
+              if ((k >> 5) == b0) atomicAdd(&sm->hist_local[k & 31u], 1u);
+            }
+            __syncthreads();
+            cluster_reduce_and_find_bf16<kCS, 32u>(sm, rank, rem);
+            pivot = (b0 << 5) | sm->match.bin;
+            total_gt = above0 + sm->match.above;
+            total_eq = sm->match.eq;
+            take_all_ge = ((top_k - total_gt) == total_eq);
           }
         }
-      }
-      const uint32_t tail_base = n_vec << 3;
-      if (tail_base < my_len) {
-        const uint32_t i = tail_base + tid;
-        bool hit = false;
-        int32_t mapped = 0;
-        if (i < my_len) {
-          const uint32_t k = static_cast<uint32_t>(s_keys[i]);
-          hit = exact_ge ? (k >= pivot) : (k > pivot);
-          if (hit) mapped = map_fn(my_start + i);
+
+        uint32_t my_gt = 0u;
+        uint32_t my_eq = 0u;
+        for (uint32_t s = 0u; s < r_cnt; ++s) {
+          const uint32_t k = static_cast<uint32_t>(my_key[s * kThreads]);
+          if (take_all_ge) {
+            if (k >= pivot) ++my_gt;
+          } else {
+            if (k > pivot) ++my_gt;
+            else if (k == pivot) ++my_eq;
+          }
         }
-        emit_warp_coalesced_i32(hit, mapped, &sm->gt_cnt, out_row + my_gt_base);
-      }
-    } else {
-      const uint32_t n_chunks = (my_len + kThreads - 1u) / kThreads;
-      for (uint32_t c = 0u; c < n_chunks; ++c) {
-        const uint32_t i = c * kThreads + tid;
-        bool hit = false;
-        int32_t mapped = 0;
-        if (i < my_len) {
-          const uint32_t k = static_cast<uint32_t>(load_ordered_bf16(my_ptr, i));
-          hit = exact_ge ? (k >= pivot) : (k > pivot);
-          if (hit) mapped = map_fn(my_start + i);
+        const uint32_t w_gt = warp_reduce_sum_u32(my_gt);
+        const uint32_t w_eq = warp_reduce_sum_u32(my_eq);
+        if (lane == 0u) {
+          sm->warp_sum[warp] = w_gt;
+          sm->hist_global[warp] = w_eq;
         }
-        emit_warp_coalesced_i32(hit, mapped, &sm->gt_cnt, out_row + my_gt_base);
+        __syncthreads();
+        if (warp == 0u) {
+          const uint32_t b_gt = warp_reduce_sum_u32((lane < kWarps) ? sm->warp_sum[lane] : 0u);
+          const uint32_t b_eq = warp_reduce_sum_u32((lane < kWarps) ? sm->hist_global[lane] : 0u);
+          if (lane == 0u) {
+            sm->rank_gt = b_gt;
+            sm->rank_eq = b_eq;
+          }
+        }
+        cluster_prefix_gt_eq<kCS>(sm, rank, tid);
+
+        const uint32_t my_gt_base = sm->my_gt_base;
+        const uint32_t my_eq_base = sm->my_eq_base;
+        const uint32_t local_gt = sm->rank_gt;
+        const uint32_t local_eq = sm->rank_eq;
+        const uint32_t need_ties = take_all_ge ? 0u : (top_k - total_gt);
+        const uint32_t my_eq_quota =
+            (!take_all_ge && my_eq_base < need_ties)
+                ? ((local_eq < (need_ties - my_eq_base)) ? local_eq : (need_ties - my_eq_base))
+                : 0u;
+        const uint32_t my_eq_before = (my_eq_base < need_ties) ? my_eq_base : need_ties;
+        const uint32_t my_out_base = my_gt_base + my_eq_before;
+        const bool rank_emit_ge = take_all_ge || (my_eq_quota == local_eq && local_eq > 0u);
+        const uint32_t rank_emit_cnt = rank_emit_ge ? (local_gt + local_eq) : local_gt;
+
+        if (rank_emit_cnt > 0u) {
+          const uint32_t my_emit = rank_emit_ge ? (my_gt + my_eq) : my_gt;
+          uint32_t tot_unused = 0u;
+          uint32_t pos = my_out_base + cta_exclusive_sum_512(my_emit, sm->warp_sum, lane, warp, tot_unused);
+          for (uint32_t s = 0u; s < r_cnt; ++s) {
+            const uint32_t k = static_cast<uint32_t>(my_key[s * kThreads]);
+            if (rank_emit_ge ? (k >= pivot) : (k > pivot)) {
+              out_row[pos++] = map_fn(my_idx[s * kThreads]);
+            }
+          }
+          __syncthreads();
+        }
+        if (!take_all_ge && my_eq_quota > 0u && my_eq_quota < local_eq) {
+          emit_tp_deterministic_ties_512(
+              my_idx, my_key, r_cnt, pivot, local_eq, my_eq_quota,
+              sm->hist_local, sm->warp_sum, &sm->match,
+              out_row + my_out_base + local_gt, map_fn);
+        }
+        tp_done = true;
+      }
+    }
+  }
+
+  // Exact Radix Path (`cached == true` OR uncached adversarial recovery):
+  //   Pass 3 is eliminated completely by deriving per-rank `(rank_gt, rank_eq)` from `sm->hist_local`.
+  //   Pass 4/5 use vectorized 128-bit `uint4` loads and fused `>=` emit on non-splitting ranks.
+  if (!tp_done) {
+    for (uint32_t b = tid; b < 2048u; b += kThreads) sm->hist_local[b] = 0u;
+    __syncthreads();
+
+    if (my_len > 0u) {
+      if (cached) {
+        scan_r0_hist_and_cache_bf16<kThreads, true>(my_ptr, my_len, tid, sm->hist_local, s_keys);
+      } else {
+        scan_r0_hist_and_cache_bf16<kThreads, false>(my_ptr, my_len, tid, sm->hist_local, nullptr);
       }
     }
     __syncthreads();
-  }
 
-  if (my_eq_quota > 0u) {
-    int32_t* const out_eq = out_row + total_gt + my_eq_base;
-    if (my_eq_quota == local_eq) {
-      const uint32_t n_chunks = (my_len + kThreads - 1u) / kThreads;
-      for (uint32_t c = 0u; c < n_chunks; ++c) {
-        const uint32_t i = c * kThreads + tid;
-        bool hit = false;
-        int32_t mapped = 0;
-        if (i < my_len) {
-          const uint32_t k = cached ? static_cast<uint32_t>(s_keys[i])
-                                    : static_cast<uint32_t>(load_ordered_bf16(my_ptr, i));
-          hit = (k == pivot);
-          if (hit) mapped = map_fn(my_start + i);
+    cluster_reduce_and_find_bf16<kCS, 2048u>(sm, rank, top_k);
+    const uint32_t b0 = sm->match.bin;
+    const uint32_t above0 = sm->match.above;
+    const uint32_t eq0 = sm->match.eq;
+    const uint32_t rem = top_k - above0;
+
+    uint32_t pivot = b0 << 5;
+    uint32_t total_gt = above0;
+    const bool exact_ge = (eq0 == rem);
+
+    // Derive rank's coarse > (or >= if exact_ge) count directly from `sm->hist_local` (eliminates Pass 3!).
+    uint32_t c_gt = 0u;
+    const uint32_t b_min = exact_ge ? b0 : (b0 + 1u);
+    for (uint32_t b = tid; b < 2048u; b += kThreads) {
+      if (b >= b_min) c_gt += sm->hist_local[b];
+    }
+    const uint32_t w_cgt = warp_reduce_sum_u32(c_gt);
+    if (lane == 0u) sm->warp_sum[warp] = w_cgt;
+    __syncthreads();
+    uint32_t rank_gt_coarse = 0u;
+    if (warp == 0u) {
+      rank_gt_coarse = warp_reduce_sum_u32((lane < kWarps) ? sm->warp_sum[lane] : 0u);
+    }
+    __syncthreads();
+
+    if (!exact_ge) {
+      if (tid < 32u) sm->hist_local[tid] = 0u;
+      __syncthreads();
+      uint32_t f0_cnt = 0u;
+      if (my_len > 0u) {
+        auto accum_fine = [&](uint32_t, uint16_t key) {
+          const uint32_t k = static_cast<uint32_t>(key);
+          if ((k >> 5) == b0) {
+            const uint32_t lo = k & 31u;
+            if (lo == 0u) ++f0_cnt;
+            else atomicAdd(&sm->hist_local[lo], 1u);
+          }
+        };
+        if (cached) {
+          for_each_smem_bf16<kThreads>(s_keys, my_len, tid, accum_fine);
+        } else {
+          for_each_logit_bf16<kThreads>(my_ptr, my_len, tid, accum_fine);
         }
-        emit_warp_coalesced_i32(hit, mapped, &sm->eq_cnt, out_eq);
       }
-    } else {
+      const uint32_t wf0 = warp_reduce_sum_u32(f0_cnt);
+      if (lane == 0u && wf0 > 0u) atomicAdd(&sm->hist_local[0u], wf0);
+      __syncthreads();
+      cluster_reduce_and_find_bf16<kCS, 32u>(sm, rank, rem);
+      const uint32_t b1 = sm->match.bin;
+      pivot = (b0 << 5) | b1;
+      total_gt = above0 + sm->match.above;
+
+      if (warp == 0u) {
+        const uint32_t f_gt = warp_reduce_sum_u32((lane > b1) ? sm->hist_local[lane] : 0u);
+        if (lane == 0u) {
+          sm->rank_gt = rank_gt_coarse + f_gt;
+          sm->rank_eq = sm->hist_local[b1];
+          sm->gt_cnt = 0u;
+          sm->eq_cnt = 0u;
+        }
+      }
+    } else if (tid == 0u) {
+      sm->rank_gt = rank_gt_coarse;
+      sm->rank_eq = 0u;
+      sm->gt_cnt = 0u;
+      sm->eq_cnt = 0u;
+    }
+
+    cluster_prefix_gt_eq<kCS>(sm, rank, tid);
+
+    const uint32_t my_gt_base = sm->my_gt_base;
+    const uint32_t my_eq_base = sm->my_eq_base;
+    const uint32_t local_gt = sm->rank_gt;
+    const uint32_t local_eq = sm->rank_eq;
+
+    const uint32_t need_ties = exact_ge ? 0u : (top_k - total_gt);
+    const uint32_t my_eq_quota =
+        (!exact_ge && my_eq_base < need_ties)
+            ? ((local_eq < (need_ties - my_eq_base)) ? local_eq : (need_ties - my_eq_base))
+            : 0u;
+    const uint32_t my_eq_before = (my_eq_base < need_ties) ? my_eq_base : need_ties;
+    const uint32_t my_out_base = my_gt_base + my_eq_before;
+    const bool rank_emit_ge = exact_ge || (my_eq_quota == local_eq && local_eq > 0u);
+    const uint32_t rank_emit_cnt = rank_emit_ge ? (local_gt + local_eq) : local_gt;
+
+    if (rank_emit_cnt > 0u) {
+      auto pred_gt = [&](uint32_t k) { return rank_emit_ge ? (k >= pivot) : (k > pivot); };
       if (cached) {
-        emit_deterministic_ties_map<kThreads>(
-            my_len, my_start, my_eq_quota, sm->warp_sum, out_eq,
-            [&](uint32_t i) { return static_cast<uint32_t>(s_keys[i]) == pivot; },
-            map_fn);
+        emit_vec_512<true>(s_keys, my_len, my_start, &sm->gt_cnt, out_row + my_out_base, pred_gt, map_fn);
       } else {
-        emit_deterministic_ties_map<kThreads>(
-            my_len, my_start, my_eq_quota, sm->warp_sum, out_eq,
-            [&](uint32_t i) { return static_cast<uint32_t>(load_ordered_bf16(my_ptr, i)) == pivot; },
-            map_fn);
+        emit_vec_512<false>(my_ptr, my_len, my_start, &sm->gt_cnt, out_row + my_out_base, pred_gt, map_fn);
+      }
+      __syncthreads();
+    }
+
+    if (!exact_ge && my_eq_quota > 0u && my_eq_quota < local_eq) {
+      int32_t* const out_eq = out_row + my_out_base + local_gt;
+      if (cached) {
+        emit_deterministic_ties_vec_512<true>(
+            s_keys, my_len, my_start, pivot, my_eq_quota, sm->warp_sum, out_eq, map_fn);
+      } else {
+        emit_deterministic_ties_vec_512<false>(
+            my_ptr, my_len, my_start, pivot, my_eq_quota, sm->warp_sum, out_eq, map_fn);
       }
     }
   }
