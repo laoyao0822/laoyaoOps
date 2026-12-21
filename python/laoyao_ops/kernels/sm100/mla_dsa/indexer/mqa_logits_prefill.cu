@@ -246,11 +246,11 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
                ::"r"(to_shared(bar)), "r"(bytes)
                : "memory");
 }
@@ -270,7 +270,7 @@ __device__ __forceinline__ void mbar_wait_parity(uint64_t* bar, uint32_t parity)
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 0x989680;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 0x989680;\n\t"
       "@!p bra WAIT_%=;\n\t"
       "}"
       ::"r"(to_shared(bar)), "r"(parity)
@@ -1116,11 +1116,13 @@ __global__ void __launch_bounds__(512, 1) dsa_mqa_prefill_h32_d128_kernel(
     }
   }
 
-  pdl_trigger_secondary();
   __syncthreads();
   if (warp_id == 14u) {
     TCGen05::fence_after_thread_sync();
     TCGen05::dealloc(tmem_base, kTmemCols);
+    if (elect_one_lane()) {
+      pdl_trigger_secondary();
+    }
   }
 #else
   (void)tmap_q;
@@ -1412,11 +1414,13 @@ __global__ void __launch_bounds__(192, 1) dsa_mqa_prefill_general_kernel(
     mbar_wait_parity(&smem.drain_bar, 0u);
   }
 
-  pdl_trigger_secondary();
   __syncthreads();
   if (warp_id == 5u) {
     TCGen05::fence_after_thread_sync();
     TCGen05::dealloc(tmem_base, kTmemCols);
+    if (elect_one_lane()) {
+      pdl_trigger_secondary();
+    }
   }
 #else
   (void)tmap_q;

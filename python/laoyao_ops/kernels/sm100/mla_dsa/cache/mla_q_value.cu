@@ -575,7 +575,7 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_expect_tx_cta(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
                :: "r"(to_shared(bar)), "r"(bytes) : "memory");
 }
 
@@ -584,7 +584,7 @@ __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t parity) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra WAIT_CTA_%=;\n\t"
       "}"
       :: "r"(to_shared(bar)), "r"(parity) : "memory");
@@ -1272,7 +1272,6 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_64v_kernel(
 #endif
     mbar_wait_cta(mma_done_mbar, 0u);
     tc_fence_after();
-    if constexpr (!kSplitK) pdl_launch_dependents();
 
     float* s_epi = reinterpret_cast<float*>(pipe_base);
     const uint32_t lane = tid & 31u;
@@ -1332,7 +1331,6 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_64v_kernel(
           }
         }
       }
-      pdl_launch_dependents();
     } else {
 #if !LAOYAO_MLA_VG_MXFP8
       const __nv_bfloat16* gate_h =
@@ -1505,7 +1503,10 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_64v_kernel(
   }
 
   __syncthreads();
-  if (wid == 0u) tmem_dealloc_1cta<kTmemCols>(tmem_base);
+  if (wid == 0u) {
+    tmem_dealloc_1cta<kTmemCols>(tmem_base);
+    if (threadIdx.x == 0u) pdl_launch_dependents();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1691,7 +1692,6 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
 #if !LAOYAO_MLA_VG_MXFP8
     mbar_wait_cta(mma_done_mbar, 0u);
     tc_fence_after();
-    pdl_launch_dependents();
 
     // Stage BF16 pre-gate outputs into pipe_base (128 x (kBV + 8) BF16 = 18/34 KiB, 1 barrier!)
     // Use kEpiStride = kBV + 16 when kBV==128 so rows are 32B-aligned for 256-bit SMEM/GMEM ops!
@@ -1847,7 +1847,6 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
     if (p.gate_tma_ok != 0u) {
       mbar_wait_cta(gate_done_mbar, 0u);
     }
-    pdl_launch_dependents();
 
     const uint32_t gate_stage = num_tiles % kStages;
     const uint32_t last_stage = (num_tiles - 1u) % kStages;
@@ -1987,7 +1986,10 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
   }
 
   __syncthreads();
-  if (wid == 0u) tmem_dealloc_1cta<kTmemCols>(tmem_base);
+  if (wid == 0u) {
+    tmem_dealloc_1cta<kTmemCols>(tmem_base);
+    if (threadIdx.x == 0u) pdl_launch_dependents();
+  }
 }
 
 // ---------------------------------------------------------------------------

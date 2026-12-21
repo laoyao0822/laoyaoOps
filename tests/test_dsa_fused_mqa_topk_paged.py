@@ -49,6 +49,10 @@ from laoyao_ops import (
 )
 from laoyao_ops._core.workspace import clear_workspaces
 from laoyao_ops.api._dsa_mqa_topk_paged import dsa_fused_mqa_topk_paged
+from laoyao_ops.kernels.ref import (
+    dsa_indexer_mqa_logits_paged_ref,
+    dsa_indexer_q_quant_fold_ref,
+)
 from laoyao_ops.kernels.sm100.mla_dsa.indexer.fused_mqa_topk_paged import (
     dsa_fused_mqa_topk_paged_workspace_bytes,
     get_dsa_fused_mqa_topk_paged_aot_specs,
@@ -315,6 +319,175 @@ def _ref_chain(
 
     vc = torch.clamp(valid_lens, min=0, max=top_k).to(torch.int32)
     return topk_logical, vc
+
+
+def _ref_pytorch_fp32(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    *,
+    q_scales: Optional[torch.Tensor] = None,
+    weight_scale: Optional[float] = None,
+    kv_format: Optional[KVCacheFormat] = None,
+    top_k: int = 2048,
+    next_n: Optional[int] = None,
+    mx_scale: bool = True,
+    causal_verify: bool = True,
+    per_token_seq_lens: Optional[torch.Tensor] = None,
+    mla_block_table: Optional[torch.Tensor] = None,
+    mla_block_size: Optional[int] = None,
+    compact_to_front: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Independent pure-PyTorch FP32 reference (zero laoyao_ops GPU kernels!).
+
+    Returns `(ref_indices, ref_valid_counts, ref_logits_fp32)`.
+    """
+    dev = q.device
+    entry_bytes = int(kv_cache.size(2))
+    fmt = kv_format if kv_format is not None else (KVCacheFormat.MXFP4 if entry_bytes == 68 else KVCacheFormat.FP8_E4M3)
+    b = int(context_lens.size(0))
+    if q.ndim == 4:
+        q_dim = int(q.size(1))
+    else:
+        q_dim = next_n if next_n is not None else (int(context_lens.size(1)) if context_lens.ndim == 2 else 1)
+    t_rows = b * q_dim
+    block_size = int(kv_cache.size(1))
+    max_k_cap = int(block_table.size(1)) * block_size
+    valid_lens = _compute_valid_lens_1d(context_lens, b, q_dim, max_k_cap, causal_verify, per_token_seq_lens)
+
+    if t_rows == 0:
+        return (
+            torch.empty((0, top_k), dtype=torch.int32, device=dev),
+            torch.empty((0,), dtype=torch.int32, device=dev),
+            torch.empty((0, 0), dtype=torch.float32, device=dev),
+        )
+    max_vl = int(valid_lens.max().item())
+    if max_k_cap == 0 or max_vl == 0:
+        return (
+            torch.full((t_rows, top_k), -1, dtype=torch.int32, device=dev),
+            torch.zeros((t_rows,), dtype=torch.int32, device=dev),
+            torch.full((t_rows, max(1, max_vl)), float("-inf"), dtype=torch.float32, device=dev),
+        )
+
+    if q.dtype == torch.bfloat16:
+        ws = 1.0 if weight_scale is None else float(weight_scale)
+        q_3d = q.reshape(t_rows, int(q.size(-2)), int(q.size(-1)))
+        w_2d = weights.reshape(t_rows, int(q.size(-2)))
+        if fmt == KVCacheFormat.MXFP4:
+            q_quant, q_sc_ref, w_ref = dsa_indexer_q_quant_fold_ref(
+                q_3d, w_2d, ws, quant_format=fmt
+            )
+        else:
+            q_quant, w_ref = dsa_indexer_q_quant_fold_ref(
+                q_3d, w_2d, ws, quant_format=fmt
+            )
+            q_sc_ref = None
+    else:
+        q_quant = q.reshape(t_rows, int(q.size(-2)), int(q.size(-1)))
+        q_sc_ref = q_scales.reshape(t_rows, int(q.size(-2))) if q_scales is not None else None
+        w_ref = weights.reshape(t_rows, int(q.size(-2)))
+
+    max_seqlen_k = ((max_vl + block_size - 1) // block_size) * block_size
+    logits_f32 = dsa_indexer_mqa_logits_paged_ref(
+        q_quant,
+        kv_cache,
+        w_ref,
+        context_lens,
+        block_table,
+        q_scales=q_sc_ref,
+        kv_format=fmt,
+        next_n=q_dim,
+        max_seqlen_k=max_seqlen_k,
+        mx_scale=mx_scale,
+        out_dtype=torch.float32,
+        causal_verify=causal_verify,
+        per_token_seq_lens=per_token_seq_lens,
+    )
+
+    out_idx = torch.full((t_rows, top_k), -1, dtype=torch.int32, device=dev)
+    out_vc = torch.zeros((t_rows,), dtype=torch.int32, device=dev)
+    mla_bs = block_size if mla_block_size is None else mla_block_size
+    max_mla_blocks = int(mla_block_table.size(1)) if mla_block_table is not None else 0
+
+    vls_cpu = valid_lens.detach().cpu().tolist()
+    for r, vl in enumerate(vls_cpu):
+        if vl <= 0:
+            continue
+        if vl <= top_k:
+            logical = torch.arange(vl, dtype=torch.int32, device=dev)
+        else:
+            row_scores = logits_f32[r, :vl].clone()
+            row_scores = torch.where(torch.isnan(row_scores), torch.full_like(row_scores, float("-inf")), row_scores)
+            _, top_pos = torch.topk(row_scores, k=top_k, largest=True, sorted=True)
+            logical = top_pos.to(torch.int32)
+
+        if mla_block_table is None:
+            out_idx[r, : logical.numel()] = logical
+            out_vc[r] = logical.numel()
+        else:
+            req_i = r // q_dim
+            blk_idx = torch.div(logical, mla_bs, rounding_mode="floor")
+            tok_off = logical - blk_idx * mla_bs
+            in_bounds = (blk_idx >= 0) & (blk_idx < max_mla_blocks)
+            safe_blk = torch.where(in_bounds, blk_idx, torch.zeros_like(blk_idx))
+            phys_blk = mla_block_table[req_i, safe_blk.long()]
+            valid_map = in_bounds & (phys_blk >= 0)
+            mapped = torch.where(valid_map, phys_blk * mla_bs + tok_off, torch.full_like(logical, -1))
+            if compact_to_front:
+                kept = mapped[valid_map]
+                out_idx[r, : kept.numel()] = kept
+                out_vc[r] = kept.numel()
+            else:
+                out_idx[r, : mapped.numel()] = mapped
+                out_vc[r] = int(valid_map.sum().item())
+
+    return out_idx, out_vc, logits_f32
+
+
+def _assert_matches_pytorch_fp32_ref(
+    got_idx: torch.Tensor,
+    got_vc: torch.Tensor,
+    ref_idx: torch.Tensor,
+    ref_vc: torch.Tensor,
+    ref_logits: torch.Tensor,
+    valid_lens: torch.Tensor,
+    top_k: int,
+    label: str,
+    *,
+    min_recall: float = 0.99,
+) -> None:
+    """Verify fused GPU top-k output directly against independent PyTorch FP32 reference."""
+    assert got_idx.shape == ref_idx.shape and got_idx.dtype == torch.int32, f"{label}: idx shape/dtype mismatch"
+    assert got_vc.shape == ref_vc.shape and got_vc.dtype == torch.int32, f"{label}: vc shape/dtype mismatch"
+    assert torch.equal(got_vc.cpu(), ref_vc.cpu()), f"{label}: valid_counts mismatch vs FP32 PyTorch ref"
+    g_cpu = got_idx.detach().cpu()
+    r_cpu = ref_idx.detach().cpu()
+    vls = valid_lens.detach().cpu().tolist()
+    for row, vl in enumerate(vls):
+        vc = int(ref_vc[row].item())
+        if vl <= top_k:
+            assert torch.equal(g_cpu[row], r_cpu[row]), f"{label} row {row} short mismatch vs FP32 ref"
+            continue
+        assert bool((g_cpu[row, :vc] >= 0).all().item()), f"{label} row {row}: negative in valid prefix"
+        if vc < top_k:
+            assert bool((g_cpu[row, vc:] == -1).all().item()), f"{label} row {row}: non-(-1) in tail"
+        gs = set(g_cpu[row, :vc].tolist())
+        rs = set(r_cpu[row, :vc].tolist())
+        assert len(gs) == vc, f"{label} row {row}: duplicate indices in fused output"
+        recall = len(gs & rs) / max(vc, 1)
+        if recall < min_recall:
+            # Allow tie-boundary equality (when BF16 rounding ties near the k-th threshold).
+            row_l = ref_logits[row, :vl].float()
+            kth = float(torch.topk(row_l, k=top_k).values[-1].item())
+            got_scores = row_l[g_cpu[row, :vc].long()]
+            # Every selected key must be within BF16 rounding tolerance of the k-th threshold.
+            tol = max(abs(kth) * 0.02, 1e-2)
+            min_got = float(got_scores.min().item())
+            assert min_got >= kth - tol, (
+                f"{label} row {row}: recall={recall:.4f} < {min_recall} and min_got={min_got} < kth={kth} - {tol}"
+            )
 
 
 def _assert_exact_match(
@@ -1068,6 +1241,223 @@ def test_fail_fast_contracts_and_aot_specs(dev: torch.device) -> None:
     print("  OK")
 
 
+def test_pytorch_fp32_ref_and_non_div4_heads_regression(dev: torch.device) -> None:
+    """Verify against independent pure-PyTorch FP32 ref AND non-div-4 H FP8+BF16 deadlock regression."""
+    print("[9/11] Pure-PyTorch FP32 ref & non-div-4 H (1,3,5,7,13,31,33) FP8+BF16 regression...")
+    torch.manual_seed(9001)
+
+    # 1. Regression for Bug 2: fused_mqa_topk_paged_general_kernel with FP8_E4M3 + BF16 Q + vlen > top_k + H % 4 != 0
+    for h in (1, 3, 5, 7, 13, 31, 33):
+        for fmt in (KVCacheFormat.FP8_E4M3, KVCacheFormat.MXFP4):
+            b, q_dim, top_k = 2, 3, 64
+            s_list = [192, 320]  # both > top_k so general kernel enters top-k path
+            kv, bt, ctx = _make_kv_cache_and_table(s_list, fmt=fmt, block_size=64, dev=dev)
+            q_bf16 = _make_bf16_q(b, q_dim, h, dev)
+            w = torch.randn((b, q_dim, h), dtype=torch.float32, device=dev) * 0.5
+            got_i, got_v = dsa_fused_mqa_topk_paged(
+                q_bf16, kv, w, ctx, bt, weight_scale=0.125, kv_format=fmt, top_k=top_k
+            )
+            ref_i, ref_v, ref_l = _ref_pytorch_fp32(
+                q_bf16, kv, w, ctx, bt, weight_scale=0.125, kv_format=fmt, top_k=top_k
+            )
+            vl = _compute_valid_lens_1d(ctx, b, q_dim, int(bt.size(1)) * 64, True, None)
+            _assert_matches_pytorch_fp32_ref(
+                got_i, got_v, ref_i, ref_v, ref_l, vl, top_k,
+                f"fp32_ref_nondiv4({fmt.value},H={h})",
+            )
+
+    # 2. Fast-path pure-PyTorch FP32 ref verification (MXFP4 & FP8, BF16 Q & pre-quant, mixed varlen)
+    varlen = [0, 1, 3, 17, 63, 64, 65, 127, 255, 256, 257, 1023, 2049]
+    for fmt in (KVCacheFormat.MXFP4, KVCacheFormat.FP8_E4M3):
+        kv, bt, ctx = _make_kv_cache_and_table(varlen, fmt=fmt, block_size=64, dev=dev)
+        b = len(varlen)
+        for q_dim, top_k in ((1, 64), (3, 512), (7, 2048)):
+            q_bf16 = _make_bf16_q(b, q_dim, 32, dev)
+            w = torch.randn((b, q_dim, 32), dtype=torch.float32, device=dev) * 0.5
+            got_i, got_v = dsa_fused_mqa_topk_paged(
+                q_bf16, kv, w, ctx, bt, weight_scale=0.125, kv_format=fmt, top_k=top_k
+            )
+            ref_i, ref_v, ref_l = _ref_pytorch_fp32(
+                q_bf16, kv, w, ctx, bt, weight_scale=0.125, kv_format=fmt, top_k=top_k
+            )
+            vl = _compute_valid_lens_1d(ctx, b, q_dim, int(bt.size(1)) * 64, True, None)
+            _assert_matches_pytorch_fp32_ref(
+                got_i, got_v, ref_i, ref_v, ref_l, vl, top_k,
+                f"fp32_ref_varlen({fmt.value},Q={q_dim},K={top_k})",
+            )
+    print("  OK")
+
+
+def test_pdl_chained_context_lens_writer(dev: torch.device) -> None:
+    """Regression for Bug 3: GPU producer writes context_lens immediately before fused_mqa_topk_paged (PDL)."""
+    print("[10/11] PDL-chained context_lens writer stress (eager + CUDA Graph)...")
+    torch.manual_seed(9002)
+
+    for fmt in (KVCacheFormat.MXFP4, KVCacheFormat.FP8_E4M3):
+        b, q_dim, max_s = 16, 6, 8192
+        kv, bt, _ = _make_kv_cache_and_table([max_s] * b, fmt=fmt, shared_pool_blocks=256, dev=dev)
+        q_bf16 = _make_bf16_q(b, q_dim, 32, dev)
+        w = torch.randn((b, q_dim, 32), dtype=torch.float32, device=dev) * 0.5
+        ctx_dyn = torch.zeros((b,), dtype=torch.int32, device=dev)
+        ctx_src = torch.full((b,), max_s, dtype=torch.int32, device=dev)
+        out_i = torch.empty((b * q_dim, 2048), dtype=torch.int32, device=dev)
+        out_v = torch.empty((b * q_dim,), dtype=torch.int32, device=dev)
+        # Heavy GPU producer work to create real PDL overlap with fused_mqa_paged_fast_kernel
+        mat_a = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+        mat_b = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+        mat_c = torch.empty((1024, 1024), dtype=torch.bfloat16, device=dev)
+
+        def step_fn() -> None:
+            torch.mm(mat_a, mat_b, out=mat_c)
+            # Producer kernel writes context_lens immediately before fused_mqa_topk_paged!
+            torch.add(ctx_src, 0, out=ctx_dyn)
+            dsa_fused_mqa_topk_paged(
+                q_bf16, kv, w, ctx_dyn, bt,
+                weight_scale=0.125, kv_format=fmt, top_k=2048,
+                out_indices=out_i, out_valid_counts=out_v,
+            )
+
+        step_fn()
+        torch.cuda.synchronize(dev)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            step_fn()
+
+        schedules = [
+            [0] * b,
+            [128] * b,
+            [8192] * b,
+            [0, 1, 63, 64, 65, 257, 2048, 2049, 4096, 8192, 0, 17, 1023, 5000, 3000, 8192],
+            [4096] * b,
+            [0, 8192] * (b // 2),
+        ]
+        for idx, lens in enumerate(schedules):
+            ctx_src.copy_(torch.tensor(lens, dtype=torch.int32, device=dev))
+            ctx_dyn.zero_()  # Stale 0 before GPU producer writes lens -> catches missing PDL wait!
+            g.replay()
+            torch.cuda.synchronize(dev)
+            ref_i, ref_v = _ref_chain(q_bf16, kv, w, ctx_src, bt, weight_scale=0.125, kv_format=fmt, top_k=2048)
+            vl = _compute_valid_lens_1d(ctx_src, b, q_dim, int(bt.size(1)) * 64, True, None)
+            _assert_exact_match(out_i, out_v, ref_i, ref_v, vl, 2048, f"pdl_ctx({fmt.value},step={idx})")
+    print("  OK")
+
+
+def test_aux_stream_sm_contention_hang_stress(dev: torch.device) -> None:
+    """High-priority aux_stream (priority=-1) concurrent SM-contention hang stress test."""
+    print("[11/11] High-priority aux_stream (priority=-1) SM-contention hang stress...")
+    torch.manual_seed(9003)
+    aux_stream = torch.cuda.Stream(device=dev, priority=-1)
+    main_stream = torch.cuda.current_stream(dev)
+    ma = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    mb = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+
+    varlen = [0, 1, 3, 17, 63, 64, 65, 127, 255, 256, 257, 1023, 2049]
+    cases = []
+    for fmt in (KVCacheFormat.MXFP4, KVCacheFormat.FP8_E4M3):
+        kv, bt, ctx = _make_kv_cache_and_table(varlen, fmt=fmt, block_size=64, dev=dev)
+        q_fast = _make_bf16_q(len(varlen), 6, 32, dev)
+        w_fast = torch.randn((len(varlen), 6, 32), dtype=torch.float32, device=dev)
+        q_gen = _make_bf16_q(len(varlen), 2, 13, dev)
+        w_gen = torch.randn((len(varlen), 2, 13), dtype=torch.float32, device=dev)
+        cases.append((fmt, kv, bt, ctx, q_fast, w_fast, q_gen, w_gen))
+
+    for it in range(12):
+        with torch.cuda.stream(aux_stream):
+            _ = torch.mm(ma, mb)
+            _ = torch.mm(ma, mb)
+        with torch.cuda.stream(main_stream):
+            for fmt, kv, bt, ctx, q_fast, w_fast, q_gen, w_gen in cases:
+                dsa_fused_mqa_topk_paged(q_fast, kv, w_fast, ctx, bt, weight_scale=0.125, kv_format=fmt, top_k=512)
+                dsa_fused_mqa_topk_paged(q_gen, kv, w_gen, ctx, bt, weight_scale=0.125, kv_format=fmt, top_k=64)
+    torch.cuda.synchronize(dev)
+    print("  OK")
+
+
+def test_general_exact_ge_and_evicted_mla_remap_regression(dev: torch.device) -> None:
+    """Regressions for Agent 13 bugs in fused_mqa_topk_paged_general_kernel:
+    1. Coarse bin exact_ge (match_eq == rem) with both (ok & 0xFF) == 0 and (ok & 0xFF) > 0.
+    2. finalize_gen_remap with vlen <= max_mla_blocks * mla_block_size and evicted (-1) MLA blocks.
+    """
+    print("[12/12] General kernel exact_ge coarse-bin & evicted (-1) MLA block remap regressions...")
+    torch.manual_seed(9004)
+
+    # 1. Exact_ge coarse bin regression (FP8 mx_scale=False, H=8 general path, vlen=256, top_k=64)
+    #    score(k) = k_scale[k] because q=1, k=1 (dot=128) and w=1/(8*128).
+    #    bf16(2.0)=0x4000 -> ord 0xC000 (lo=0x00), bf16(2.5)=0x4020 -> ord 0xC020 (lo=0x20 > 0),
+    #    bf16(1.0)=0x3F80 -> ord 0xBF80 (hi=0xBF), bf16(16.0)=0x4180 -> ord 0xC180 (hi=0xC1).
+    for case_name, scales_256 in (
+        ("total_gt_0", [2.0] * 32 + [2.5] * 32 + [1.0] * 192),
+        ("total_gt_16", [16.0] * 16 + [2.0] * 24 + [2.5] * 24 + [1.0] * 192),
+    ):
+        b, q_dim, h, bs, top_k = 1, 1, 8, 64, 64
+        num_blocks = 5  # block 0 sink + blocks 1..4
+        pool = torch.zeros((num_blocks, bs * 132), dtype=torch.uint8, device=dev)
+        one_u8 = torch.ones((1,), dtype=torch.float8_e4m3fn, device=dev).view(torch.uint8).item()
+        sc_t = torch.tensor(scales_256, dtype=torch.float32, device=dev).view(4, bs)
+        for blk in range(4):
+            pool[blk + 1, : bs * 128].fill_(one_u8)
+            pool[blk + 1, bs * 128 : bs * 132].copy_(sc_t[blk].view(torch.uint8).reshape(bs * 4))
+        kv = pool.view(num_blocks, bs, 132)
+        q_t = torch.ones((b, q_dim, h, 128), dtype=torch.float8_e4m3fn, device=dev)
+        w = torch.full((b, q_dim, h), 1.0 / (h * 128.0), dtype=torch.float32, device=dev)
+        ctx = torch.tensor([256], dtype=torch.int32, device=dev)
+        bt = torch.tensor([[1, 2, 3, 4]], dtype=torch.int32, device=dev)
+        out_i = torch.full((1, top_k), -777, dtype=torch.int32, device=dev)
+        out_v = torch.full((1,), -777, dtype=torch.int32, device=dev)
+
+        got_i, got_v = dsa_fused_mqa_topk_paged(
+            q_t, kv, w, ctx, bt, kv_format=KVCacheFormat.FP8_E4M3, top_k=top_k, mx_scale=False,
+            out_indices=out_i, out_valid_counts=out_v,
+        )
+        assert int(got_v[0].item()) == top_k, f"{case_name}: bad vc={got_v[0].item()}"
+        got_sorted = torch.sort(got_i[0]).values.cpu().tolist()
+        assert got_sorted == list(range(64)), (
+            f"{case_name}: exact_ge corrupted output! got_sorted[:16]={got_sorted[:16]}, tail={got_sorted[-16:]}"
+        )
+
+    # 2. Evicted (-1) MLA block when vlen <= max_mla_blocks * mla_block_size (both short & top-k rows, compact=True/False)
+    for compact in (True, False):
+        for vlen, top_k in ((128, 256), (256, 64)):
+            b, q_dim, h, bs = 2, 2, 8, 64
+            kv, bt, ctx = _make_kv_cache_and_table([vlen, vlen], fmt=KVCacheFormat.FP8_E4M3, block_size=bs, dev=dev)
+            q_bf = _make_bf16_q(b, q_dim, h, dev)
+            w = torch.randn((b, q_dim, h), dtype=torch.float32, device=dev) * 0.5
+            n_mla_blks = vlen // bs  # max_mla_tok == vlen -> hits vlen <= max_mla_tok branch!
+            mla_bt = torch.arange(10, 10 + b * n_mla_blks, dtype=torch.int32, device=dev).view(b, n_mla_blks)
+            mla_bt[0, 0] = -1  # evicted block 0 for req 0!
+            mla_bt[1, -1] = -1  # evicted last block for req 1!
+            if n_mla_blks >= 3:
+                mla_bt[0, 2] = -1
+            got_i, got_v = dsa_fused_mqa_topk_paged(
+                q_bf, kv, w, ctx, bt, weight_scale=0.125, kv_format=KVCacheFormat.FP8_E4M3,
+                top_k=top_k, mla_block_table=mla_bt, mla_block_size=bs, compact_to_front=compact,
+            )
+            ref_i, ref_v, _ = _ref_pytorch_fp32(
+                q_bf, kv, w, ctx, bt, weight_scale=0.125, kv_format=KVCacheFormat.FP8_E4M3,
+                top_k=top_k, mla_block_table=mla_bt, mla_block_size=bs, compact_to_front=compact,
+            )
+            vl = _compute_valid_lens_1d(ctx, b, q_dim, int(bt.size(1)) * bs, True, None)
+            if vlen <= top_k:
+                _assert_exact_match(
+                    got_i, got_v, ref_i, ref_v, vl, top_k,
+                    f"evicted_mla_bt_short(vlen={vlen},K={top_k},compact={compact})",
+                    compact_to_front=compact, has_mla_bt=True,
+                )
+            else:
+                assert torch.equal(got_v.cpu(), ref_v.cpu()), (
+                    f"evicted_mla_bt(vlen={vlen},K={top_k},compact={compact}): vc got={got_v.tolist()} ref={ref_v.tolist()}"
+                )
+                g_cpu = got_i.cpu()
+                for row in range(b * q_dim):
+                    vc = int(got_v[row].item())
+                    if compact:
+                        assert bool((g_cpu[row, :vc] >= 0).all().item())
+                        assert bool((g_cpu[row, vc:] == -1).all().item())
+                    else:
+                        assert int((g_cpu[row] >= 0).sum().item()) == vc
+    print("  OK")
+
+
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA required"
     dev = torch.device("cuda:0")
@@ -1082,6 +1472,10 @@ def main() -> None:
     test_adversarial_distributions(dev)
     test_cuda_graph_capture_and_mutated_replay(dev)
     test_fail_fast_contracts_and_aot_specs(dev)
+    test_pytorch_fp32_ref_and_non_div4_heads_regression(dev)
+    test_pdl_chained_context_lens_writer(dev)
+    test_aux_stream_sm_contention_hang_stress(dev)
+    test_general_exact_ge_and_evicted_mla_remap_regression(dev)
 
     print("ALL test_dsa_fused_mqa_topk_paged TESTS PASSED!")
 

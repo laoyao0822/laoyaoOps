@@ -22,6 +22,7 @@ from laoyao_ops.kernels.ref import (
     moe_topk_routing_ref,
     moe_unpermute_combine_ref,
     mxfp8_quant_ref,
+    quantize_mxfp4_ref,
     unswizzle_ue8m0_32_4_4_ref,
 )
 
@@ -315,22 +316,77 @@ def test_moe_unpermute_combine() -> None:
 def test_pack_mxfp4_moe_weights() -> None:
     torch.manual_seed(704)
     dev = torch.device("cuda")
-    w1 = torch.randn((4, 128, 256), dtype=torch.bfloat16, device=dev)
-    w3 = torch.randn((4, 128, 256), dtype=torch.bfloat16, device=dev)
-    w2 = torch.randn((4, 256, 128), dtype=torch.bfloat16, device=dev)
+    # Non-neat shapes covering swizzled=True/False and layout="mega_moe" across BOTH w13 and w2 + exact scale bits
+    shapes = (
+        (1, 128, 128),
+        (3, 256, 384),
+        (5, 384, 512),
+        (7, 128, 640),
+    )
+    for e, inter, h in shapes:
+        w1 = torch.randn((e, inter, h), dtype=torch.bfloat16, device=dev)
+        w3 = torch.randn((e, inter, h), dtype=torch.bfloat16, device=dev)
+        w2 = torch.randn((e, h, inter), dtype=torch.bfloat16, device=dev)
+        w13_cat = torch.cat([w1, w3], dim=1).contiguous()
 
-    w13_q, w13_sf, w2_q, w2_sf = ops.pack_mxfp4_moe_weights(w1, w3, w2, swizzled=True)
-    assert w13_q.shape == (4, 256, 128) and w13_q.dtype == torch.uint8
-    assert w13_sf.shape == (4, 256, 8) and w13_sf.dtype == torch.uint8
-    assert w2_q.shape == (4, 256, 64) and w2_q.dtype == torch.uint8
-    assert w2_sf.shape == (4, 256, 4) and w2_sf.dtype == torch.uint8
+        for swizzled in (True, False):
+            w13_q, w13_sf, w2_q, w2_sf = ops.pack_mxfp4_moe_weights(w1, w3, w2, swizzled=swizzled)
+            ref_w13_q, ref_w13_sf = quantize_mxfp4_ref(w13_cat, swizzled=swizzled)
+            ref_w2_q, ref_w2_sf = quantize_mxfp4_ref(w2, swizzled=swizzled)
 
-    # Verify non-interleaved [gate; up] round-trip fidelity
-    w13_deq = dequantize_mxfp4_ref(w13_q, w13_sf, swizzled=True)
-    w13_orig = torch.cat([w1, w3], dim=1).float()
-    cos = torch.nn.functional.cosine_similarity(w13_deq.flatten(), w13_orig.flatten(), dim=0).item()
-    assert cos > 0.985, f"MXFP4 roundtrip cosine too low: {cos}"
-    print(f"[PASS] test_pack_mxfp4_moe_weights (roundtrip cos={cos:.5f})")
+            assert w13_q.shape == (e, 2 * inter, h // 2) and w13_q.dtype == torch.uint8
+            assert w13_sf.shape == ref_w13_sf.shape and w13_sf.dtype == torch.uint8
+            assert w2_q.shape == (e, h, inter // 2) and w2_q.dtype == torch.uint8
+            assert w2_sf.shape == ref_w2_sf.shape and w2_sf.dtype == torch.uint8
+
+            # Bit-exact packed FP4 nibbles & UE8M0 scale bits for BOTH w13 and w2
+            assert torch.equal(w13_q, ref_w13_q), f"w13_q bit mismatch shape={(e, inter, h)} sw={swizzled}"
+            assert torch.equal(w13_sf, ref_w13_sf), f"w13_sf exact scale bits mismatch shape={(e, inter, h)} sw={swizzled}"
+            assert torch.equal(w2_q, ref_w2_q), f"w2_q bit mismatch shape={(e, inter, h)} sw={swizzled}"
+            assert torch.equal(w2_sf, ref_w2_sf), f"w2_sf exact scale bits mismatch shape={(e, inter, h)} sw={swizzled}"
+
+            # Dequantized round-trip fidelity (rel_l2) for both w13 and w2
+            w13_deq = dequantize_mxfp4_ref(w13_q, w13_sf, swizzled=swizzled)
+            w2_deq = dequantize_mxfp4_ref(w2_q, w2_sf, swizzled=swizzled)
+            rel13 = (w13_deq - w13_cat.float()).norm().item() / w13_cat.float().norm().item()
+            rel2 = (w2_deq - w2.float()).norm().item() / w2.float().norm().item()
+            assert rel13 < 0.20 and rel2 < 0.20, f"roundtrip rel_l2 too high: w13={rel13:.4f} w2={rel2:.4f}"
+
+        # Verify mega_moe 8-row interleaved [gate:8, up:8] + UTCCP MN-major int32 scale bits
+        m_w13_q, m_w13_sf, m_w2_q, m_w2_sf = ops.pack_mxfp4_moe_weights(w1, w3, w2, layout="mega_moe")
+        lin_w13_q, lin_w13_sf = quantize_mxfp4_ref(w13_cat, swizzled=False)
+        lin_w2_q, lin_w2_sf = quantize_mxfp4_ref(w2, swizzled=False)
+        assert m_w13_q.shape == (e, 2 * inter, h // 2) and m_w13_sf.dtype == torch.int32
+        assert m_w13_sf.shape == (e, 2 * inter, h // 128)
+        st0, st1, st2 = m_w13_sf.stride()
+        assert st1 == 1 and (h // 128 == 1 or st2 == 2 * inter) and (e == 1 or st0 == 2 * inter * (h // 128))
+        assert m_w2_q.shape == (e, h, inter // 2) and m_w2_sf.dtype == torch.int32
+        assert m_w2_sf.shape == (e, h, inter // 128)
+        st0, st1, st2 = m_w2_sf.stride()
+        assert st1 == 1 and (inter // 128 == 1 or st2 == h) and (e == 1 or st0 == h * (inter // 128))
+        def _unpack_utccp_sf(sf_i32: torch.Tensor) -> torch.Tensor:
+            ee, nn, kp = sf_i32.shape
+            return (
+                sf_i32.contiguous()
+                .reshape(ee, nn // 128, 32, 4, kp)
+                .transpose(2, 3)
+                .reshape(ee, nn, kp)
+                .contiguous()
+                .view(torch.uint8)
+            )
+
+        assert torch.equal(m_w2_q, lin_w2_q), f"mega_moe w2_q mismatch shape={(e, inter, h)}"
+        # Unpack UTCCP int32 MN-major scale bits -> exact byte match against linear UE8M0 scales!
+        assert torch.equal(_unpack_utccp_sf(m_w2_sf), lin_w2_sf), f"mega_moe w2_sf exact scale bits mismatch shape={(e, inter, h)}"
+        # Uninterleave 8-row [gate:8, up:8] -> verify exact byte match for w13_q and w13_sf!
+        unint_q = m_w13_q.view(e, inter // 8, 2, 8, h // 2)
+        assert torch.equal(unint_q[:, :, 0].reshape(e, inter, h // 2), lin_w13_q[:, :inter])
+        assert torch.equal(unint_q[:, :, 1].reshape(e, inter, h // 2), lin_w13_q[:, inter:])
+        unint_sf = _unpack_utccp_sf(m_w13_sf).view(e, inter // 8, 2, 8, h // 32)
+        assert torch.equal(unint_sf[:, :, 0].reshape(e, inter, h // 32), lin_w13_sf[:, :inter])
+        assert torch.equal(unint_sf[:, :, 1].reshape(e, inter, h // 32), lin_w13_sf[:, inter:])
+
+    print("[PASS] test_pack_mxfp4_moe_weights")
 
 
 def test_unified_moe_wave1_cuda_graph() -> None:

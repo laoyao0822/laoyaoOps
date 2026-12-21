@@ -767,6 +767,59 @@ def test_fail_fast_contracts() -> None:
     print("[PASS] test_fail_fast_contracts")
 
 
+def test_prime_varlen_and_aux_stream_contention() -> None:
+    """Prime/non-divisible shapes, extreme mixed varlen valid_counts, and priority=-1 aux_stream contention."""
+    torch.manual_seed(1105)
+    dev = torch.device("cuda")
+    block_size = 64
+    num_blocks = 48
+    varlen = [0, 1, 3, 17, 63, 64, 65, 127, 255, 256, 257, 1023, 2049]
+    t_v = len(varlen)
+    vc_v = torch.tensor(varlen, dtype=torch.int32, device=dev)
+
+    for h in (7, 13, 31, 96):
+        # FP8
+        q8, kv8, pt8 = _make_fp8_inputs(t_v, h, 2049, num_blocks, block_size, dev)
+        pt8[4, :128] = -1  # all-(-1) first chunk
+        pt8[7, ::7] = -1
+        qs = torch.tensor([0.5], dtype=torch.float32, device=dev)
+        ks = torch.tensor([1.2], dtype=torch.float32, device=dev)
+        go8, gl8 = sparse_mla_fwd_fp8(q8, kv8, pt8, valid_counts=vc_v, q_scale=qs, k_scale=ks, return_lse=True)
+        ro8, rl8 = sparse_mla_fwd_ref(
+            q8, kv8, pt8, valid_counts=vc_v, q_scale=qs, k_scale=ks,
+            kv_format=KVCacheFormat.FP8_E4M3, block_size=block_size, return_lse=True,
+        )
+        _check_out_and_lse(go8, gl8, ro8, rl8, is_fp8=True, label=f"fp8 prime varlen H={h}")
+
+        # BF16
+        qb, kvb, ptb = _make_bf16_inputs(t_v, h, 2049, num_blocks, block_size, dev)
+        ptb[4, :128] = -1
+        ptb[7, ::7] = -1
+        gob, glb = sparse_mla_fwd_bf16(qb, kvb, ptb, valid_counts=vc_v, return_lse=True)
+        rob, rlb = sparse_mla_fwd_ref(
+            qb, kvb, ptb, valid_counts=vc_v,
+            kv_format=KVCacheFormat.BF16, block_size=block_size, return_lse=True,
+        )
+        _check_out_and_lse(gob, glb, rob, rlb, is_fp8=False, label=f"bf16 prime varlen H={h}")
+
+    # High-priority aux_stream (priority=-1) concurrent SM-contention hang stress
+    aux_stream = torch.cuda.Stream(device=dev, priority=-1)
+    main_stream = torch.cuda.current_stream(dev)
+    ma = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    mb = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    q8s, kv8s, pt8s = _make_fp8_inputs(t_v, 96, 2049, num_blocks, block_size, dev)
+    qbs, kvbs, ptbs = _make_bf16_inputs(t_v, 96, 2049, num_blocks, block_size, dev)
+    for _ in range(15):
+        with torch.cuda.stream(aux_stream):
+            _ = torch.mm(ma, mb)
+            _ = torch.mm(ma, mb)
+        with torch.cuda.stream(main_stream):
+            sparse_mla_fwd_fp8(q8s, kv8s, pt8s, valid_counts=vc_v, return_lse=True)
+            sparse_mla_fwd_bf16(qbs, kvbs, ptbs, valid_counts=vc_v, return_lse=True)
+    torch.cuda.synchronize(dev)
+    print("[PASS] test_prime_varlen_and_aux_stream_contention")
+
+
 def main() -> None:
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported at runtime"
     test_aot_specs_and_workspace()
@@ -791,6 +844,7 @@ def main() -> None:
     test_wave_cliff_tail_split()
     test_cuda_graphs()
     test_fail_fast_contracts()
+    test_prime_varlen_and_aux_stream_contention()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
     print("ALL SPARSE MLA (FP8 & BF16) TESTS PASSED!")
 

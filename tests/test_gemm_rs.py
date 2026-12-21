@@ -26,6 +26,7 @@ from laoyao_ops import (
     create_lamport_comm_buffer,
     gemm_reduce_scatter,
     lamport_all_gather,
+    lamport_all_gather_2d_batch,
     lamport_reduce_scatter,
 )
 
@@ -121,13 +122,20 @@ def test_gemm_rs_fail_fast_contracts() -> None:
             a_ok, b_ok, buf, out=torch.empty((16, 128), dtype=torch.float16, device=dev)
         )
 
-    # stage_bytes too small for even 1 row
+    # stage_bytes too small for even 1 row (including odd stage_packs forcing P2P even with mc_base != 0)
     tiny_buf = _dummy_buf(dev, world_size=8, stage_bytes=1024)
     with pytest.raises(ValueError, match="too small"):
         gemm_reduce_scatter(
             torch.zeros((8 * 4, 64), dtype=torch.bfloat16, device=dev),
             torch.zeros((7168, 64), dtype=torch.bfloat16, device=dev),
             tiny_buf,
+        )
+    odd_mc_buf = _dummy_buf(dev, world_size=8, stage_bytes=272, mc_base=4096)
+    with pytest.raises(ValueError, match="too small"):
+        gemm_reduce_scatter(
+            torch.zeros((8 * 4, 64), dtype=torch.bfloat16, device=dev),
+            torch.zeros((16, 64), dtype=torch.bfloat16, device=dev),
+            odd_mc_buf,
         )
 
     # Bad max_ctas
@@ -293,19 +301,26 @@ def _run_distributed_tests() -> None:
                 out, ref_e, ref_s, f"exact P={p} K={k} N={n}", exact_zero_err=True
             )
 
-        # 2. Comprehensive random BF16 sweep covering production & edge shapes
+        # 2. Comprehensive random BF16 sweep covering production, prime/non-divisible & edge shapes
         sweep_cases = [
             (1, 128, 128),
+            (3, 128, 256),
             (6, 1536, 7168),
             (7, 128, 128),
+            (13, 256, 512),
             (16, 1536, 7168),
+            (31, 256, 512),
             (32, 1536, 7168),
             (48, 1536, 7168),
+            (63, 256, 512),
             (64, 1536, 7168),
+            (65, 256, 512),
             (96, 1536, 7168),
+            (127, 256, 512),
             (128, 1536, 7168),
             (192, 768, 7168),
             (192, 1536, 7168),
+            (193, 256, 512),
             (257, 1536, 7168),
             (288, 768, 7168),
             (288, 1536, 7168),
@@ -556,10 +571,13 @@ def _run_distributed_tests() -> None:
                 _assert_gemm_rs_close(out_2s, ref_e, ref_s, f"2stage64 eager P={p_2s} cap={cap_2s}")
             del buf_2s64
 
-            # 8. Bug 1 & Bug 2 regression: async skewed P=4096 BF16 mc_chunked (ns=2 & ns=3, zero host sync)
-            #    and concurrent aux_stream heavy GEMM contention.
+            # 8. Async skewed P=4096 BF16 mc_chunked (ns=2 & ns=3) + high-priority aux_stream
+            #    concurrent heavy GEMM + lamport_all_gather_2d_batch SM-contention + large max_ctas clamping.
             if rank == 0:
-                print(f"[W={world_size}] 8/8 async skewed P=4096 + concurrent aux_stream stress ...", flush=True)
+                print(
+                    f"[W={world_size}] 8/9 async skewed P=4096 + high-prio aux_stream AG2D/GEMM stress ...",
+                    flush=True,
+                )
             p_st, k_st, n_st = 4096, 1536, 7168
             torch.manual_seed(18000 + rank * 41)
             a_st0 = torch.randn((world_size * p_st, k_st), dtype=torch.bfloat16, device=dev) * (1.0 / (k_st**0.5))
@@ -574,7 +592,7 @@ def _run_distributed_tests() -> None:
             big_a = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
             big_b = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
             big_c = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
-            aux_stream = torch.cuda.Stream(device=dev)
+            aux_stream = torch.cuda.Stream(device=dev, priority=-1)
             main_stream = torch.cuda.current_stream(dev)
             ev_s, ev_e = torch.cuda.Event(), torch.cuda.Event()
 
@@ -600,7 +618,185 @@ def _run_distributed_tests() -> None:
                 torch.cuda.synchronize(dev)
                 _assert_gemm_rs_close(out_st0, ref_st0_e, ref_st0_s, f"bf16 skewed P=4096 {tag} even")
                 _assert_gemm_rs_close(out_st1, ref_st1_e, ref_st1_s, f"bf16 skewed P=4096 {tag} odd")
-            del buf_2s_st
+
+            # High-priority aux_stream concurrent heavy GEMM + lamport_all_gather_2d_batch ABBA stress
+            # across Direct (P=288) & Chunked (P=4096) with default & >UINT32_MAX max_ctas clamping!
+            import torch.distributed._symmetric_memory as symm_mem
+
+            aux_buf = create_lamport_comm_buffer(
+                group, stage_bytes=16 * 1024 * 1024, device=dev, use_multicast=True, num_stages=2
+            )
+            seg_rows, seg_cols = 512, 4096
+            symm_2d = symm_mem.empty((world_size * seg_rows, seg_cols), dtype=torch.uint8, device=dev)
+            hdl_2d = symm_mem.rendezvous(symm_2d, group=group)
+            mc_2d = int(hdl_2d.multicast_ptr)
+            src_2d = torch.randint(0, 255, (seg_rows, seg_cols), dtype=torch.uint8, device=dev)
+            ref_2d = torch.empty((world_size * seg_rows, seg_cols), dtype=torch.uint8, device=dev)
+            _ALL_GATHER_FN(ref_2d, src_2d)
+
+            a_d288 = torch.randn((world_size * 288, k_st), dtype=torch.bfloat16, device=dev) * (1.0 / (k_st**0.5))
+            out_d288 = torch.empty((288, n_st), dtype=torch.bfloat16, device=dev)
+            ref_d288_e, ref_d288_s = _ref_gemm_rs_fp32(a_d288, b_st, rank, world_size)
+            huge_cap = (1 << 32) + 1
+
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+            for step in range(16):
+                cap_s = None if (step & 1) == 0 else huge_cap
+                use_direct = (step & 2) == 0
+                ev_s.record(main_stream)
+                aux_stream.wait_event(ev_s)
+                if ((rank + step) & 1) == 0:
+                    with torch.cuda.stream(aux_stream):
+                        torch.mm(big_a, big_b, out=big_c)
+                        lamport_all_gather_2d_batch(
+                            [src_2d], [symm_2d], [mc_2d], aux_buf, max_ctas=24, barrier_slot=1
+                        )
+                        ev_e.record(aux_stream)
+                    if use_direct:
+                        gemm_reduce_scatter(a_d288, b_st, buf, out=out_d288, max_ctas=cap_s)
+                    else:
+                        gemm_reduce_scatter(a_st0, b_st, buf_2s_st, out=out_st0, max_ctas=cap_s)
+                else:
+                    if use_direct:
+                        gemm_reduce_scatter(a_d288, b_st, buf, out=out_d288, max_ctas=cap_s)
+                    else:
+                        gemm_reduce_scatter(a_st0, b_st, buf_2s_st, out=out_st0, max_ctas=cap_s)
+                    with torch.cuda.stream(aux_stream):
+                        torch.mm(big_a, big_b, out=big_c)
+                        lamport_all_gather_2d_batch(
+                            [src_2d], [symm_2d], [mc_2d], aux_buf, max_ctas=24, barrier_slot=1
+                        )
+                        ev_e.record(aux_stream)
+                main_stream.wait_event(ev_e)
+            torch.cuda.synchronize(dev)
+            _assert_gemm_rs_close(out_d288, ref_d288_e, ref_d288_s, "bf16 hi-prio aux Direct288")
+            _assert_gemm_rs_close(out_st0, ref_st0_e, ref_st0_s, "bf16 hi-prio aux Chunked4096")
+            assert torch.equal(symm_2d, ref_2d), "bf16 hi-prio aux AG2D mismatch"
+            del symm_2d, hdl_2d, aux_buf, buf_2s_st
+
+        # 9. Deterministic P2P local-CTA barrier regression (`tiles_per_chunk < cta_cap`, odd stage_packs,
+        #    poison-filled out & rank skew) + oversized max_ctas clamping + cross-stream _get_local_state init.
+        if rank == 0:
+            print(
+                f"[W={world_size}] 9/9 deterministic P2P local-CTA barrier, odd stage_packs & cross-stream init ...",
+                flush=True,
+            )
+        p_p2p, k_p2p, n_p2p = 512, 16384, 256
+        hi_stream = torch.cuda.Stream(device=dev, priority=-1)
+        cur_stream = torch.cuda.current_stream(dev)
+        ev_p0, ev_p1 = torch.cuda.Event(), torch.cuda.Event()
+        skew_big_a = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+        skew_big_b = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+        skew_big_c = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
+
+        # 9a. Odd stage_packs P2P on full WORLD (also tests >UINT32_MAX max_ctas clamping on P2P)
+        p2p_odd_buf = create_lamport_comm_buffer(
+            group, stage_bytes=2 * 1024 * 1024 + 16, device=dev, use_multicast=False
+        )
+        torch.manual_seed(22000 + rank * 19)
+        a_p2p = (
+            torch.randn((world_size * p_p2p, k_p2p), dtype=torch.bfloat16, device=dev)
+            * (1.0 / (k_p2p**0.5))
+        ).contiguous()
+        b_p2p = torch.randn((n_p2p, k_p2p), dtype=torch.bfloat16, device=dev)
+        ref_p2p_fp32 = torch.empty((p_p2p, n_p2p), dtype=torch.float32, device=dev)
+        _REDUCE_SCATTER_FN(ref_p2p_fp32, torch.mm(a_p2p.float(), b_p2p.float().t()))
+        ref_p2p_e, ref_p2p_s = _ref_gemm_rs_fp32(a_p2p, b_p2p, rank, world_size)
+        out_p2p = torch.empty((p_p2p, n_p2p), dtype=torch.bfloat16, device=dev)
+        for rep in range(6):
+            out_p2p.fill_(77.0)
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+            if rank == 0:
+                ev_p0.record(cur_stream)
+                hi_stream.wait_event(ev_p0)
+                with torch.cuda.stream(hi_stream):
+                    for _ in range(4):
+                        torch.mm(skew_big_a, skew_big_b, out=skew_big_c)
+                    ev_p1.record(hi_stream)
+            cap_p2p = ((1 << 32) + 1) if rep == 5 else 24
+            gemm_reduce_scatter(a_p2p, b_p2p, p2p_odd_buf, out=out_p2p, max_ctas=cap_p2p)
+            if rank == 0:
+                cur_stream.wait_event(ev_p1)
+            torch.cuda.synchronize(dev)
+            diff = (out_p2p.float() - ref_p2p_fp32).abs()
+            max_abs = diff.max().item()
+            rel_l2 = (diff.pow(2).sum().sqrt() / ref_p2p_fp32.pow(2).sum().sqrt().clamp_min(1e-6)).item()
+            assert max_abs < 0.25 and rel_l2 < 0.01, (
+                f"bf16 P2P W={world_size} rep={rep}: max_abs={max_abs:.4f}, rel_l2={rel_l2:.6f}"
+            )
+            _assert_gemm_rs_close(out_p2p, ref_p2p_e, ref_p2p_s, f"bf16 P2P W={world_size} rep={rep}")
+        del p2p_odd_buf
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+
+        # 9b. Cross-stream _get_local_state first-init safety: initialize local_state on main_stream
+        #     and immediately launch gemm_reduce_scatter on hi_stream with NO cross-stream event!
+        from laoyao_ops.api._gemm_rs import _get_local_state
+
+        fresh_buf = create_lamport_comm_buffer(
+            group, stage_bytes=2 * 1024 * 1024, device=dev, use_multicast=buf.use_multicast
+        )
+        a_fr = torch.randn((world_size * 16, 128), dtype=torch.bfloat16, device=dev) * (1.0 / (128**0.5))
+        b_fr = torch.randn((128, 128), dtype=torch.bfloat16, device=dev)
+        ref_fr_e, ref_fr_s = _ref_gemm_rs_fp32(a_fr, b_fr, rank, world_size)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+        _ = _get_local_state(fresh_buf)
+        with torch.cuda.stream(hi_stream):
+            out_fr = gemm_reduce_scatter(a_fr, b_fr, fresh_buf)
+            ev_p1.record(hi_stream)
+        cur_stream.wait_event(ev_p1)
+        out_fr2 = gemm_reduce_scatter(a_fr, b_fr, fresh_buf)
+        torch.cuda.synchronize(dev)
+        _assert_gemm_rs_close(out_fr, ref_fr_e, ref_fr_s, "bf16 fresh_buf hi_stream")
+        _assert_gemm_rs_close(out_fr2, ref_fr_e, ref_fr_s, "bf16 fresh_buf main_stream")
+        del fresh_buf
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+
+        # 9c. W=2 deterministic P2P repro (run last so subgroup symm_mem allocations never skew
+        #     subsequent WORLD symm_mem rendezvous): tiles_per_chunk=4 < max_ctas=16 so CTAs 4..7
+        #     are idle during GEMM yet execute the p.out reduction loop!
+        sub_g = dist.new_group([0, 1]) if world_size > 2 else group
+        if rank in (0, 1):
+            p2p_w2_buf = create_lamport_comm_buffer(
+                sub_g, stage_bytes=2 * 1024 * 1024 + 16, device=dev, use_multicast=False
+            )
+            torch.manual_seed(23000 + rank * 23)
+            a_w2 = (
+                torch.randn((2 * p_p2p, k_p2p), dtype=torch.bfloat16, device=dev)
+                * (1.0 / (k_p2p**0.5))
+            ).contiguous()
+            b_w2 = torch.randn((n_p2p, k_p2p), dtype=torch.bfloat16, device=dev)
+            ref_w2_fp32 = torch.empty((p_p2p, n_p2p), dtype=torch.float32, device=dev)
+            _REDUCE_SCATTER_FN(ref_w2_fp32, torch.mm(a_w2.float(), b_w2.float().t()), group=sub_g)
+            out_w2 = torch.empty((p_p2p, n_p2p), dtype=torch.bfloat16, device=dev)
+            for rep in range(8):
+                out_w2.fill_(77.0)
+                torch.cuda.synchronize(dev)
+                dist.barrier(group=sub_g)
+                if rank == 0:
+                    ev_p0.record(cur_stream)
+                    hi_stream.wait_event(ev_p0)
+                    with torch.cuda.stream(hi_stream):
+                        for _ in range(6):
+                            torch.mm(skew_big_a, skew_big_b, out=skew_big_c)
+                        ev_p1.record(hi_stream)
+                gemm_reduce_scatter(a_w2, b_w2, p2p_w2_buf, out=out_w2, max_ctas=16)
+                if rank == 0:
+                    cur_stream.wait_event(ev_p1)
+                torch.cuda.synchronize(dev)
+                diff = (out_w2.float() - ref_w2_fp32).abs()
+                max_abs = diff.max().item()
+                rel_l2 = (diff.pow(2).sum().sqrt() / ref_w2_fp32.pow(2).sum().sqrt().clamp_min(1e-6)).item()
+                assert max_abs < 0.25 and rel_l2 < 0.01, (
+                    f"bf16 P2P W=2 rep={rep}: max_abs={max_abs:.4f}, rel_l2={rel_l2:.6f}"
+                )
+            del p2p_w2_buf
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
 
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)

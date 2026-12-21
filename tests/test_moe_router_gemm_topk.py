@@ -130,13 +130,13 @@ def test_kimi_k3_shapes_and_modes() -> None:
     w_bf16x2 = ops.pack_fp32_router_weight_bf16x2(w_fp32)
     bias = torch.randn((n,), dtype=torch.float32, device=dev) * 0.05
 
-    # Sweep M across SIMT, 1-CTA, 2-CTA, split-K, and multi-wave regimes
-    for m in (0, 1, 2, 4, 6, 8, 16, 32, 48, 64, 96, 128, 192, 256, 288, 384, 512, 1024):
+    # Sweep M across SIMT, 1-CTA, 2-CTA, split-K, non-divisible edge tiles, and multi-wave regimes
+    for m in (0, 1, 2, 3, 4, 6, 7, 8, 13, 16, 31, 32, 48, 63, 64, 65, 96, 127, 128, 192, 193, 256, 288, 289, 384, 512, 1024):
         x = torch.randn((m, k), dtype=torch.bfloat16, device=dev)
 
         # 1. BF16 weight (default max_ctas=None + constrained max_ctas)
         ref_wb, ref_ib = _ref_fused(x, w_bf16, bias, top_k=top_k, routed_scaling_factor=2.446)
-        ctas_list = [None, 28, 32, 36, 48] if m in (1, 16, 96, 192, 288, 512) else [None, 32]
+        ctas_list = [None, 7, 28, 32, 36, 48] if m in (1, 13, 63, 192, 193, 288, 289, 512) else [None, 32]
         for mc in ctas_list:
             gw, gi = moe_router_gemm_topk(
                 x, w_bf16, bias, top_k=top_k, routed_scaling_factor=2.446, max_ctas=mc
@@ -144,7 +144,7 @@ def test_kimi_k3_shapes_and_modes() -> None:
             _check_routing_close(gw, gi, ref_wb, ref_ib, f"k3_bf16 M={m} max_ctas={mc}", exact_ids=False)
 
         # 2. Exact FP32 weight (3xBF16 tcgen05 / SIMT)
-        if m in (0, 1, 4, 16, 48, 96, 192, 288, 512):
+        if m in (0, 1, 3, 7, 13, 16, 31, 48, 63, 65, 96, 127, 192, 193, 288, 289, 512):
             ref_wf, ref_if = _ref_fused(x, w_fp32, bias, top_k=top_k, routed_scaling_factor=2.446)
             for mc in ([None, 28, 36, 48] if m in (16, 192, 288) else [None, 32]):
                 gw, gi = moe_router_gemm_topk(
@@ -453,6 +453,107 @@ def test_cuda_graph_repeated_replay() -> None:
     print("[PASS] test_cuda_graph_repeated_replay")
 
 
+def test_many_cuda_graphs_and_concurrent_streams() -> None:
+    """Regression: >20 distinct CUDA Graphs + concurrent high-prio aux_stream + small M=1,N<=64 multi-stream."""
+    torch.manual_seed(2031)
+    dev = torch.device("cuda")
+    cudart = ctypes.CDLL("libcudart.so")
+    n, k, top_k = 896, 7168, 16
+    w = torch.randn((n, k), dtype=torch.bfloat16, device=dev) * (k ** -0.5)
+    bias = torch.randn((n,), dtype=torch.float32, device=dev) * 0.05
+
+    # 1. Capture 24 distinct CUDA Graphs on 24 streams (exceeds old 16-slot counter ring!)
+    #    Verify EVERY graph has exact 1 kernel node (zero memset) and zero counter poisoning under concurrent replay.
+    num_graphs = 24
+    streams = [torch.cuda.Stream(device=dev) for _ in range(num_graphs)]
+    graphs = []
+    xs, ows, ois, ref_ws, ref_is = [], [], [], [], []
+    # Mix cooperative (M=192) and multi-wave (M=512) graphs at max_ctas=28
+    for i in range(num_graphs):
+        m_i = 512 if (i % 2 == 0) else 192
+        xi = torch.randn((m_i, k), dtype=torch.bfloat16, device=dev)
+        owi = torch.empty((m_i, top_k), dtype=torch.float32, device=dev)
+        oii = torch.empty((m_i, top_k), dtype=torch.int32, device=dev)
+        rwi, rii = _ref_fused(xi, w, bias, top_k=top_k, routed_scaling_factor=2.446)
+        xs.append(xi)
+        ows.append(owi)
+        ois.append(oii)
+        ref_ws.append(rwi)
+        ref_is.append(rii)
+
+        with torch.cuda.stream(streams[i]):
+            moe_router_gemm_topk(
+                xi, w, bias, top_k=top_k, routed_scaling_factor=2.446,
+                max_ctas=28, out_weights=owi, out_ids=oii,
+            )
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g, stream=streams[i]):
+            moe_router_gemm_topk(
+                xi, w, bias, top_k=top_k, routed_scaling_factor=2.446,
+                max_ctas=28, out_weights=owi, out_ids=oii,
+            )
+        num_nodes = ctypes.c_size_t(0)
+        assert cudart.cudaGraphGetNodes(ctypes.c_void_p(g.raw_cuda_graph()), None, ctypes.byref(num_nodes)) == 0
+        assert num_nodes.value == 1, f"graph[{i}]: expected 1 kernel node, got {num_nodes.value}"
+        graphs.append(g)
+    torch.cuda.synchronize()
+
+    # Concurrent replay across streams (including 0 vs 16, 1 vs 17, ...) + high-priority aux_stream GEMM
+    aux_stream = torch.cuda.Stream(device=dev, priority=-1)
+    ga = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+    gb = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+    gc = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
+    for rep in range(15):
+        for i in range(num_graphs):
+            ows[i].fill_(float("nan"))
+            ois[i].fill_(-999)
+        ev = torch.cuda.Event()
+        with torch.cuda.stream(aux_stream):
+            torch.mm(ga, gb, out=gc)
+            ev.record(aux_stream)
+        for i in range(num_graphs):
+            streams[i].wait_event(ev)
+        with torch.cuda.stream(aux_stream):
+            torch.mm(ga, gb, out=gc)
+        for i in range(num_graphs):
+            with torch.cuda.stream(streams[i]):
+                graphs[i].replay()
+        torch.cuda.synchronize()
+        for i in range(num_graphs):
+            _check_routing_close(ows[i], ois[i], ref_ws[i], ref_is[i], f"24graph_rep{rep}_g{i}", exact_ids=False)
+
+    # 2. Small M=1, N<=64 (ws_bytes <= 256) concurrent multi-stream test (verifies stream-scoped ws_partials!)
+    small_streams = [torch.cuda.Stream(device=dev) for _ in range(8)]
+    for n_s, tk_s in ((16, 4), (32, 8), (64, 16)):
+        w_s = torch.randn((n_s, 256), dtype=torch.bfloat16, device=dev) * (256.0 ** -0.5)
+        b_s = torch.randn((n_s,), dtype=torch.float32, device=dev) * 0.05
+        xs_s = [torch.randn((1, 256), dtype=torch.bfloat16, device=dev) for _ in range(8)]
+        ows_s = [torch.empty((1, tk_s), dtype=torch.float32, device=dev) for _ in range(8)]
+        ois_s = [torch.empty((1, tk_s), dtype=torch.int32, device=dev) for _ in range(8)]
+        refs_s = [_ref_fused(xi, w_s, b_s, top_k=tk_s) for xi in xs_s]
+        for rep in range(20):
+            ev = torch.cuda.Event()
+            with torch.cuda.stream(aux_stream):
+                torch.mm(ga, gb, out=gc)
+                ev.record(aux_stream)
+            for idx, st in enumerate(small_streams):
+                st.wait_event(ev)
+                with torch.cuda.stream(st):
+                    moe_router_gemm_topk(
+                        xs_s[idx], w_s, b_s, top_k=tk_s, max_ctas=4,
+                        out_weights=ows_s[idx], out_ids=ois_s[idx],
+                    )
+            torch.cuda.synchronize()
+            for idx in range(8):
+                _check_routing_close(
+                    ows_s[idx], ois_s[idx], refs_s[idx][0], refs_s[idx][1],
+                    f"small_multistream_N{n_s}_rep{rep}_s{idx}", exact_ids=False,
+                )
+
+    print("[PASS] test_many_cuda_graphs_and_concurrent_streams")
+
+
 def test_fail_fast_validation() -> None:
     dev = torch.device("cuda")
     x = torch.randn((16, 64), dtype=torch.bfloat16, device=dev)
@@ -488,6 +589,7 @@ def main() -> None:
     test_routing_features_and_edge_shapes()
     test_deterministic_tie_breaking_and_padding()
     test_cuda_graph_repeated_replay()
+    test_many_cuda_graphs_and_concurrent_streams()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
     print("ALL moe_router_gemm_topk TESTS PASSED!")
 

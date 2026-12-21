@@ -517,6 +517,113 @@ def test_fail_fast_contracts() -> None:
     print("[PASS] Fail-fast contracts (dtype/shape/alignment/aliasing/missing bundle, zero cutlass)")
 
 
+def test_non_divisible_m_and_residual_aliasing() -> None:
+    """Verify non-divisible M values and `out is residual` aliasing across all live kernel tiers."""
+    torch.manual_seed(505)
+    dev = torch.device("cuda")
+
+    non_div_ms = (1, 3, 7, 13, 31, 63, 65, 127, 193, 255, 257, 383, 513)
+    nk_pairs = (
+        (144, 96),
+        (304, 512),
+        (3584, 512),
+        (6288, 256),
+    )
+    for m in non_div_ms:
+        for n, k in nk_pairs:
+            a_q, a_sf = mxfp8_quant(torch.randn((m, k), dtype=torch.bfloat16, device=dev), swizzled=True)
+            b_q, b_sf = mxfp8_quant(
+                (torch.randn((n, k), dtype=torch.float32, device=dev) * (k**-0.5)).to(torch.bfloat16),
+                swizzled=True,
+            )
+            res = torch.randn((m, n), dtype=torch.bfloat16, device=dev)
+            _assert_close(
+                mxfp8_gemm(a_q, a_sf, b_q, b_sf),
+                mxfp8_gemm_ref(a_q, a_sf, b_q, b_sf),
+                label=f"nondiv_m {(m, n, k)} no_res",
+            )
+            buf = res.clone()
+            ret = mxfp8_gemm(a_q, a_sf, b_q, b_sf, residual=buf, out=buf)
+            assert ret.data_ptr() == buf.data_ptr()
+            _assert_close(
+                buf,
+                mxfp8_gemm_ref(a_q, a_sf, b_q, b_sf, residual=res),
+                label=f"nondiv_m {(m, n, k)} out_is_res",
+            )
+
+    # Explicit out-is-residual aliasing across every 2-SM / 1-SM specialized kernel tier
+    alias_tiers = [
+        (192, 3584, 512),    # Family 1C: 2-SM 256x64
+        (192, 12288, 256),   # Family 1B: Swapped 2-SM 192M
+        (288, 12288, 256),   # Family 1B: Swapped 2-SM 288M
+        (288, 7168, 256),    # Family 2A: 1-wave 2-SM 256x256
+        (383, 512, 512),     # Family 2C: 1-SM 128x128 (odd M)
+        (1536, 6288, 256),   # Family 2B: 2-SM 256x192
+        (2304, 6288, 256),   # Family 2B: 2-SM 256x224
+        (4096, 12288, 256),  # Family 2B: 2-SM 256x224 + CLC
+    ]
+    for m, n, k in alias_tiers:
+        a_q, a_sf = mxfp8_quant(torch.randn((m, k), dtype=torch.bfloat16, device=dev), swizzled=True)
+        b_q, b_sf = mxfp8_quant(
+            (torch.randn((n, k), dtype=torch.float32, device=dev) * (k**-0.5)).to(torch.bfloat16),
+            swizzled=True,
+        )
+        res = torch.randn((m, n), dtype=torch.bfloat16, device=dev)
+        ref = mxfp8_gemm_ref(a_q, a_sf, b_q, b_sf, residual=res)
+        buf = res.clone()
+        ret = mxfp8_gemm(a_q, a_sf, b_q, b_sf, residual=buf, out=buf)
+        assert ret.data_ptr() == buf.data_ptr()
+        _assert_close(buf, ref, label=f"alias_tier {(m, n, k)}")
+
+    print(
+        f"[PASS] Non-divisible M ({len(non_div_ms)} Ms x {len(nk_pairs)} NK) "
+        f"+ out-is-residual across all {len(alias_tiers)} tiers"
+    )
+
+
+def test_concurrent_high_priority_stream_stress() -> None:
+    """Stress all live MXFP8 GEMM kernels concurrently with a high-priority aux stream."""
+    torch.manual_seed(606)
+    dev = torch.device("cuda")
+    aux_stream = torch.cuda.Stream(priority=-1)
+    bg_a = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+    bg_b = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+
+    stress_cases = [
+        (6, 3584, 512),      # Swapped 1-SM Split-K
+        (192, 3584, 512),    # 2-SM 256x64
+        (192, 12288, 512),   # Swapped 2-SM 192M
+        (288, 7168, 512),    # 1-wave 2-SM 256x256
+        (383, 512, 512),     # 1-SM 128x128
+        (1536, 6288, 512),   # 2-SM 256x192
+        (4096, 12288, 256),  # 2-SM 256x224 + CLC
+    ]
+    prepped = []
+    for m, n, k in stress_cases:
+        a_q, a_sf = mxfp8_quant(torch.randn((m, k), dtype=torch.bfloat16, device=dev), swizzled=True)
+        b_q, b_sf = mxfp8_quant(
+            (torch.randn((n, k), dtype=torch.float32, device=dev) * (k**-0.5)).to(torch.bfloat16),
+            swizzled=True,
+        )
+        res = torch.randn((m, n), dtype=torch.bfloat16, device=dev)
+        ref_no = mxfp8_gemm_ref(a_q, a_sf, b_q, b_sf)
+        ref_r = mxfp8_gemm_ref(a_q, a_sf, b_q, b_sf, residual=res)
+        prepped.append((m, n, k, a_q, a_sf, b_q, b_sf, res, ref_no, ref_r))
+
+    for it in range(5):
+        with torch.cuda.stream(aux_stream):
+            for _ in range(4):
+                _ = torch.matmul(bg_a, bg_b)
+        for m, n, k, a_q, a_sf, b_q, b_sf, res, ref_no, ref_r in prepped:
+            got_no = mxfp8_gemm(a_q, a_sf, b_q, b_sf)
+            buf = res.clone()
+            mxfp8_gemm(a_q, a_sf, b_q, b_sf, residual=buf, out=buf)
+            _assert_close(got_no, ref_no, label=f"aux_stress_no {(m, n, k)} it{it}")
+            _assert_close(buf, ref_r, label=f"aux_stress_res {(m, n, k)} it{it}")
+    torch.cuda.synchronize()
+    print(f"[PASS] Concurrent high-priority aux_stream stress ({len(stress_cases)} tiers x 5 iters)")
+
+
 def _bench_graph(fn, *, warmup: int = 30, iters: int = 200, inner: int = 10) -> float:
     for _ in range(warmup):
         fn()
@@ -696,6 +803,8 @@ def main() -> int:
         test_inplace_strided_sf_formats_and_empty()
         test_cuda_graph_capture_replay()
         test_fail_fast_contracts()
+        test_non_divisible_m_and_residual_aliasing()
+        test_concurrent_high_priority_stream_stress()
         print("ALL MXFP8 GEMM TESTS PASSED!")
 
     if args.bench or args.bench_only:

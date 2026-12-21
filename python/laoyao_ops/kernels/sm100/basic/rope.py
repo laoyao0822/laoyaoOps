@@ -467,9 +467,17 @@ class RotaryEmbeddingSm100:
                 chunk_mask = n_chunks - Int32(1)
                 heads_per_step = Int32(128) >> chunk_shift
                 if total_heads >= heads_per_step:
-                    q_splits, q_heads_per_cta = _plan_head_splits(num_tokens, h_q, heads_per_step)
-                    q_div_mul, q_div_shift = _fast_div_params(q_splits)
-                    q_ctas = num_tokens * q_splits
+                    q_ctas = Int32(0)
+                    q_splits = Int32(1)
+                    q_heads_per_cta = Int32(0)
+                    q_div_mul = Uint32(0)
+                    q_div_shift = Int32(0)
+                    if h_q > Int32(0):
+                        q_splits, q_heads_per_cta = _plan_head_splits(
+                            num_tokens, h_q, heads_per_step
+                        )
+                        q_div_mul, q_div_shift = _fast_div_params(q_splits)
+                        q_ctas = num_tokens * q_splits
 
                     k_ctas = Int32(0)
                     k_toks_per_cta = Int32(0)
@@ -489,7 +497,9 @@ class RotaryEmbeddingSm100:
                             k_div_mul, k_div_shift = _fast_div_params(k_splits)
                             k_ctas = num_tokens * k_splits
 
-                    is_single_step = (q_heads_per_cta == heads_per_step) and (
+                    is_single_step = (
+                        (h_q == Int32(0)) or (q_heads_per_cta == heads_per_step)
+                    ) and (
                         (h_k == Int32(0))
                         or (k_toks_per_cta > Int32(0))
                         or (k_heads_per_cta == heads_per_step)

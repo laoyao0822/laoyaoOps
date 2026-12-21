@@ -955,3 +955,116 @@ def test_fp8_e4m3_insert_then_paged_gqa_roundtrip_and_cuda_graph(head_dim: int) 
             sliding_window=2048, causal=True, return_lse=True,
         )
         _assert_close(out_buf, eo, lse_buf, el, f"FP8 CUDAGraph D={head_dim} sl={new_sl} ks={new_ks}", **_FP8_TOL)
+
+
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+def test_d64_split_reduce_odd_rows_and_adjacent_empty_varlen(kv_dtype: str) -> None:
+    """Regression for D=64 num_splits>2 warp shuffle mask:
+    - Odd T*H_q (half-warp early exit at cap_rows / active_rows)
+    - Even and odd H_q with seq_len==0 rows adjacent to valid rows (half-warp early exit at !isfinite)
+    - Mixed-length varlen [0, 1, 3, 17, 63, 64, 65, 127, 255, 256, 257, 1023, 2049]
+    """
+    torch.manual_seed(6100 + (1 if kv_dtype == "fp8" else 0))
+    dev = torch.device("cuda")
+    head_dim = 64
+    tol = _FP8_TOL if kv_dtype == "fp8" else {}
+
+    def _make_kv(num_blocks: int, ps: int, h_kv: int) -> torch.Tensor:
+        if kv_dtype == "fp8":
+            return _make_unified_kv_cache_fp8(num_blocks, ps, h_kv, head_dim, dev)
+        return _make_unified_kv_cache(num_blocks, ps, h_kv, head_dim, dev)
+
+    # 1. Odd T*H_q with D=64, num_splits > 2 (uniform)
+    for b_size, q_len, h_q, h_kv, sl_list in (
+        (1, 1, 1, 1, [4096]),             # T*H_q = 1 (odd), num_splits=32
+        (1, 3, 1, 1, [4096]),             # T*H_q = 3 (odd)
+        (1, 1, 3, 1, [4096]),             # T*H_q = 3 (odd)
+        (2, 1, 1, 1, [0, 4096]),          # even T*H_q=2, seq_len=0 row 0 adjacent to valid row 1 in warp 0!
+        (2, 1, 3, 1, [0, 4096]),          # even T*H_q=6, seq_len=0 row 2 adjacent to valid row 3 in warp 1!
+        (4, 1, 2, 1, [0, 4096, 0, 2049]), # even H_q=2, alternating seq_len=0 and valid rows
+        (3, 1, 1, 1, [4096, 0, 2049]),    # odd T*H_q=3 with middle seq_len=0
+    ):
+        ps = 64
+        bt, nb = _make_block_table(sl_list, ps, dev)
+        kv = _make_kv(nb, ps, h_kv)
+        sl_t = torch.tensor(sl_list, dtype=torch.int32, device=dev)
+        q = torch.randn((b_size, q_len, h_q, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+        out, lse = paged_gqa_fwd(q, kv, block_table=bt, seq_lens=sl_t, causal=True, return_lse=True)
+        eo, el = paged_gqa_fwd_ref(q, kv, block_table=bt, seq_lens=sl_t, causal=True, return_lse=True)
+        _assert_close(out, eo, lse, el, f"D64 split-reduce {kv_dtype} B={b_size} Q={q_len} H={h_q} sl={sl_list}", **tol)
+
+    # 2. Mixed-length varlen with seq_len=0 adjacent to valid rows & boundary lengths
+    mixed_kv = [0, 1, 3, 17, 63, 64, 65, 127, 255, 256, 257, 1023, 2049]
+    mixed_q = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    cu_list = [0]
+    for ql in mixed_q:
+        cu_list.append(cu_list[-1] + ql)
+    cu_q = torch.tensor(cu_list, dtype=torch.int32, device=dev)
+    sl_m = torch.tensor(mixed_kv, dtype=torch.int32, device=dev)
+    ps = 64
+    bt_m, nb_m = _make_block_table(mixed_kv, ps, dev)
+    for h_q, h_kv in ((1, 1), (2, 1), (3, 1), (6, 2)):
+        kv_m = _make_kv(nb_m, ps, h_kv)
+        q_m = torch.randn((cu_list[-1], h_q, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+        out_m, lse_m = paged_gqa_fwd(
+            q_m, kv_m, block_table=bt_m, seq_lens=sl_m, cu_seqlens_q=cu_q,
+            max_q_len=1, causal=True, return_lse=True,
+        )
+        eo_m, el_m = paged_gqa_fwd_ref(
+            q_m, kv_m, block_table=bt_m, seq_lens=sl_m, cu_seqlens_q=cu_q,
+            max_q_len=1, causal=True, return_lse=True,
+        )
+        _assert_close(out_m, eo_m, lse_m, el_m, f"D64 varlen mixed {kv_dtype} H={h_q}/{h_kv}", **tol)
+        # Verify seq_len=0 row 0 is exact 0 / -inf
+        assert (out_m[0] == 0).all() and torch.isneginf(lse_m[0]).all()
+
+
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_pdl_chained_decode_and_aux_stream_stress(head_dim: int) -> None:
+    """Stress back-to-back PDL-chained paged_gqa_fwd (Split-KV & varlen, BM=64 & BM=128)
+    plus concurrent high-priority aux_stream contention (priority=-1)."""
+    torch.manual_seed(6200 + head_dim)
+    dev = torch.device("cuda")
+    h_q, h_kv, ps = 12, 2, 64
+
+    # 1. Back-to-back PDL chain: Stage 1 (Split-KV B=1, Q=6) -> Stage 2 -> next paged_gqa_fwd
+    #    consuming the previous output directly as Q (exercises pdl_wait + tcgen05_dealloc -> pdl_launch_dependents)
+    sl_list = [4096]
+    bt, nb = _make_block_table(sl_list, ps, dev)
+    kv = _make_unified_kv_cache(nb, ps, h_kv, head_dim, dev)
+    sl_t = torch.tensor(sl_list, dtype=torch.int32, device=dev)
+    q0 = torch.randn((1, 6, h_q, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+
+    # Reference 4-step chain
+    ref_cur = q0
+    for _ in range(4):
+        ref_cur = paged_gqa_fwd_ref(ref_cur, kv, block_table=bt, seq_lens=sl_t, sliding_window=2048, causal=True)
+
+    # Back-to-back GPU PDL chain (both eager and under high-priority aux_stream contention)
+    aux_stream = torch.cuda.Stream(priority=-1)
+    main_stream = torch.cuda.Stream()
+    a_aux = torch.randn((512, 512), dtype=torch.bfloat16, device=dev)
+    b_aux = torch.randn((512, 512), dtype=torch.bfloat16, device=dev)
+
+    # Also test varlen BM=128 chain
+    q_var = torch.randn((16, h_q, head_dim), dtype=torch.bfloat16, device=dev) * 0.4
+    cu_v = torch.tensor([0, 16], dtype=torch.int32, device=dev)
+    ref_var = paged_gqa_fwd_ref(
+        q_var, kv, block_table=bt, seq_lens=sl_t, cu_seqlens_q=cu_v, sliding_window=2048, causal=True
+    )
+
+    main_stream.wait_stream(torch.cuda.current_stream())
+    aux_stream.wait_stream(torch.cuda.current_stream())
+    for _ in range(12):
+        with torch.cuda.stream(aux_stream):
+            _ = torch.matmul(a_aux, b_aux)
+        with torch.cuda.stream(main_stream):
+            cur = q0
+            for _ in range(4):
+                cur = paged_gqa_fwd(cur, kv, block_table=bt, seq_lens=sl_t, sliding_window=2048, causal=True)
+            got_var = paged_gqa_fwd(
+                q_var, kv, block_table=bt, seq_lens=sl_t, cu_seqlens_q=cu_v, sliding_window=2048, causal=True
+            )
+    torch.cuda.synchronize()
+    _assert_close(cur, ref_cur, None, None, f"PDL chain+aux D={head_dim} BM64", abs_tol=3.0e-2)
+    _assert_close(got_var, ref_var, None, None, f"PDL chain+aux D={head_dim} varlen BM128")

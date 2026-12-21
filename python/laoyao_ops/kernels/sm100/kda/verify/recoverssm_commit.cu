@@ -675,17 +675,11 @@ __global__ void __launch_bounds__(256, 6) compact_conv_ds_kernel(ConvCompactPara
         }
         fence_proxy_async_shared();
         __syncthreads();
-        if (iter + 1u == n_iter) {
-          pdl_trigger_secondary();
-        }
         if (threadIdx.x == 0u) {
           bulk_store_1d_evict_first(main_slot_ptr + off_elems, smem_buf[stage], tile_bytes);
           bulk_store_commit();
         }
       } else {
-        if (iter + 1u == n_iter) {
-          pdl_trigger_secondary();
-        }
         if (!skip_main) {
           ElemT* main_base = main_slot_ptr + off_elems;
           for (uint32_t d = threadIdx.x; d < d_tile; d += 256u) {
@@ -710,6 +704,10 @@ __global__ void __launch_bounds__(256, 6) compact_conv_ds_kernel(ConvCompactPara
 
     if (main_bulk_ok && threadIdx.x == 0u) {
       bulk_store_wait_all();
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+      pdl_trigger_secondary();
     }
     return;
   }
@@ -1105,7 +1103,7 @@ __device__ __forceinline__ void compact_conv_ds_head_finish(
       if (threadIdx.x == 0u) {
         bulk_store_1d_evict_first(main_ptr, conv_buf, slice_bytes);
         bulk_store_commit();
-        bulk_store_wait_read0();
+        bulk_store_wait_all();
       }
     } else if (!skip_main) {
       for (uint32_t d = threadIdx.x; d < kHeadChans; d += 256u) {
@@ -1394,7 +1392,10 @@ __global__ void __launch_bounds__(256, kAlign ? 4 : 5) commit_ssm_fast_kernel(Ss
   } else if constexpr (kConvMode == kConvDsFp32) {
     compact_conv_ds_head_finish<float, kAlign>(p, smem.conv_buf, &smem.conv_bar, &smem.conv_plan);
   }
-  pdl_trigger_secondary();
+  __syncthreads();
+  if (threadIdx.x == 0u) {
+    pdl_trigger_secondary();
+  }
 }
 
 // ---------------------------------------------------------------------------

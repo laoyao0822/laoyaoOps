@@ -515,6 +515,64 @@ def test_fail_fast_contracts() -> None:
         mla_value_gate(lat, w, w_uv_transposed=True, out_mxfp8=True, swizzled=True, out_sf=osf_bad)
 
 
+def test_prime_shapes_and_aux_stream_contention() -> None:
+    """Prime/non-divisible shapes + high-priority aux_stream (priority=-1) SM-contention hang stress."""
+    torch.manual_seed(4500)
+    dev = torch.device("cuda")
+
+    prime_cases = [
+        (3, 7, 128, 32),
+        (7, 13, 192, 64),
+        (17, 31, 512, 96),
+        (63, 37, 64, 128),
+        (65, 13, 128, 128),
+        (127, 7, 256, 64),
+        (131, 31, 512, 128),
+        (257, 19, 128, 96),
+        (13, 3, 37, 32),  # prime K generic fallback
+    ]
+    for t, h, k, v in prime_cases:
+        lat = torch.randn((t, h, k), dtype=torch.bfloat16, device=dev) * 0.4
+        w = torch.randn((h, v, k), dtype=torch.bfloat16, device=dev) * 0.1
+        g = torch.randn((t, h, v), dtype=torch.bfloat16, device=dev)
+        oq, osf = mla_value_gate(lat, w, g, w_uv_transposed=True, out_mxfp8=True, swizzled=True)
+        _assert_swizzled_padding_zero(osf, t, h * v, f"prime_mxfp8 ({t},{h},{k},{v})")
+        _assert_mxfp8_close(
+            oq, osf, _mla_value_gate_f32_ref(lat, w, g, w_uv_transposed=True),
+            swizzled=True, label=f"prime_mxfp8 ({t},{h},{k},{v})",
+        )
+        ob = mla_value_gate(lat, w, g, w_uv_transposed=True, out_mxfp8=False)
+        eb = mla_value_gate_ref(lat, w, g, w_uv_transposed=True)
+        rel_b = (ob.float() - eb.float()).norm().item() / max(eb.float().norm().item(), 1e-12)
+        assert rel_b < 1e-2, f"prime_bf16 ({t},{h},{k},{v}): rel_l2={rel_b}"
+
+    # High-priority aux_stream (priority=-1) concurrent SM-contention + back-to-back PDL TMEM stress
+    aux_stream = torch.cuda.Stream(device=dev, priority=-1)
+    main_stream = torch.cuda.current_stream(dev)
+    ma = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    mb = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    work = [
+        (torch.randn((6, 96, 512), dtype=torch.bfloat16, device=dev) * 0.4,
+         torch.randn((96, 128, 512), dtype=torch.bfloat16, device=dev) * 0.1,
+         torch.randn((6, 96, 128), dtype=torch.bfloat16, device=dev)),
+        (torch.randn((6, 12, 512), dtype=torch.bfloat16, device=dev) * 0.4,
+         torch.randn((12, 128, 512), dtype=torch.bfloat16, device=dev) * 0.1,
+         torch.randn((6, 12, 128), dtype=torch.bfloat16, device=dev)),
+        (torch.randn((192, 96, 512), dtype=torch.bfloat16, device=dev) * 0.4,
+         torch.randn((96, 128, 512), dtype=torch.bfloat16, device=dev) * 0.1,
+         torch.randn((192, 96, 128), dtype=torch.bfloat16, device=dev)),
+    ]
+    for _ in range(15):
+        with torch.cuda.stream(aux_stream):
+            _ = torch.mm(ma, mb)
+            _ = torch.mm(ma, mb)
+        with torch.cuda.stream(main_stream):
+            for lat, w, g in work:
+                mla_value_gate(lat, w, g, w_uv_transposed=True, out_mxfp8=True, swizzled=True)
+                mla_value_gate(lat, w, g, w_uv_transposed=True, out_mxfp8=False)
+    torch.cuda.synchronize(dev)
+
+
 # ---------------------------------------------------------------------------
 # 7. Cold-L2 B300 Microbenchmark (`--bench`)
 # ---------------------------------------------------------------------------

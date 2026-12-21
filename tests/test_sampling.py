@@ -171,7 +171,34 @@ def test_top_k_top_p_sample() -> None:
         b_res = ops.top_k_top_p_sample(x_cmp, temp, tp, tk0, u_cmp)
         assert torch.equal(a, b_res), f"top_k=0 disagreed with top_p_sample ({dtype}): {a} vs {b_res}"
 
-    print("[PASS] top_k_top_p_sample (fast + k=1000 exact + all-equal ties + -inf mask + k=0 parity)")
+        # 5. Statistical TV distance check (< 0.01) for top_k_top_p_sample (Split-V & Single-CTA)
+        base_tk = torch.full((v,), -20.0, dtype=dtype, device="cuda")
+        top_idx = torch.tensor([19, 521, 4111, 20011, 55577, 99991, 120011, 150001, 163819, 7], device="cuda")
+        top_val = torch.tensor([4.6, 4.2, 3.9, 3.5, 3.2, 2.8, 2.4, 2.0, 1.6, 1.1], dtype=dtype, device="cuda")
+        base_tk[top_idx] = top_val
+        for k_val, p_val in ((6, 0.95), (8, 1.0)):
+            ref_p = _exact_truncated_probs(base_tk, temp=1.0, top_p=p_val, top_k=k_val)
+            support = set(torch.nonzero(ref_p > 0).squeeze(-1).tolist())
+            for b in (4, 64):
+                logits_tk = base_tk.unsqueeze(0).expand(b, v).contiguous()
+                t_tk = torch.ones((b,), dtype=torch.float32, device="cuda")
+                p_tk = torch.full((b,), p_val, dtype=torch.float32, device="cuda")
+                k_tk = torch.full((b,), k_val, dtype=torch.int32, device="cuda")
+                n_rounds = 20000 // b
+                counts = torch.zeros(v, dtype=torch.int64)
+                u_grid = torch.linspace(0.5 / (n_rounds * b), 1.0 - 0.5 / (n_rounds * b), n_rounds * b, device="cuda")
+                for r in range(n_rounds):
+                    u_r = u_grid[r * b : (r + 1) * b].contiguous()
+                    toks_r = ops.top_k_top_p_sample(logits_tk, t_tk, p_tk, k_tk, u_r).cpu()
+                    assert set(toks_r.tolist()).issubset(support), (
+                        f"Token outside top_k={k_val}/top_p={p_val} nucleus ({dtype}, B={b})"
+                    )
+                    counts.scatter_add_(0, toks_r.long(), torch.ones_like(toks_r, dtype=torch.int64))
+                emp = counts.double() / counts.sum().double()
+                tv = 0.5 * (emp - ref_p).abs().sum().item()
+                assert tv < 0.01, f"top_k_top_p TV={tv:.4f} >= 0.01 ({dtype}, B={b}, k={k_val}, p={p_val})"
+
+    print("[PASS] top_k_top_p_sample (fast + k=1000 exact + all-equal ties + -inf mask + k=0 parity + TV<0.01)")
 
 
 def test_fail_fast_and_cuda_graph() -> None:
@@ -205,15 +232,93 @@ def test_fail_fast_and_cuda_graph() -> None:
 
         for step in range(2):
             new_lg = torch.randn_like(lg) * (step + 1.5)
+            new_u = torch.linspace(0.05 + 0.1 * step, 0.90 - 0.1 * step, b, device=dev)
             lg.copy_(new_lg)
+            uu.copy_(new_u)
+            o_am.fill_(-1)
+            o_tp.fill_(-1)
+            o_tk.fill_(-1)
             g.replay()
             torch.cuda.synchronize()
             assert torch.equal(o_am, new_lg.argmax(dim=-1).to(torch.int32))
-            assert ((o_tp >= 0) & (o_tp < 16384)).all()
-            assert ((o_tk >= 0) & (o_tk < 16384)).all()
+            # Verify CUDA Graph replay matches eager reference bit-for-bit AND stays in exact nucleus support!
+            ref_tp = ops.top_p_sample(new_lg, tt, pp, new_u)
+            ref_tk = ops.top_k_top_p_sample(new_lg, tt, pp, kk, new_u)
+            assert torch.equal(o_tp, ref_tp), f"CG top_p mismatch B={b} step={step}"
+            assert torch.equal(o_tk, ref_tk), f"CG top_k_top_p mismatch B={b} step={step}"
+            for r in range(min(b, 8)):
+                tp_probs = _exact_truncated_probs(new_lg[r], float(tt[r].item()), float(pp[r].item()))
+                tk_probs = _exact_truncated_probs(
+                    new_lg[r], float(tt[r].item()), float(pp[r].item()), int(kk[r].item())
+                )
+                assert tp_probs[int(o_tp[r].item())] > 0.0, f"CG top_p token outside nucleus B={b} row={r}"
+                assert tk_probs[int(o_tk[r].item())] > 0.0, f"CG top_k_top_p token outside nucleus B={b} row={r}"
 
     assert "cutlass" not in sys.modules
-    print("[PASS] Sampling fail-fast + Split-V & Single-CTA CUDA Graph (zero cutlass)")
+    print("[PASS] Sampling fail-fast + Split-V & Single-CTA CUDA Graph (exact ref parity, zero cutlass)")
+
+
+def test_prime_vocab_and_aux_stream_stress() -> None:
+    """Verify fail-fast on unaligned prime V, exact parity on prime-multiple aligned V & prime B
+    across argmax/top_p/top_k_top_p (BF16 & FP32), and high-priority aux_stream stress."""
+    torch.manual_seed(44)
+    dev = torch.device("cuda")
+    for dtype, vec in ((torch.bfloat16, 8), (torch.float32, 4)):
+        # Unaligned prime V must fail-fast with ValueError
+        for bad_v in (17, 257, 16411):
+            xb = torch.randn((3, bad_v), dtype=dtype, device=dev)
+            tb = torch.ones((3,), dtype=torch.float32, device=dev)
+            pb = torch.full((3,), 0.9, dtype=torch.float32, device=dev)
+            kb = torch.full((3,), 8, dtype=torch.int32, device=dev)
+            ub = torch.full((3,), 0.5, dtype=torch.float32, device=dev)
+            _assert_raises(ValueError, lambda: ops.argmax_sample(xb), f"unaligned prime V={bad_v} {dtype}")
+            _assert_raises(ValueError, lambda: ops.top_p_sample(xb, tb, pb, ub), f"unaligned prime V={bad_v} {dtype}")
+            _assert_raises(ValueError, lambda: ops.top_k_top_p_sample(xb, tb, pb, kb, ub), f"unaligned prime V={bad_v} {dtype}")
+
+        # Prime-multiple aligned V (vec * prime) with prime B (both Split-V and Single-CTA)
+        for b, prime_mult in ((3, 3), (7, 37), (5, 509), (13, 2053), (65, 8191)):
+            v = vec * prime_mult
+            x = torch.randn((b, v), dtype=dtype, device=dev) * 2.5
+            t = torch.ones((b,), dtype=torch.float32, device=dev)
+            p = torch.full((b,), 0.9, dtype=torch.float32, device=dev)
+            k = torch.full((b,), min(10, v), dtype=torch.int32, device=dev)
+            u = torch.linspace(0.05, 0.95, b, device=dev)
+
+            am = ops.argmax_sample(x)
+            assert torch.equal(am, x.argmax(dim=-1).to(torch.int32)), f"prime argmax {dtype} B={b} V={v}"
+            tp_out = ops.top_p_sample(x, t, p, u).cpu().tolist()
+            tk_out = ops.top_k_top_p_sample(x, t, p, k, u).cpu().tolist()
+            for r in range(min(b, 5)):
+                assert _exact_truncated_probs(x[r], 1.0, 0.9)[tp_out[r]] > 0.0, f"prime top_p {dtype} V={v}"
+                assert _exact_truncated_probs(x[r], 1.0, 0.9, min(10, v))[tk_out[r]] > 0.0, f"prime top_k {dtype} V={v}"
+
+    # Concurrent high-priority aux_stream stress
+    main_stream = torch.cuda.Stream()
+    aux_stream = torch.cuda.Stream(priority=-1)
+    a_aux = torch.randn((512, 512), dtype=torch.bfloat16, device=dev)
+    b_aux = torch.randn((512, 512), dtype=torch.bfloat16, device=dev)
+    x_s = torch.randn((16, 16424), dtype=torch.bfloat16, device=dev) * 2.0
+    t_s = torch.ones((16,), dtype=torch.float32, device=dev)
+    p_s = torch.full((16,), 0.95, dtype=torch.float32, device=dev)
+    k_s = torch.full((16,), 32, dtype=torch.int32, device=dev)
+    u_s = torch.linspace(0.05, 0.95, 16, device=dev)
+    ref_am = ops.argmax_sample(x_s)
+    ref_tp = ops.top_p_sample(x_s, t_s, p_s, u_s)
+    ref_tk = ops.top_k_top_p_sample(x_s, t_s, p_s, k_s, u_s)
+    torch.cuda.synchronize()
+
+    for _ in range(12):
+        with torch.cuda.stream(aux_stream):
+            _ = torch.matmul(a_aux, b_aux)
+        with torch.cuda.stream(main_stream):
+            g_am = ops.argmax_sample(x_s)
+            g_tp = ops.top_p_sample(x_s, t_s, p_s, u_s)
+            g_tk = ops.top_k_top_p_sample(x_s, t_s, p_s, k_s, u_s)
+    torch.cuda.synchronize()
+    assert torch.equal(g_am, ref_am)
+    assert torch.equal(g_tp, ref_tp)
+    assert torch.equal(g_tk, ref_tk)
+    print("[PASS] Prime V (fail-fast + aligned prime-multiple) + high-priority aux_stream stress")
 
 
 def main() -> int:
@@ -223,6 +328,7 @@ def main() -> int:
     test_top_p_sample()
     test_top_k_top_p_sample()
     test_fail_fast_and_cuda_graph()
+    test_prime_vocab_and_aux_stream_stress()
     print("ALL SAMPLING AOT TESTS PASSED!")
     return 0
 

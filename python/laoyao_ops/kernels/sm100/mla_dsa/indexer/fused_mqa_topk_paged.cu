@@ -443,15 +443,15 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_addr(uint32_t addr) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(addr) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(addr) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
                ::"r"(to_shared(bar)), "r"(bytes)
                : "memory");
 }
@@ -461,7 +461,7 @@ __device__ __forceinline__ void mbar_wait_cta_addr(uint32_t addr, uint32_t parit
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_MB_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 0x989680;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 0x989680;\n\t"
       "@!p bra WAIT_MB_%=;\n\t"
       "}"
       ::"r"(addr), "r"(parity)
@@ -1550,8 +1550,7 @@ __global__ void __launch_bounds__(fast_threads<kQ>(), fast_ctas_per_sm<kQ>()) fu
   tc_fence_after();
   const uint32_t tmem = smem.tmem_base;
 
-  // Note: `pdl_wait_primary()` is deferred to the Q producer & epilogue warps so TMA descriptor
-  // prefetch and TMEM allocation overlap with `q_quant_fold_ws_kernel` (when `q` is BF16).
+  pdl_wait_primary();
 
   uint32_t kv_stage = 0u;
   uint32_t kv_phase = 0u;
@@ -1607,7 +1606,6 @@ __global__ void __launch_bounds__(fast_threads<kQ>(), fast_ctas_per_sm<kQ>()) fu
     if (warp == kProdKvWarp) {
       const uint64_t l2_pol = make_l2_evict_first_policy();
       if constexpr (kHasDualProd) {
-        if (g < hi) pdl_wait_primary();
         while (g < hi) {
           uint32_t req_l = 0u, k0 = 0u, ntile = 0u;
           fetch_work_item(req_l, k0, ntile);
@@ -1636,7 +1634,6 @@ __global__ void __launch_bounds__(fast_threads<kQ>(), fast_ctas_per_sm<kQ>()) fu
           }
         }
       } else {
-        if (g < hi) pdl_wait_primary();
         while (g < hi) {
           uint32_t req_l = 0u, k0 = 0u, ntile = 0u;
           fetch_work_item(req_l, k0, ntile);
@@ -1709,7 +1706,6 @@ __global__ void __launch_bounds__(fast_threads<kQ>(), fast_ctas_per_sm<kQ>()) fu
     } else if (kHasDualProd && warp == kProdScWarp) {
       if constexpr (kHasDualProd) {
         const uint64_t l2_pol = make_l2_evict_first_policy();
-        if (g < hi) pdl_wait_primary();
         while (g < hi) {
           uint32_t req_l = 0u, k0 = 0u, ntile = 0u;
           fetch_work_item(req_l, k0, ntile);
@@ -1988,9 +1984,6 @@ __global__ void __launch_bounds__(fast_threads<kQ>(), fast_ctas_per_sm<kQ>()) fu
     tc_fence_before();
     bar_sync(0u, kNumThreads);
     if (warp == kMmaWarp) {
-      if (elect_one()) {
-        pdl_wait_primary();
-      }
       tc_fence_after();
       tmem_dealloc(tmem, kTmemCols);
       if (elect_one()) {
@@ -2050,8 +2043,6 @@ __global__ void __launch_bounds__(fast_threads<kQ>(), fast_ctas_per_sm<kQ>()) fu
         next_work_item(smem.sStart, chunk_B, hi, g, r, out_req_l, out_k0, out_ntile);
       }
     };
-
-    if (g < hi) pdl_wait_primary();
 
     while (g < hi) {
       uint32_t req_l = 0u, k0 = 0u, ntile = 0u;
@@ -3659,16 +3650,21 @@ __global__ void __launch_bounds__(kGenThreads, 1) fused_mqa_topk_paged_general_k
         for (uint32_t h_base = 0u; h_base < kFastHeads; h_base += 16u) {
           const uint32_t h = h_base + (tid >> 3);
           const uint32_t l = tid & 7u;
+          uint4 r0 = make_uint4(0u, 0u, 0u, 0u);
+          uint4 r1 = make_uint4(0u, 0u, 0u, 0u);
+          float amax = 0.0f;
+          if (h < nh) {
+            const __nv_bfloat16* const qp = q_tok + int64_t(h0 + h) * p.q_stride_h + int64_t(l) * 16;
+            r0 = load_bf16x8_raw(qp + 0);
+            r1 = load_bf16x8_raw(qp + 8);
+            amax = fmaxf(bf16x8_amax(r0), bf16x8_amax(r1));
+          }
+          amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4, 8));
+          amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 8));
+          amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 8));
           uint4 out_u4 = make_uint4(0u, 0u, 0u, 0u);
           float scale = 1.0f;
           if (h < nh) {
-            const __nv_bfloat16* const qp = q_tok + int64_t(h0 + h) * p.q_stride_h + int64_t(l) * 16;
-            const uint4 r0 = load_bf16x8_raw(qp + 0);
-            const uint4 r1 = load_bf16x8_raw(qp + 8);
-            float amax = fmaxf(bf16x8_amax(r0), bf16x8_amax(r1));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4, 8));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 8));
-            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 8));
             float inv_scale;
             ue8m0_fp8_scale_and_inv(amax, scale, inv_scale);
             const uint2 lo = pack_bf16x8_to_e4m3x8(r0, inv_scale);
@@ -3798,18 +3794,22 @@ __global__ void __launch_bounds__(kGenThreads, 1) fused_mqa_topk_paged_general_k
     }
     const int32_t* const mla_bt_row = p.mla_block_table + int64_t(req_b) * p.mla_bt_stride0;
     const uint64_t max_mla_tok = uint64_t(p.max_mla_blocks) * uint64_t(p.mla_block_size);
-    if (uint64_t(vlen) <= max_mla_tok) {
-      for (uint32_t c = tid; c < top_k; c += kGenThreads) {
-        if (out_row[c] >= 0) {
-          bool dummy;
-          out_row[c] = remap_logical_tok(p, mla_bt_row, out_row[c], dummy);
-        }
+    const uint32_t k_eff = (vlen < top_k) ? vlen : top_k;
+    const bool need_remap = (uint64_t(vlen) > max_mla_tok);
+    if (!need_remap) {
+      uint32_t any_inv = 0u;
+      for (uint32_t c = tid; c < k_eff; c += kGenThreads) {
+        bool ok = false;
+        out_row[c] = remap_logical_tok(p, mla_bt_row, out_row[c], ok);
+        if (!ok) any_inv = 1u;
       }
-      if (tid == 0u) p.out_valid_counts[row_global] = static_cast<int32_t>((vlen < top_k) ? vlen : top_k);
-      return;
+      if (__syncthreads_or(any_inv) == 0) {
+        if (tid == 0u) p.out_valid_counts[row_global] = static_cast<int32_t>(k_eff);
+        return;
+      }
     }
     uint32_t running_valid = 0u;
-    for (uint32_t base = 0u; base < top_k; base += 1024u) {
+    for (uint32_t base = 0u; base < k_eff; base += 1024u) {
       if (p.compact_to_front != 0u) {
         uint32_t local_valid = 0u;
         int32_t vals[8];
@@ -3818,9 +3818,14 @@ __global__ void __launch_bounds__(kGenThreads, 1) fused_mqa_topk_paged_general_k
 #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
           vals[j] = -1;
-          if (c0 + j < top_k) {
+          if (c0 + j < k_eff) {
             bool ok = false;
-            const int32_t pv = remap_logical_tok(p, mla_bt_row, out_row[c0 + j], ok);
+            int32_t pv = out_row[c0 + j];
+            if (need_remap) {
+              pv = remap_logical_tok(p, mla_bt_row, pv, ok);
+            } else {
+              ok = (pv >= 0);
+            }
             vals[j] = pv;
             if (ok) { ok_mask |= (1u << j); ++local_valid; }
           }
@@ -3841,10 +3846,15 @@ __global__ void __launch_bounds__(kGenThreads, 1) fused_mqa_topk_paged_general_k
         running_valid += ctot;
         __syncthreads();
       } else {
-        for (uint32_t c = base + tid; c < top_k && c < base + 1024u; c += kGenThreads) {
+        for (uint32_t c = base + tid; c < k_eff && c < base + 1024u; c += kGenThreads) {
           bool ok = false;
-          const int32_t pv = remap_logical_tok(p, mla_bt_row, out_row[c], ok);
-          out_row[c] = pv;
+          int32_t pv = out_row[c];
+          if (need_remap) {
+            pv = remap_logical_tok(p, mla_bt_row, pv, ok);
+            out_row[c] = pv;
+          } else {
+            ok = (pv >= 0);
+          }
           if (ok) ++running_valid;
         }
       }
@@ -3899,7 +3909,8 @@ __global__ void __launch_bounds__(kGenThreads, 1) fused_mqa_topk_paged_general_k
     uint32_t pivot_u16 = b_thr << 8;
 
     // Pass 2: 256-bin fine histogram (`ord & 0xFF`) if coarse bin needs splitting.
-    if (smem.match_eq != rem) {
+    const bool exact_ge = (smem.match_eq == rem);
+    if (!exact_ge) {
       smem.hist[tid] = 0u;
       smem.hist[128u + tid] = 0u;
       __syncthreads();
@@ -3915,9 +3926,9 @@ __global__ void __launch_bounds__(kGenThreads, 1) fused_mqa_topk_paged_general_k
       pivot_u16 = (b_thr << 8) | smem.match_bin;
       total_gt += smem.match_above;
     }
-    const uint32_t need_ties = top_k - total_gt;
+    const uint32_t need_ties = exact_ge ? 0u : (top_k - total_gt);
 
-    // Pass 3: Emit `ok > pivot_u16` and first `need_ties` ascending occurrences of `ok == pivot_u16`.
+    // Pass 3: Emit `ok > pivot_u16` (or `>= pivot_u16` when exact_ge) and first `need_ties` ties.
     if (tid == 0u) {
       smem.gt_off = 0u;
       smem.eq_off = 0u;
@@ -3927,8 +3938,9 @@ __global__ void __launch_bounds__(kGenThreads, 1) fused_mqa_topk_paged_general_k
       const uint32_t k0 = t * kTileK;
       const uint16_t ok = score_tile_ordered_u16(req_b, q_idx, k0, vlen);
       const bool valid = (k0 + tid < vlen);
-      const bool is_gt = valid && (static_cast<uint32_t>(ok) > pivot_u16);
-      const bool is_eq = valid && (static_cast<uint32_t>(ok) == pivot_u16);
+      const bool is_gt = valid && (exact_ge ? (static_cast<uint32_t>(ok) >= pivot_u16)
+                                            : (static_cast<uint32_t>(ok) > pivot_u16));
+      const bool is_eq = !exact_ge && valid && (static_cast<uint32_t>(ok) == pivot_u16);
 
       const uint32_t m_gt = __ballot_sync(0xFFFFFFFFu, is_gt);
       if (m_gt != 0u) {
@@ -3960,12 +3972,12 @@ __global__ void __launch_bounds__(kGenThreads, 1) fused_mqa_topk_paged_general_k
     __syncthreads();
   }
 
-  pdl_trigger_secondary();
   tc_fence_before();
   __syncthreads();
   if (warp == 0u) {
     tc_fence_after();
     tmem_dealloc(tmem, kGenTmemCols);
+    if (elect_one()) pdl_trigger_secondary();
   }
 #else
   (void)p;

@@ -990,3 +990,140 @@ def test_aot_specs_and_no_cutlass_import():
         "hisparse_gather_plan",
     }
     assert "cutlass" not in sys.modules
+
+
+# ---------------------------------------------------------------------------
+# 7. Non-divisible Shapes, Fast Overflow Trap, Growing SMEM & Aux-Stream Stress
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("num_reqs", "q_per_req", "top_k", "hot_size", "block_size"),
+    [
+        (3, 1, 37, 131, 13),
+        (2, 3, 127, 509, 16),
+        (5, 1, 257, 1021, 64),
+        (1, 7, 193, 2053, 24),
+    ],
+)
+def test_resolve_residency_non_divisible_shapes(
+    num_reqs: int, q_per_req: int, top_k: int, hot_size: int, block_size: int
+):
+    """Verify exact parity on non-divisible/prime T, K, hot_size, and block_size."""
+    gen = torch.Generator(device="cpu").manual_seed(5500 + top_k + hot_size)
+    max_reqs = num_reqs + 1
+    max_host_blocks = max(12, math.ceil((q_per_req * top_k + hot_size) / block_size) + 2)
+    host_bt, hot_bt, dgi, lru, host_num_rows = _make_resolve_state(
+        max_reqs, max_host_blocks, hot_size, block_size, seed=19, prefill_dgi_frac=0.4
+    )
+    t_rows = num_reqs * q_per_req
+    req_slots = torch.repeat_interleave(
+        torch.arange(num_reqs, dtype=torch.int32), q_per_req
+    ).to(_DEV)
+    seq_len = max_host_blocks * block_size
+    topk = torch.randint(0, seq_len, (t_rows, top_k), dtype=torch.int32, generator=gen)
+    topk[:, 0] = -1
+    topk = topk.to(_DEV)
+
+    dgi_ref, lru_ref = dgi.clone(), lru.clone()
+    got = hisparse_resolve_residency(
+        topk, req_slots, host_bt, hot_bt, dgi, lru,
+        block_size=block_size, host_num_rows=host_num_rows,
+    )
+    ref = hisparse_resolve_residency_ref(
+        topk, req_slots, host_bt, hot_bt, dgi_ref, lru_ref,
+        block_size=block_size, host_num_rows=host_num_rows,
+    )
+    _assert_equal_resolve(got, ref, dgi, dgi_ref, lru, lru_ref, label=f"nondiv T={t_rows} K={top_k} hot={hot_size}")
+
+
+def test_resolve_residency_overflow_fast_trap_no_hang():
+    """Regression: signed int32 overflow in unique counter MUST trigger fast __trap() (not infinite while-loop)."""
+    import subprocess
+
+    code = (
+        "import torch\n"
+        "from laoyao_ops.api.hisparse import hisparse_resolve_residency\n"
+        "dev = torch.device('cuda')\n"
+        "bs, hot_size, max_union_rows, T, K = 64, 16384, 16384, 10, 16000\n"
+        "total = T * K\n"
+        "nhb = (total + bs - 1) // bs + 2\n"
+        "host_bt = torch.arange(1, nhb + 1, dtype=torch.int32, device=dev).unsqueeze(0)\n"
+        "hot_bt = torch.arange(1, hot_size // bs + 1, dtype=torch.int32, device=dev).unsqueeze(0)\n"
+        "dgi = torch.full((1, hot_size), -1, dtype=torch.int32, device=dev)\n"
+        "dgi[0, 0] = 999999\n"
+        "lru = torch.arange(hot_size, dtype=torch.int16, device=dev).unsqueeze(0).contiguous()\n"
+        "req_slots = torch.zeros((T,), dtype=torch.int32, device=dev)\n"
+        "topk = torch.arange(total, dtype=torch.int32, device=dev).view(T, K).contiguous()\n"
+        "hisparse_resolve_residency(topk, req_slots, host_bt, hot_bt, dgi, lru, "
+        "block_size=bs, host_num_rows=(nhb + 2) * bs, max_union_rows=max_union_rows)\n"
+        "torch.cuda.synchronize()\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode != 0, "Expected fast CUDA __trap() on hash-table overflow, but exited 0!"
+    combined = (proc.stdout + proc.stderr).lower()
+    assert ("illegal" in combined) or ("trap" in combined) or ("cuda error" in combined) or ("accelerator" in combined), (
+        f"Expected CUDA trap error, got rc={proc.returncode}:\n{proc.stderr}"
+    )
+
+
+def test_resolve_residency_growing_smem_cudagraph_and_aux_stream():
+    """Verify growing SMEM (64 -> 4096 -> 18432) never re-invokes cudaFuncSetAttribute mid-run or
+    during CUDA Graph capture, and survives concurrent high-priority aux_stream stress."""
+    bs = 64
+    # 1. Warmup ONLY with tiny hot_size=64 (< 48 KiB SMEM)
+    host_bt_s, hot_bt_s, dgi_s, lru_s, h_rows_s = _make_resolve_state(1, 8, 64, bs, seed=1)
+    topk_s = torch.arange(32, dtype=torch.int32, device=_DEV).view(1, 32)
+    req_s = torch.zeros((1,), dtype=torch.int32, device=_DEV)
+    hisparse_resolve_residency(topk_s, req_s, host_bt_s, hot_bt_s, dgi_s, lru_s, block_size=bs, host_num_rows=h_rows_s)
+    torch.cuda.synchronize()
+
+    # 2. Jump directly to large hot_size=18432 (~224 KiB SMEM) INSIDE CUDA Graph capture!
+    hot_big, q_big, k_big = 18432, 8, 2048
+    max_hb = 320
+    host_bt, hot_bt, dgi, lru, h_rows = _make_resolve_state(2, max_hb, hot_big, bs, seed=2, prefill_dgi_frac=0.3)
+    req_slots = torch.zeros((q_big,), dtype=torch.int32, device=_DEV)
+    topk_buf = torch.randint(0, max_hb * bs, (q_big, k_big), dtype=torch.int32, device=_DEV)
+    out_p = torch.empty((q_big, k_big), dtype=torch.int32, device=_DEV)
+    out_vc = torch.empty((q_big,), dtype=torch.int32, device=_DEV)
+    out_mh = torch.empty((q_big, k_big), dtype=torch.int32, device=_DEV)
+    out_mg = torch.empty((q_big, k_big), dtype=torch.int32, device=_DEV)
+    out_mc = torch.empty((q_big,), dtype=torch.int32, device=_DEV)
+
+    dgi_ref, lru_ref = dgi.clone(), lru.clone()
+    cap_stream = torch.cuda.Stream()
+    cap_stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=cap_stream):
+        hisparse_resolve_residency(
+            topk_buf, req_slots, host_bt, hot_bt, dgi, lru,
+            block_size=bs, host_num_rows=h_rows,
+            out_physical_topk=out_p, out_valid_counts=out_vc,
+            out_miss_host_rows=out_mh, out_miss_gpu_rows=out_mg, out_miss_counts=out_mc,
+        )
+
+    # Replay under concurrent high-priority aux_stream stress
+    aux_stream = torch.cuda.Stream(priority=-1)
+    a_aux = torch.randn((512, 512), dtype=torch.bfloat16, device=_DEV)
+    b_aux = torch.randn((512, 512), dtype=torch.bfloat16, device=_DEV)
+    for step in range(4):
+        new_topk = torch.randint(0, max_hb * bs, (q_big, k_big), dtype=torch.int32, device=_DEV)
+        topk_buf.copy_(new_topk)
+        with torch.cuda.stream(aux_stream):
+            _ = torch.matmul(a_aux, b_aux)
+        with torch.cuda.stream(cap_stream):
+            graph.replay()
+        torch.cuda.synchronize()
+        ref = hisparse_resolve_residency_ref(
+            topk_buf, req_slots, host_bt, hot_bt, dgi_ref, lru_ref,
+            block_size=bs, host_num_rows=h_rows,
+        )
+        _assert_equal_resolve(
+            (out_p, out_vc, out_mh, out_mg, out_mc), ref,
+            dgi, dgi_ref, lru, lru_ref, label=f"growing_smem_cg_step={step}",
+        )

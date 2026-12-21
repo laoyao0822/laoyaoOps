@@ -182,12 +182,15 @@ struct WorkspaceLayout {
 
 inline uint32_t compute_act_ring_blocks(uint32_t H, uint32_t I_local, uint32_t block_n) {
   (void)block_n;
+  constexpr uint32_t kMaxClusters = 96u;
   const uint32_t b1 = I_local >> 7;
   const uint32_t b2 = ((H >> 7) + 1u) >> 1;
   const uint32_t target = 48u;
-  const uint32_t warmup_fc1 = div_ceil_u32(b1, b2) + 1u;
+  const uint32_t lead_v = div_ceil_u32(kMaxClusters, b2) + 1u;
+  const uint32_t warmup_fc1 = div_ceil_u32(lead_v * b1, kMaxClusters) + 1u;
   const uint32_t min_safe =
-      div_ceil_u32(96u * (warmup_fc1 + 1u), b1) + div_ceil_u32(kInfoDepth2Sm * 96u, b1 + b2) + 8u;
+      lead_v + div_ceil_u32(kMaxClusters * (warmup_fc1 + 1u), b1) +
+      div_ceil_u32(kInfoDepth2Sm * kMaxClusters, b1 + b2) + 8u;
   return (target >= min_safe) ? target : min_safe;
 }
 
@@ -334,11 +337,11 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;" ::"r"(to_shared(bar)), "r"(bytes) : "memory");
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;" ::"r"(to_shared(bar)), "r"(bytes) : "memory");
 }
 
 __device__ __forceinline__ void mbar_wait_parity(uint64_t* bar, uint32_t parity) {
@@ -346,7 +349,7 @@ __device__ __forceinline__ void mbar_wait_parity(uint64_t* bar, uint32_t parity)
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra WAIT_%=;\n\t"
       "}"
       ::"r"(to_shared(bar)), "r"(parity)
@@ -661,7 +664,7 @@ __device__ __forceinline__ void local_grid_barrier(
     } else {
       uint32_t v;
       asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(local_phase_flag) : "memory");
-      while (v < next_seq) {
+      while (static_cast<int32_t>(v - next_seq) < 0) {
         nanosleep_ns(32u);
         asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(local_phase_flag) : "memory");
       }
@@ -684,7 +687,7 @@ __device__ __forceinline__ void ep_sys_signal_wait(
     uint64_t* my_sig = reinterpret_cast<uint64_t*>(peer_bases[rank] + signals_off) + lane;
     uint64_t v;
     asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(my_sig) : "memory");
-    while (v < sys_sig_val) {
+    while (static_cast<int64_t>(v - sys_sig_val) < 0) {
       nanosleep_ns(32u);
       asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(my_sig) : "memory");
     }
@@ -726,7 +729,7 @@ __device__ __forceinline__ void fast_sys_barrier(
     } else if (threadIdx.x == 0u) {
       uint32_t v;
       asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(local_phase_flag) : "memory");
-      while (v < next_seq) {
+      while (static_cast<int32_t>(v - next_seq) < 0) {
         nanosleep_ns(32u);
         asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(local_phase_flag) : "memory");
       }
@@ -1180,7 +1183,7 @@ struct MegaMoeParams {
   uint32_t ep_size;
 
   // Persistent local state (zero-initialized once at buffer creation)
-  uint32_t* __restrict__ local_state;     // [0]=grid_cnt, [1]=phase_flag, [2]=gen
+  uint32_t* __restrict__ local_state;     // [0]=grid_cnt, [1]=phase_flag, [2..3]=uint64 gen
 
   // Local scratch workspace
   uint32_t* __restrict__ counters;
@@ -1342,7 +1345,8 @@ __device__ __forceinline__ void exec_phase0_dispatch(
 
   const uint32_t sf_row_stride = H >> 5;
 
-  if (((H & 511u) == 0u) && ((p.x_row_stride & 7u) == 0u)) {
+  if (((H & 511u) == 0u) && ((p.x_row_stride & 7u) == 0u) &&
+      ((reinterpret_cast<uintptr_t>(p.x_bf16) & 15u) == 0u)) {
     // 512 BF16/warp fast path: 100%-coalesced 512B/warp `multimem.st.v4` + 16B `sf` + BF16x2 HMAX2!
     const uint32_t num_c512 = H >> 9;
     const uint32_t total_q_warps = T_local * num_c512;
@@ -1807,9 +1811,9 @@ __global__ void __launch_bounds__(kNumThreads, 1) mxfp4_mega_moe_kernel(
   constexpr uint32_t kTmemCols = (kTmemNeed <= 128u) ? 128u : ((kTmemNeed <= 256u) ? 256u : 512u);
   static_assert(kTmemNeed <= 512u, "TMEM requirement exceeds Blackwell 512-column limit");
 
-  const uint32_t gen = p.local_state[2] + 1u;
+  const uint64_t gen = *reinterpret_cast<const uint64_t*>(p.local_state + 2) + 1ull;
   uint32_t bar_seq = p.local_state[1];
-  const uint32_t slot = gen & 1u;
+  const uint32_t slot = static_cast<uint32_t>(gen & 1ull);
 
   // =========================================================================
   // PHASE 0 + BARRIER #1 + PHASE 1 (Single-launch fused Decode)
@@ -2854,7 +2858,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) mxfp4_mega_moe_kernel(
     comb_f4[f4_idx + 1ull] = zero_f4;
   }
   if (blockIdx.x == 0u && tid == 0u) {
-    p.local_state[2] = gen;
+    *reinterpret_cast<uint64_t*>(p.local_state + 2) = gen;
   }
 #else
   (void)tmap_w13;
@@ -3279,9 +3283,28 @@ inline void launch_mega_moe_impl(
       mp.H,
       mp.I_local);
 
-  const uint32_t grid_sms = get_sm_count_cached(dev_id);
+  static std::atomic<uint32_t> max_1sm_ctas_cache[kMaxCachedDevices]{};
+  uint32_t max_coop_ctas =
+      (dev_id >= 0 && static_cast<uint32_t>(dev_id) < kMaxCachedDevices)
+          ? max_1sm_ctas_cache[dev_id].load(std::memory_order_acquire)
+          : 0u;
+  if (max_coop_ctas == 0u) {
+    const uint32_t grid_sms = get_sm_count_cached(dev_id);
+    int blocks_per_sm = 0;
+    TVM_FFI_CHECK_CUDA_ERROR(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks_per_sm, mxfp4_mega_moe_kernel<kBlockN, kFused64, kIsSitu>, kNumThreads, kSmemBytes));
+    TVM_FFI_ICHECK_GT(blocks_per_sm, 0)
+        << "1-SM cooperative MegaMoE cannot fit any CTA per SM (smem=" << kSmemBytes << ")";
+    const uint32_t occ_ctas = static_cast<uint32_t>(blocks_per_sm) * grid_sms;
+    max_coop_ctas = (occ_ctas < grid_sms) ? occ_ctas : grid_sms;
+    if (dev_id >= 0 && static_cast<uint32_t>(dev_id) < kMaxCachedDevices) {
+      max_1sm_ctas_cache[dev_id].store(max_coop_ctas, std::memory_order_release);
+    }
+  }
   const uint32_t grid_1sm =
-      (max_ctas > 0 && static_cast<uint32_t>(max_ctas) < grid_sms) ? static_cast<uint32_t>(max_ctas) : grid_sms;
+      (max_ctas > 0 && static_cast<uint32_t>(max_ctas) < max_coop_ctas)
+          ? static_cast<uint32_t>(max_ctas)
+          : max_coop_ctas;
   cudaLaunchAttribute coop_attr{};
   coop_attr.id = cudaLaunchAttributeCooperative;
   coop_attr.val.cooperative = 1;
@@ -3380,7 +3403,9 @@ inline void launch_mega_moe_2sm_impl(
     int max_clusters = 0;
     TVM_FFI_CHECK_CUDA_ERROR(
         cudaOccupancyMaxActiveClusters(&max_clusters, mxfp4_mega_moe_2sm_kernel<kBlockN, kIsSitu>, &occ_cfg));
-    max_coop_ctas = (max_clusters > 0) ? (static_cast<uint32_t>(max_clusters) * 2u) : (grid_sms & ~1u);
+    TVM_FFI_ICHECK_GT(max_clusters, 0)
+        << "2-SM cooperative cluster MegaMoE cannot fit any active cluster (smem=" << kSmemBytes << ")";
+    max_coop_ctas = static_cast<uint32_t>(max_clusters) * 2u;
     if (max_coop_ctas > (grid_sms & ~1u)) max_coop_ctas = grid_sms & ~1u;
     if (dev_id >= 0 && static_cast<uint32_t>(dev_id) < kMaxCachedDevices) {
       max_2sm_ctas_cache[dev_id].store(max_coop_ctas, std::memory_order_release);
@@ -3495,6 +3520,8 @@ void RunMxfp4MegaMoe(
   TVM_FFI_ICHECK(is_u8(w13_q_u8) && is_i32(w13_sf_u8) && is_u8(w2_q_u8) && is_i32(w2_sf_u8));
   TVM_FFI_ICHECK(is_i64(peer_ptrs_cpu) && peer_ptrs_cpu.IsContiguous());
   TVM_FFI_ICHECK(is_i32(local_state_u32) && local_state_u32.IsContiguous() && local_state_u32.size(0) >= 4);
+  TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(local_state_u32.data_ptr()) & 7u, 0u)
+      << "local_state must be 8-byte aligned for uint64 gen";
   TVM_FFI_ICHECK(is_u8(workspace_u8) && workspace_u8.IsContiguous());
 
   TVM_FFI_ICHECK(ep_size >= 1 && ep_size <= static_cast<int32_t>(kMaxEpSize));
@@ -3512,6 +3539,8 @@ void RunMxfp4MegaMoe(
   TVM_FFI_ICHECK_GE(max_T_local, 1);
   TVM_FFI_ICHECK_GE(K64, 1);
   TVM_FFI_ICHECK_GE(E64, 1);
+  TVM_FFI_ICHECK_LE(K64, int64_t(ep_size) * E64)
+      << "mxfp4_mega_moe requires top_k <= ep_size * E_local";
   TVM_FFI_ICHECK_GE(H64, 128);
   TVM_FFI_ICHECK_EQ(H64 % 128, 0);
   TVM_FFI_ICHECK_EQ(two_I64 % 256, 0);
@@ -3533,6 +3562,17 @@ void RunMxfp4MegaMoe(
   TVM_FFI_ICHECK(w2_q_u8.IsContiguous() && is_utccp_sf(w2_sf_u8, E64, H64, I64 / 128));
   TVM_FFI_ICHECK_EQ(x_bf16.stride(1), 1);
   TVM_FFI_ICHECK_EQ(out_bf16.stride(1), 1);
+  TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(x_bf16.data_ptr()) & 15u, 0u) << "x must be 16-byte aligned";
+  TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(out_bf16.data_ptr()) & 15u, 0u) << "out must be 16-byte aligned";
+  TVM_FFI_ICHECK(T64 <= 1 || ((x_bf16.stride(0) & 7) == 0 && (out_bf16.stride(0) & 7) == 0))
+      << "multi-row x/out stride(0) must be divisible by 8";
+  if (has_residual != 0) {
+    TVM_FFI_ICHECK_EQ(residual.stride(1), 1);
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(residual.data_ptr()) & 15u, 0u)
+        << "residual must be 16-byte aligned";
+    TVM_FFI_ICHECK(T64 <= 1 || (residual.stride(0) & 7) == 0)
+        << "multi-row residual stride(0) must be divisible by 8";
+  }
 
   const SymmLayout sl = compute_symm_layout(
       static_cast<uint32_t>(ep_size),

@@ -598,6 +598,59 @@ def test_loader_cache_and_zero_cutlass_import() -> None:
     print("[PASS] test_loader_cache_and_zero_cutlass_import")
 
 
+def test_prime_varlen_and_aux_stream_contention() -> None:
+    """Prime/non-divisible shapes, extreme mixed varlen ranges, and priority=-1 aux_stream contention."""
+    torch.manual_seed(906)
+    dev = torch.device("cuda")
+    varlen = [0, 1, 3, 17, 63, 64, 65, 127, 255, 256, 257, 1023, 2049]
+    m_v = len(varlen)
+    n_v = 2049
+    ks_v = torch.zeros((m_v,), dtype=torch.int32, device=dev)
+    ke_v = torch.tensor(varlen, dtype=torch.int32, device=dev)
+    max_k = 2053
+
+    for h in (1, 3, 7, 13, 31, 32, 33):
+        q4, q4_sf, k4, k4_sf, w4 = _make_mxfp4_inputs(m_v, n_v, h, 128, dev)
+        a4 = dsa_indexer_mqa_logits_prefill(
+            q4, k4, k4_sf, w4, ks_v, ke_v, q_scales=q4_sf, kv_format=KVCacheFormat.MXFP4, max_seqlen_k=max_k
+        )
+        r4 = dsa_indexer_mqa_logits_prefill_ref(
+            q4, k4, k4_sf, w4, ks_v, ke_v, q_scales=q4_sf, kv_format=KVCacheFormat.MXFP4, max_seqlen_k=max_k
+        )
+        _check_logits_close(a4, r4, ks_v, ke_v, n_v, clean_logits=True, label=f"prime_varlen MXFP4 H={h}")
+
+        q8, _, k8, k8_sf, w8 = _make_fp8_inputs(m_v, n_v, h, 128, dev, scale_mode="ue8m0_uniform")
+        a8 = dsa_indexer_mqa_logits_prefill(
+            q8, k8, k8_sf, w8, ks_v, ke_v, kv_format=KVCacheFormat.FP8_E4M3, max_seqlen_k=max_k
+        )
+        r8 = dsa_indexer_mqa_logits_prefill_ref(
+            q8, k8, k8_sf, w8, ks_v, ke_v, kv_format=KVCacheFormat.FP8_E4M3, max_seqlen_k=max_k
+        )
+        _check_logits_close(a8, r8, ks_v, ke_v, n_v, clean_logits=True, label=f"prime_varlen FP8 H={h}")
+
+    # High-priority aux_stream (priority=-1) concurrent SM-contention hang stress (fast + general kernels)
+    aux_stream = torch.cuda.Stream(device=dev, priority=-1)
+    main_stream = torch.cuda.current_stream(dev)
+    ma = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    mb = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    q4_f, q4s_f, k4_f, k4s_f, w4_f = _make_mxfp4_inputs(67, 2049, 32, 128, dev)
+    ks_f, ke_f, mk_f = _make_varlen_causal_ranges(67, 2049, dev, num_seqs=3, include_empty_rows=True)
+    q8_g, _, k8_g, k8s_g, w8_g = _make_fp8_inputs(m_v, n_v, 13, 128, dev, scale_mode="fp32")
+    for _ in range(15):
+        with torch.cuda.stream(aux_stream):
+            _ = torch.mm(ma, mb)
+            _ = torch.mm(ma, mb)
+        with torch.cuda.stream(main_stream):
+            dsa_indexer_mqa_logits_prefill(
+                q4_f, k4_f, k4s_f, w4_f, ks_f, ke_f, q_scales=q4s_f, kv_format=KVCacheFormat.MXFP4, max_seqlen_k=mk_f
+            )
+            dsa_indexer_mqa_logits_prefill(
+                q8_g, k8_g, k8s_g, w8_g, ks_v, ke_v, kv_format=KVCacheFormat.FP8_E4M3, max_seqlen_k=max_k
+            )
+    torch.cuda.synchronize(dev)
+    print("[PASS] test_prime_varlen_and_aux_stream_contention")
+
+
 def main() -> None:
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported at runtime"
     test_aot_specs_and_ref_cpu()
@@ -610,6 +663,7 @@ def main() -> None:
     test_general_h_and_d()
     test_cuda_graph_capture_and_replay()
     test_loader_cache_and_zero_cutlass_import()
+    test_prime_varlen_and_aux_stream_contention()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
     print("ALL DSA INDEXER MQA PREFILL TESTS PASSED!")
 

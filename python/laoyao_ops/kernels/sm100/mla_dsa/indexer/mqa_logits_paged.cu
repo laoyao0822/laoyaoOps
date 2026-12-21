@@ -331,15 +331,15 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_addr(uint32_t addr) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(addr) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(addr) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
                ::"r"(to_shared(bar)), "r"(bytes)
                : "memory");
 }
@@ -349,7 +349,7 @@ __device__ __forceinline__ void mbar_wait_cta_addr(uint32_t addr, uint32_t parit
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_MB_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 0x989680;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 0x989680;\n\t"
       "@!p bra WAIT_MB_%=;\n\t"
       "}"
       ::"r"(addr), "r"(parity)
@@ -2229,9 +2229,9 @@ __global__ void __launch_bounds__(fast_threads<kQ>(), fast_ctas_per_sm<kQ>()) ds
     tc_fence_before();
     bar_sync(0u, kNumThreads);
     if (warp == kMmaWarp) {
-      if (elect_one()) pdl_trigger_secondary();
       tc_fence_after();
       tmem_dealloc(tmem, kTmemCols);
+      if (elect_one()) pdl_trigger_secondary();
     }
     return;
   } else {
@@ -2719,10 +2719,10 @@ __global__ void __launch_bounds__(kGenThreads, 1) dsa_mqa_paged_general_kernel(c
 
   tc_fence_before();
   __syncthreads();
-  pdl_trigger_secondary();
   if (warp == 0u) {
     tc_fence_after();
     tmem_dealloc(tmem, kGenTmemCols);
+    if (elect_one()) pdl_trigger_secondary();
   }
 #endif  // LAOYAO_SM100_SPECIFIC_ARCH
 }

@@ -570,3 +570,134 @@ def test_fail_fast_contracts() -> None:
         dspark_markov_sample_step(
             prev, w1, w2, base, temperatures=temps, seeds=torch.zeros((b, 2), dtype=torch.int64, device=dev)[:, 0], pos=pos
         )
+
+
+@pytest.mark.parametrize("b", [1, 3, 7, 13, 31, 33, 63, 65, 127])
+def test_non_divisible_batch_sizes_exact_parity(b: int) -> None:
+    """Verify exact parity on non-divisible/prime batch sizes across all regimes (greedy & stochastic)."""
+    dev = torch.device("cuda")
+    v, r = 4099, 512
+    prev, w1, w2, base = _make_inputs(b, v, r, seed=7100 + b, exact_dot=True)
+    g = torch.Generator(device=dev).manual_seed(7200 + b)
+    temps = torch.rand((b,), dtype=torch.float32, device=dev, generator=g) + 0.4
+    temps[0] = 0.0
+    seeds = torch.randint(0, 1 << 50, (b,), dtype=torch.int64, device=dev, generator=g)
+    pos = torch.arange(b, dtype=torch.int32, device=dev) + 17
+
+    ref_g = dspark_markov_sample_step_ref(prev, w1, w2, base)
+    got_g = dspark_markov_sample_step(prev, w1, w2, base)
+    assert torch.equal(got_g, ref_g), f"non-div B={b} greedy mismatch"
+
+    ref_s = dspark_markov_sample_step_ref(
+        prev, w1, w2, base, temperatures=temps, seeds=seeds, pos=pos, is_drafting=True
+    )
+    got_s = dspark_markov_sample_step(
+        prev, w1, w2, base, temperatures=temps, seeds=seeds, pos=pos, is_drafting=True
+    )
+    assert torch.equal(got_s, ref_s), f"non-div B={b} stochastic mismatch"
+
+
+def test_pdl_tcgen05_chain_and_high_priority_aux_stream_stress() -> None:
+    """Stress back-to-back tcgen05 (matmul/paged_gqa) -> dspark_markov -> dspark_markov PDL chain
+    under concurrent high-priority aux_stream contention (verifies zero Blackwell TMEM+PDL AB-BA deadlock)."""
+    from laoyao_ops.api._paged_gqa import paged_gqa_fwd
+
+    dev = torch.device("cuda")
+    v, r = 8192, 512
+    aux_stream = torch.cuda.Stream(priority=-1)
+    main_stream = torch.cuda.Stream()
+    a_aux = torch.randn((512, 512), dtype=torch.bfloat16, device=dev)
+    b_aux = torch.randn((512, 512), dtype=torch.bfloat16, device=dev)
+
+    # Small tcgen05 paged_gqa fixture to precede dspark_markov on the exact same stream
+    q_attn = torch.randn((1, 6, 12, 64), dtype=torch.bfloat16, device=dev) * 0.3
+    kv_attn = torch.randn((65, 2, 64, 2, 64), dtype=torch.bfloat16, device=dev) * 0.3
+    bt_attn = torch.arange(1, 65, dtype=torch.int32, device=dev).unsqueeze(0)
+    sl_attn = torch.tensor([4096], dtype=torch.int32, device=dev)
+
+    for b in (8, 32, 64, 128):
+        prev, w1, w2, base = _make_inputs(b, v, r, seed=8100 + b, exact_dot=True)
+        g = torch.Generator(device=dev).manual_seed(8200 + b)
+        temps = torch.rand((b,), dtype=torch.float32, device=dev, generator=g) + 0.5
+        seeds = torch.randint(0, 1 << 50, (b,), dtype=torch.int64, device=dev, generator=g)
+        pos = torch.arange(b, dtype=torch.int32, device=dev)
+
+        # Compute 4-step reference chain
+        ref_cur = prev.clone()
+        for step in range(4):
+            ref_cur = dspark_markov_sample_step_ref(
+                ref_cur, w1, w2, base,
+                temperatures=None if (step % 2 == 0) else temps,
+                seeds=None if (step % 2 == 0) else seeds,
+                pos=None if (step % 2 == 0) else pos,
+            )
+
+        main_stream.wait_stream(torch.cuda.current_stream())
+        aux_stream.wait_stream(torch.cuda.current_stream())
+        got_cur = prev
+        for it in range(8):
+            with torch.cuda.stream(aux_stream):
+                _ = torch.matmul(a_aux, b_aux)
+            with torch.cuda.stream(main_stream):
+                # tcgen05 paged_gqa (Split-KV + PDL) -> 4x back-to-back dspark_markov (greedy/stoch)
+                _ = paged_gqa_fwd(q_attn, kv_attn, block_table=bt_attn, seq_lens=sl_attn, causal=True)
+                cur = prev
+                for step in range(4):
+                    cur = dspark_markov_sample_step(
+                        cur, w1, w2, base,
+                        temperatures=None if (step % 2 == 0) else temps,
+                        seeds=None if (step % 2 == 0) else seeds,
+                        pos=None if (step % 2 == 0) else pos,
+                    )
+                if it == 7:
+                    got_cur = cur
+        torch.cuda.synchronize()
+        assert torch.equal(got_cur, ref_cur), f"PDL tcgen05->markov chain B={b} mismatch"
+
+
+def test_multibucket_all_greedy_sibling_cuda_graph_capture() -> None:
+    """Warm up with ONLY B=8 stochastic, then capture CUDA Graphs across multiple buckets
+    (B=8, 16, 32, 64, 128) for BOTH all_greedy=True and all_greedy=False siblings."""
+    dev = torch.device("cuda")
+    v, r = 4096, 512
+    _, w1, w2, _ = _make_inputs(128, v, r, seed=8500, exact_dot=True)
+
+    # Single warmup on B=8 stochastic ONLY
+    prev_w, _, _, base_w = _make_inputs(8, v, r, seed=8501, exact_dot=True)
+    temps_w = torch.ones((8,), dtype=torch.float32, device=dev)
+    seeds_w = torch.arange(8, dtype=torch.int64, device=dev) + 1
+    pos_w = torch.arange(8, dtype=torch.int32, device=dev)
+    dspark_markov_sample_step(prev_w, w1, w2, base_w, temperatures=temps_w, seeds=seeds_w, pos=pos_w)
+    torch.cuda.synchronize()
+
+    side_stream = torch.cuda.Stream()
+    for b in (8, 16, 32, 64, 128):
+        prev, _, _, base = _make_inputs(b, v, r, seed=8600 + b, exact_dot=True)
+        temps = torch.full((b,), 0.7, dtype=torch.float32, device=dev)
+        seeds = torch.arange(b, dtype=torch.int64, device=dev) + 100
+        pos = torch.arange(b, dtype=torch.int32, device=dev) + 5
+        out_g = torch.empty((b,), dtype=torch.int32, device=dev)
+        out_s = torch.empty((b,), dtype=torch.int32, device=dev)
+
+        # Capture BOTH all_greedy=True (temperatures=None) and all_greedy=False in one graph
+        side_stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=side_stream):
+            dspark_markov_sample_step(prev, w1, w2, base, out_token_ids=out_g)
+            dspark_markov_sample_step(
+                prev, w1, w2, base, temperatures=temps, seeds=seeds, pos=pos, out_token_ids=out_s
+            )
+
+        # Mutate inputs and replay
+        prev_new, _, _, base_new = _make_inputs(b, v, r, seed=8700 + b, exact_dot=True)
+        prev.copy_(prev_new)
+        base.copy_(base_new)
+        out_g.fill_(-1)
+        out_s.fill_(-1)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        ref_g = dspark_markov_sample_step_ref(prev, w1, w2, base)
+        ref_s = dspark_markov_sample_step_ref(prev, w1, w2, base, temperatures=temps, seeds=seeds, pos=pos)
+        assert torch.equal(out_g, ref_g), f"Multi-bucket CG B={b} greedy mismatch"
+        assert torch.equal(out_s, ref_s), f"Multi-bucket CG B={b} stoch mismatch"

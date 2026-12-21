@@ -42,6 +42,76 @@ def _assert_mxfp8_swizzled_zero_padding(
     assert torch.equal(scale_got, scale_ref), f"{label}: swizzled scale/zero-pad mismatch"
 
 
+def _unswizzle_ue8m0(sf: torch.Tensor, rows: int, k: int) -> torch.Tensor:
+    """Invert Blackwell `SWIZZLE_32_4_4` to linear `[rows, k // 32]` uint8 UE8M0 scales."""
+    g = k // 32
+    if rows == 0:
+        return torch.empty((0, g), dtype=torch.uint8, device=sf.device)
+    padded_g = ((g + 3) // 4) * 4
+    n_col_blocks = padded_g // 4
+    flat = sf.view(torch.uint8).reshape(-1)
+    r = torch.arange(rows, device=sf.device, dtype=torch.int64)[:, None]
+    c = torch.arange(g, device=sf.device, dtype=torch.int64)[None, :]
+    off = (
+        ((r // 128) * n_col_blocks + (c // 4)) * 512
+        + (r % 32) * 16
+        + ((r % 128) // 32) * 4
+        + (c % 4)
+    )
+    return flat[off]
+
+
+def _ue8m0_to_fp32(s: torch.Tensor) -> torch.Tensor:
+    si = s.to(torch.int32)
+    bits = torch.where(si == 0, torch.full_like(si, 0x00400000), si << 23)
+    return bits.view(torch.float32)
+
+
+def _assert_mxfp8_dequant_close(
+    got_q: torch.Tensor,
+    got_s: torch.Tensor,
+    ref_q: torch.Tensor,
+    ref_s: torch.Tensor,
+    *,
+    swizzled: bool,
+    label: str,
+) -> None:
+    assert got_q.dtype == torch.float8_e4m3fn and got_s.dtype == torch.uint8
+    assert got_q.shape == ref_q.shape and got_s.shape == ref_s.shape
+    m, d = got_q.shape
+    if m == 0:
+        return
+
+    if swizzled:
+        pm, pg = ops.mxfp8_swizzled_scale_shape(m, d)
+        valid_mask = torch.zeros((pm * pg,), dtype=torch.bool, device=got_s.device)
+        r = torch.arange(m, device=got_s.device, dtype=torch.int64)[:, None]
+        c = torch.arange(d // 32, device=got_s.device, dtype=torch.int64)[None, :]
+        off = (
+            ((r // 128) * (pg // 4) + (c // 4)) * 512
+            + (r % 32) * 16
+            + ((r % 128) // 32) * 4
+            + (c % 4)
+        )
+        valid_mask[off] = True
+        assert (got_s.view(-1)[~valid_mask] == 0).all(), f"{label}: swizzled pad not zero ({m},{d})"
+        gs_lin = _unswizzle_ue8m0(got_s, m, d)
+        rs_lin = _unswizzle_ue8m0(ref_s, m, d)
+    else:
+        gs_lin = got_s
+        rs_lin = ref_s
+
+    # SFU approx can flip a single ULP at a power-of-2 boundary; check both scales and dequantized values
+    scale_diff = (gs_lin.to(torch.int16) - rs_lin.to(torch.int16)).abs().max().item()
+    assert scale_diff <= 1, f"{label}: scale diff={scale_diff} ({m},{d})"
+
+    dq_got = got_q.float().view(m, d // 32, 32) * _ue8m0_to_fp32(gs_lin).unsqueeze(-1)
+    dq_ref = ref_q.float().view(m, d // 32, 32) * _ue8m0_to_fp32(rs_lin).unsqueeze(-1)
+    assert torch.allclose(dq_got, dq_ref, atol=1e-2, rtol=1.5e-1), (
+        f"{label}: dequant mismatch ({m},{d}): max={(dq_got - dq_ref).abs().max().item()}"
+    )
+
+
 def test_mxfp8_quant() -> None:
     torch.manual_seed(600)
     dev = torch.device("cuda")
@@ -194,33 +264,9 @@ def test_activation_mxfp8_quant() -> None:
                     pm, pg = ops.mxfp8_swizzled_scale_shape(m, d)
                     s_buf = torch.full((pm, pg), 0xAB, dtype=torch.uint8, device=dev)
                 got_q, got_s = fn(gu, s_buf)
-                assert got_q.dtype == torch.float8_e4m3fn and got_s.dtype == torch.uint8
-                assert got_q.shape == ref_q.shape and got_s.shape == ref_s.shape
-
-                if swizzled and m > 0:
-                    # Verify every padding byte is strictly 0x00
-                    pad_mask = ref_s == 0
-                    # Check exact zeroing on out-of-bounds (r >= m or g >= d//32)
-                    pm, pg = ops.mxfp8_swizzled_scale_shape(m, d)
-                    valid_mask = torch.zeros((pm * pg,), dtype=torch.bool, device=dev)
-                    r = torch.arange(m, device=dev, dtype=torch.int64)[:, None]
-                    c = torch.arange(d // 32, device=dev, dtype=torch.int64)[None, :]
-                    off = ((r // 128) * (pg // 4) + (c // 4)) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (c % 4)
-                    valid_mask[off] = True
-                    assert (got_s.view(-1)[~valid_mask] == 0).all(), f"{label} swizzled pad not zero ({m},{d})"
-
-                if m > 0:
-                    # SFU approx can flip a single ULP at a power-of-2 boundary; check dequantized closeness
-                    scale_diff = (got_s.to(torch.int16) - ref_s.to(torch.int16)).abs().max().item()
-                    assert scale_diff <= 1, f"{label} scale diff={scale_diff} ({m},{d})"
-                    if not swizzled:
-                        gs_f = (got_s.to(torch.int32) << 23).view(torch.float32)
-                        rs_f = (ref_s.to(torch.int32) << 23).view(torch.float32)
-                        dq_got = got_q.float().view(m, d // 32, 32) * gs_f.unsqueeze(-1)
-                        dq_ref = ref_q.float().view(m, d // 32, 32) * rs_f.unsqueeze(-1)
-                        assert torch.allclose(dq_got, dq_ref, atol=1e-2, rtol=1.5e-1), (
-                            f"{label} dequant mismatch ({m},{d}): max={(dq_got - dq_ref).abs().max().item()}"
-                        )
+                _assert_mxfp8_dequant_close(
+                    got_q, got_s, ref_q, ref_s, swizzled=swizzled, label=f"{label} sw={swizzled}"
+                )
 
     # Strided 2D slice
     gu_wide = torch.randn((11, 256), dtype=torch.bfloat16, device=dev)
@@ -228,7 +274,9 @@ def test_activation_mxfp8_quant() -> None:
     q_s, s_s = ops.situ_and_mul_mxfp8_quant(gu_slice, swizzled=True)
     ref_qs, ref_ss = situ_and_mul_mxfp8_quant_ref(gu_slice, swizzled=True)
     assert q_s.shape == (11, 96) and s_s.shape == (128, 4)
-    assert (s_s.to(torch.int16) - ref_ss.to(torch.int16)).abs().max().item() <= 1
+    _assert_mxfp8_dequant_close(
+        q_s, s_s, ref_qs, ref_ss, swizzled=True, label="situ strided swizzled"
+    )
 
     print("[PASS] situ_and_mul_mxfp8_quant & silu_and_mul_mxfp8_quant (linear & swizzled zero-pad + strided)")
 
@@ -258,7 +306,9 @@ def test_fail_fast_and_cuda_graph() -> None:
     assert torch.equal(q1f.view(torch.uint8), rq1f.view(torch.uint8)) and torch.equal(s1f, rs1f)
     row1_gu = torch.randn((4, 68), dtype=torch.bfloat16, device=dev)[:1, :64]
     qa1, sa1 = ops.situ_and_mul_mxfp8_quant(row1_gu, swizzled=True)
+    rqa1, rsa1 = situ_and_mul_mxfp8_quant_ref(row1_gu, swizzled=True)
     assert qa1.shape == (1, 32) and sa1.shape == (128, 4)
+    _assert_mxfp8_dequant_close(qa1, sa1, rqa1, rsa1, swizzled=True, label="row1_gu swizzled")
 
     # Unified CUDA Graph capture + 2 mutated replays
     m, k = 19, 3072
@@ -299,7 +349,9 @@ def test_fail_fast_and_cuda_graph() -> None:
         assert torch.equal(fp8_s, rfs)
 
         raq, ras = situ_and_mul_mxfp8_quant_ref(ngu, beta=4.0, linear_beta=25.0, swizzled=True)
-        assert (act_s.to(torch.int16) - ras.to(torch.int16)).abs().max().item() <= 1
+        _assert_mxfp8_dequant_close(
+            act_q, act_s, raq, ras, swizzled=True, label="cuda_graph situ swizzled"
+        )
 
     # Verify num_valid_rows active-row early exit (SiTU clamped/unclamped + SiLU, sentinel tail untouched)
     gu_vr = torch.randn((512, 768), dtype=torch.bfloat16, device=dev)

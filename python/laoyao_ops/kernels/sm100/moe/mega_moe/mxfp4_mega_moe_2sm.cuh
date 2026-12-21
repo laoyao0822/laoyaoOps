@@ -126,7 +126,7 @@ __device__ __forceinline__ void mbar_inval(uint64_t* bar) {
 
 __device__ __forceinline__ void mbar_arrive_cluster_release(uint64_t* bar, uint32_t target_cta) {
   const uint32_t rbar = mapa_shared_cluster(to_shared(bar), target_cta);
-  asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];" ::"r"(rbar) : "memory");
+  asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];" ::"r"(rbar) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx_cluster_relaxed(
@@ -137,18 +137,24 @@ __device__ __forceinline__ void mbar_arrive_expect_tx_cluster_relaxed(
                : "memory");
 }
 
-__device__ __forceinline__ void mbar_arrive_expect_tx_local_cluster(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
-               ::"r"(to_shared(bar)), "r"(bytes)
-               : "memory");
-}
-
 __device__ __forceinline__ void mbar_arrive_cta0(uint64_t* bar, uint32_t cta_rank) {
   if (cta_rank == 0u) {
-    asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
+    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
   } else {
     mbar_arrive_cluster_release(bar, 0u);
   }
+}
+
+__device__ __forceinline__ void mbar_wait_parity_cta(uint64_t* bar, uint32_t parity) {
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "WAIT_CTA_%=:\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
+      "@!p bra WAIT_CTA_%=;\n\t"
+      "}"
+      ::"r"(to_shared(bar)), "r"(parity)
+      : "memory");
 }
 
 __device__ __forceinline__ void mbar_wait_parity_cluster(uint64_t* bar, uint32_t parity) {
@@ -714,7 +720,7 @@ __device__ __forceinline__ bool exec_2sm_warp_tma(
   uint32_t total_st = 0u;
 
   while (true) {
-    mbar_wait_parity_cluster(&smem.info_full[iring.stage], iring.phase);
+    mbar_wait_parity_cta(&smem.info_full[iring.stage], iring.phase);
     const Info2Sm& inf = smem.info[iring.stage];
     const uint32_t n_fc1 = inf.n_fc1;
     const uint32_t n_fc2 = inf.n_fc2;
@@ -725,7 +731,7 @@ __device__ __forceinline__ bool exec_2sm_warp_tma(
           for (uint32_t i = 0u; i < Cfg::kStages; ++i) {
             if (i < total_st) {
               const uint32_t exp_p = (i < ring.stage) ? ring.phase : (ring.phase ^ 1u);
-              mbar_wait_parity_cluster(&smem.empty[i], exp_p);
+              mbar_wait_parity_cta(&smem.empty[i], exp_p);
             }
           }
           return true;
@@ -751,12 +757,12 @@ __device__ __forceinline__ bool exec_2sm_warp_tma(
     const CUtensorMap* const tmap_wsf = is_fc1 ? &sf_maps.w13 : &sf_maps.w2;
 
     for (uint32_t st = 0u; st < k_end; ++st) {
-      mbar_wait_parity_cluster(&smem.empty[ring.stage], ring.phase ^ 1u);
+      mbar_wait_parity_cta(&smem.empty[ring.stage], ring.phase ^ 1u);
       uint64_t* const bar = &smem.full[ring.stage];
       const int32_t x_coord = static_cast<int32_t>(st << 7);
       const int32_t y_sf = y_sf_base + static_cast<int32_t>(st);
       if (cta_rank == 0u) {
-        mbar_arrive_expect_tx_local_cluster(bar, kWeightPairTx);
+        mbar_arrive_expect_tx(bar, kWeightPairTx);
         tma_load_2d_hint(to_shared(Cfg::a(smem, ring.stage)), tmap_w, x_coord, y_w, bar, policy);
         tma_load_2d_hint(to_shared(Cfg::sfa(smem, ring.stage)), tmap_wsf, x_sf, y_sf, bar, policy);
       } else {
@@ -841,6 +847,9 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
   const uint32_t sw_c2_thr = (kCanSwitch && switch_v < num_v) ? (switch_v * num_fc2_items) : 0xFFFFFFFFu;
   const uint32_t lead_v = div_ceil_u32(num_clusters, num_fc2_items) + 1u;
   const uint32_t warmup_fc1 = div_ceil_u32(lead_v * num_m128, num_clusters) + 1u;
+  const uint32_t max_overshoot_v = div_ceil_u32(num_clusters, num_m128) + 2u;
+  const uint32_t ring_cap_v =
+      (p.act_ring_blocks > max_overshoot_v) ? (p.act_ring_blocks - max_overshoot_v) : 0u;
   int32_t bres = -static_cast<int32_t>(warmup_fc1 * num_fc2_items);
   bool fc1_done = (tot_fc1 == 0u);
   bool fc2_done = (tot_fc2 == 0u);
@@ -868,7 +877,7 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
     uint32_t v = 0u;
     uint32_t tile = 0u;
     if (lane_id == 0u) {
-      mbar_wait_parity_cluster(&smem.info_empty[iring.stage], iring.phase ^ 1u);
+      mbar_wait_parity_cta(&smem.info_empty[iring.stage], iring.phase ^ 1u);
       bool do_switch = false;
       if constexpr (kCanSwitch) {
         if (!switched) {
@@ -884,12 +893,16 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
         while (true) {
           bool want_fc1 = false;
           if (!fc1_done && !fc2_done) {
-            if (bres < 0) {
+            const uint32_t c1 = load_relaxed_u32(claim1_ptr);
+            const uint32_t c2 = load_relaxed_u32(claim2_ptr);
+            const uint32_t v1 = c1 / num_m128;
+            const uint32_t v2 = c2 / num_fc2_items;
+            if (v1 >= v2 + ring_cap_v) {
+              want_fc1 = false;
+            } else if (bres < 0) {
               want_fc1 = true;
             } else {
-              const uint32_t c1 = load_relaxed_u32(claim1_ptr);
-              const uint32_t c2 = load_relaxed_u32(claim2_ptr);
-              const bool has_lead = (c1 >= tot_fc1) || ((c1 / num_m128) >= (c2 / num_fc2_items) + lead_v);
+              const bool has_lead = (c1 >= tot_fc1) || (v1 >= v2 + lead_v);
               want_fc1 = !has_lead;
             }
           } else if (!fc1_done) {
@@ -936,7 +949,7 @@ __device__ __forceinline__ void exec_2sm_warp_sched(
           for (uint32_t i = 0u; i < kInfoDepth2Sm; ++i) {
             if (i < infos_sent) {
               const uint32_t exp_p = (i < iring.stage) ? iring.phase : (iring.phase ^ 1u);
-              mbar_wait_parity_cluster(&smem.info_empty[i], exp_p);
+              mbar_wait_parity_cta(&smem.info_empty[i], exp_p);
             }
           }
         }
@@ -1066,7 +1079,7 @@ __device__ __forceinline__ bool exec_2sm_warp_sf(
   Ring<kInfoDepth2Sm> iring;
 
   while (true) {
-    mbar_wait_parity_cluster(&smem.info_full[iring.stage], iring.phase);
+    mbar_wait_parity_cta(&smem.info_full[iring.stage], iring.phase);
     const Info2Sm& inf = smem.info[iring.stage];
     const uint32_t n_fc1 = inf.n_fc1;
     const uint32_t n_fc2 = inf.n_fc2;
@@ -1087,11 +1100,11 @@ __device__ __forceinline__ bool exec_2sm_warp_sf(
     iring.advance();
 
     auto issue_act_stage = [&](uint32_t st, const CUtensorMap* tmap_b, const CUtensorMap* tmap_sfb, int32_t sf_y) {
-      mbar_wait_parity_cluster(&smem.empty[ring.stage], ring.phase ^ 1u);
+      mbar_wait_parity_cta(&smem.empty[ring.stage], ring.phase ^ 1u);
       uint64_t* const bar = &smem.full[ring.stage];
       const int32_t x_coord = static_cast<int32_t>(st << 7);
       if (cta_rank == 0u) {
-        mbar_arrive_expect_tx_local_cluster(bar, act_pair_tx);
+        mbar_arrive_expect_tx(bar, act_pair_tx);
         tma_load_2d(to_shared(Cfg::b(smem, ring.stage)), tmap_b, x_coord, b_row, bar);
         tma_load_2d(to_shared(Cfg::sfb(smem, ring.stage)), tmap_sfb, 0, sf_y, bar);
       } else {
@@ -1167,7 +1180,7 @@ __device__ __forceinline__ bool exec_2sm_warp_mma(SmemT& smem, uint32_t tmem_bas
   idesc.m_dim = 256u >> 4;  // M = 256 for cta_group::2!
 
   while (true) {
-    mbar_wait_parity_cluster(&smem.info_full[iring.stage], iring.phase);
+    mbar_wait_parity_cta(&smem.info_full[iring.stage], iring.phase);
     const Info2Sm& inf = smem.info[iring.stage];
     const uint32_t n_tok = inf.n_fc1 | inf.n_fc2;
     if (n_tok == 0u) {
@@ -1177,7 +1190,7 @@ __device__ __forceinline__ bool exec_2sm_warp_mma(SmemT& smem, uint32_t tmem_bas
           for (uint32_t i = 0u; i < Cfg::kAccStages; ++i) {
             if (i < tiles_done) {
               const uint32_t exp_p = (i < acc.stage) ? acc.phase : (acc.phase ^ 1u);
-              mbar_wait_parity_cluster(&smem.tmem_empty[i], exp_p);
+              mbar_wait_parity_cta(&smem.tmem_empty[i], exp_p);
             }
           }
           return true;
@@ -1189,12 +1202,12 @@ __device__ __forceinline__ bool exec_2sm_warp_mma(SmemT& smem, uint32_t tmem_bas
     const uint32_t eff_n = (n_tok + 15u) & ~15u;
     const auto id_n = idesc.with_n_dim(eff_n >> 3);
 
-    mbar_wait_parity_cluster(&smem.tmem_empty[acc.stage], acc.phase ^ 1u);
+    mbar_wait_parity_cta(&smem.tmem_empty[acc.stage], acc.phase ^ 1u);
     TCGen05::fence_after_thread_sync();
     const uint32_t taddr_d = tmem_base + acc.stage * kBlockN;
 
     for (uint32_t st = 0u; st < k_end; ++st) {
-      mbar_wait_parity_cluster(&smem.full[ring.stage], ring.phase);
+      mbar_wait_parity_cta(&smem.full[ring.stage], ring.phase);
       TCGen05::fence_after_thread_sync();
       const uint32_t sf_idx = (Cfg::kSfTmemSlots == Cfg::kStages) ? ring.stage : sf_slot;
       sf_slot ^= 1u;
@@ -1305,7 +1318,7 @@ __device__ __forceinline__ bool exec_2sm_epilogue(
   };
 
   while (true) {
-    mbar_wait_parity_cluster(&smem.info_full[iring.stage], iring.phase);
+    mbar_wait_parity_cta(&smem.info_full[iring.stage], iring.phase);
     const Info2Sm& inf = smem.info[iring.stage];
     const uint32_t v = inf.v;
     const uint32_t tile = inf.tile;
@@ -1324,7 +1337,7 @@ __device__ __forceinline__ bool exec_2sm_epilogue(
     if (n_fc1 > 0u) {
       // ---- FC1 Epilogue: zero-bar_sync(256) balanced 32-row + optional 16-row tail ----
       const uint32_t n_tok = n_fc1;
-      mbar_wait_parity_cluster(&smem.tmem_full[acc_stage], acc_phase);
+      mbar_wait_parity_cta(&smem.tmem_full[acc_stage], acc_phase);
       TCGen05::fence_after_thread_sync();
       if (gen_v > 0u) {
         if (epi_warp == 0u && elect_one_lane()) {
@@ -1616,7 +1629,7 @@ __device__ __forceinline__ bool exec_2sm_epilogue(
         }
         bar_sync(kBarEpiAll, 256u);
       }
-      mbar_wait_parity_cluster(&smem.tmem_full[acc_stage], acc_phase);
+      mbar_wait_parity_cta(&smem.tmem_full[acc_stage], acc_phase);
       TCGen05::fence_after_thread_sync();
       if (cta_rank == 0u && epi_warp == 0u && elect_one_lane()) {
         red_async_release_add(l2_empty + ring_v, 1u);
@@ -1846,7 +1859,7 @@ __device__ __forceinline__ void exec_2sm_pull_dispatch(
     uint8_t* const dst_x_ptr = p.x_perm + size_t(ring_row) * size_t(H);
 
     if (elect_one_lane()) {
-      mbar_arrive_expect_tx_local_cluster(&smem.pull_mbar[dw], chunk0);
+      mbar_arrive_expect_tx(&smem.pull_mbar[dw], chunk0);
       tma_load_1d_hint(smem.pull_buf[dw], src_x_ptr, chunk0, &smem.pull_mbar[dw], pol_evict_first);
     }
 
@@ -1872,16 +1885,16 @@ __device__ __forceinline__ void exec_2sm_pull_dispatch(
       p.row_weight[pool_row] = rw;
     }
     if (elect_one_lane()) {
-      mbar_wait_parity_cluster(&smem.pull_mbar[dw], pull_phase);
+      mbar_wait_parity_cta(&smem.pull_mbar[dw], pull_phase);
       pull_phase ^= 1u;
       tma_store_1d_hint(dst_x_ptr, smem.pull_buf[dw], chunk0, pol_evict_normal);
       tma_store_commit_group();
       for (uint32_t off = chunk0; off < H; off += kPullChunkBytes) {
         const uint32_t cbytes = (H - off < kPullChunkBytes) ? (H - off) : kPullChunkBytes;
         tma_store_wait_read<0>();
-        mbar_arrive_expect_tx_local_cluster(&smem.pull_mbar[dw], cbytes);
+        mbar_arrive_expect_tx(&smem.pull_mbar[dw], cbytes);
         tma_load_1d_hint(smem.pull_buf[dw], src_x_ptr + off, cbytes, &smem.pull_mbar[dw], pol_evict_first);
-        mbar_wait_parity_cluster(&smem.pull_mbar[dw], pull_phase);
+        mbar_wait_parity_cta(&smem.pull_mbar[dw], pull_phase);
         pull_phase ^= 1u;
         tma_store_1d_hint(dst_x_ptr + off, smem.pull_buf[dw], cbytes, pol_evict_normal);
         tma_store_commit_group();
@@ -1896,7 +1909,7 @@ __device__ __forceinline__ void exec_2sm_pull_dispatch(
 }
 
 __device__ __forceinline__ void exec_2sm_finalize_and_output(
-    const MegaMoeParams& p, uint32_t tid, uint32_t slot, uint32_t gen, uint32_t bar_seq) {
+    const MegaMoeParams& p, uint32_t tid, uint32_t slot, uint64_t gen, uint32_t bar_seq) {
   const uint32_t H = p.H;
   const uint32_t E_local = p.E_local;
   const uint32_t E_glob = p.ep_size * E_local;
@@ -2000,7 +2013,7 @@ __device__ __forceinline__ void exec_2sm_finalize_and_output(
     }
   }
   if (blockIdx.x == 0u && tid == 0u) {
-    p.local_state[2] = gen;
+    *reinterpret_cast<uint64_t*>(p.local_state + 2) = gen;
   }
 }
 
@@ -2045,9 +2058,9 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
   const uint32_t num_clusters = gridDim.x >> 1;
 
   pdl_wait_primary();
-  const uint32_t gen = p.local_state[2] + 1u;
+  const uint64_t gen = *reinterpret_cast<const uint64_t*>(p.local_state + 2) + 1ull;
   uint32_t bar_seq = p.local_state[1];
-  const uint32_t slot = gen & 1u;
+  const uint32_t slot = static_cast<uint32_t>(gen & 1ull);
   const uint32_t ep = p.ep_size;
   const uint32_t E_local = p.E_local;
   const bool use_lpt = (E_local <= 128u);

@@ -47,7 +47,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <mutex>
 
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/error.h>
@@ -68,8 +67,6 @@ constexpr uint32_t kMaxSplitK = 56u;
 constexpr uint32_t kFp32ChunkTiles = 12u;
 constexpr uint32_t kMaxPartialsBytes = 32u * 1024u * 1024u;
 
-constexpr uint32_t kCounterSlots = 16u;
-constexpr uint32_t kMaxCounterMtiles = 16384u;
 constexpr uint32_t kCounterWordsPerMtile = 4u;  // [arr, ready, next_chunk, exit]
 constexpr uint64_t kCoopWaitCycles = 4000ull;   // ~2.0 us bounded non-blocking peer wait (zero deadlock)
 
@@ -114,14 +111,6 @@ constexpr float kLog2E = 1.44269504088896340736f;
 
 std::atomic<int> g_sm_count_cache[kMaxCachedDevices];
 std::atomic<uint64_t> g_smem_configured_mask[kMaxCachedDevices][2];
-struct CounterStreamTable {
-  std::atomic<uintptr_t> keys[kCounterSlots];
-  uint32_t next_slot;
-};
-
-std::atomic<uint32_t*> g_counter_pool[kMaxCachedDevices];
-CounterStreamTable g_counter_streams[kMaxCachedDevices];
-std::mutex g_counter_mutex;
 
 struct RouterGemmTopkParams {
   float* out_weights;
@@ -277,17 +266,17 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];"
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];"
                :: "r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_cluster(uint32_t bar_cluster_addr) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
+  asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];"
                :: "r"(bar_cluster_addr) : "memory");
 }
 
 __device__ __forceinline__ void mbar_expect_tx_cta(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;"
                :: "r"(to_shared(bar)), "r"(bytes) : "memory");
 }
 
@@ -301,7 +290,7 @@ __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t parity) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra WAIT_CTA_%=;\n\t"
       "}"
       :: "r"(to_shared(bar)), "r"(parity) : "memory");
@@ -3205,67 +3194,6 @@ inline uint32_t get_sm_count_cached(int dev_id) {
   return static_cast<uint32_t>(sm);
 }
 
-inline uint32_t* get_device_counters(int dev_id, cudaStream_t stream) {
-  TVM_FFI_ICHECK(dev_id >= 0 && dev_id < static_cast<int>(kMaxCachedDevices));
-  uint32_t* base = g_counter_pool[dev_id].load(std::memory_order_acquire);
-  if (base == nullptr) {
-    std::lock_guard<std::mutex> lock(g_counter_mutex);
-    base = g_counter_pool[dev_id].load(std::memory_order_relaxed);
-    if (base == nullptr) {
-      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-      TVM_FFI_CHECK_CUDA_ERROR(cudaThreadExchangeStreamCaptureMode(&mode));
-      void* raw = nullptr;
-      const size_t total_bytes =
-          size_t(kCounterSlots) * size_t(kMaxCounterMtiles) * size_t(kCounterWordsPerMtile) * sizeof(uint32_t);
-      cudaError_t err = cudaMalloc(&raw, total_bytes);
-      cudaStream_t init_stream = nullptr;
-      if (err == cudaSuccess) {
-        err = cudaStreamCreateWithFlags(&init_stream, cudaStreamNonBlocking);
-      }
-      if (err == cudaSuccess) {
-        err = cudaMemsetAsync(raw, 0, total_bytes, init_stream);
-      }
-      if (err == cudaSuccess) {
-        err = cudaStreamSynchronize(init_stream);
-      }
-      if (init_stream != nullptr) {
-        cudaStreamDestroy(init_stream);
-      }
-      cudaThreadExchangeStreamCaptureMode(&mode);
-      TVM_FFI_CHECK_CUDA_ERROR(err);
-      base = static_cast<uint32_t*>(raw);
-      for (uint32_t i = 0u; i < kCounterSlots; ++i) {
-        g_counter_streams[dev_id].keys[i].store(~uintptr_t(0), std::memory_order_relaxed);
-      }
-      g_counter_streams[dev_id].next_slot = 0u;
-      g_counter_pool[dev_id].store(base, std::memory_order_release);
-    }
-  }
-  const uintptr_t key = reinterpret_cast<uintptr_t>(stream);
-  auto& tbl = g_counter_streams[dev_id];
-  for (uint32_t i = 0u; i < kCounterSlots; ++i) {
-    if (tbl.keys[i].load(std::memory_order_relaxed) == key) {
-      return base + size_t(i) * kMaxCounterMtiles * kCounterWordsPerMtile;
-    }
-  }
-  uint32_t slot = 0u;
-  {
-    std::lock_guard<std::mutex> lock(g_counter_mutex);
-    slot = kCounterSlots;
-    for (uint32_t i = 0u; i < kCounterSlots; ++i) {
-      if (tbl.keys[i].load(std::memory_order_relaxed) == key) {
-        slot = i;
-        break;
-      }
-    }
-    if (slot == kCounterSlots) {
-      slot = tbl.next_slot++ & (kCounterSlots - 1u);
-      tbl.keys[slot].store(key, std::memory_order_relaxed);
-    }
-  }
-  return base + size_t(slot) * kMaxCounterMtiles * kCounterWordsPerMtile;
-}
-
 template <uint32_t kBit, typename KernelFn>
 inline void ensure_dynamic_smem(int dev_id, KernelFn kernel_fn, size_t smem_bytes) {
   static_assert(kBit < 128u);
@@ -3654,6 +3582,7 @@ void RunRouterGemmTopk(
     tvm::ffi::TensorView out_weights,
     tvm::ffi::TensorView out_ids,
     tvm::ffi::TensorView workspace,
+    tvm::ffi::TensorView counters,
     int32_t weight_mode,
     int32_t bias_mode,
     int32_t pad_elem_bytes,
@@ -3677,8 +3606,13 @@ void RunRouterGemmTopk(
   TVM_FFI_ICHECK_EQ(out_weights.device().device_id, dev_id);
   TVM_FFI_ICHECK_EQ(out_ids.device().device_type, kDLCUDA);
   TVM_FFI_ICHECK_EQ(out_ids.device().device_id, dev_id);
+  TVM_FFI_ICHECK_EQ(workspace.device().device_type, kDLCUDA);
+  TVM_FFI_ICHECK_EQ(workspace.device().device_id, dev_id);
+  TVM_FFI_ICHECK_EQ(counters.device().device_type, kDLCUDA);
+  TVM_FFI_ICHECK_EQ(counters.device().device_id, dev_id);
 
-  TVM_FFI_ICHECK(is_bf16(x) && is_fp32(out_weights) && is_i32(out_ids) && is_u8(workspace));
+  TVM_FFI_ICHECK(is_bf16(x) && is_fp32(out_weights) && is_i32(out_ids) && is_u8(workspace) && is_u8(counters));
+  TVM_FFI_ICHECK(workspace.IsContiguous() && counters.IsContiguous());
   if (weight_mode == 2) {
     TVM_FFI_ICHECK(is_fp32(w));
   } else {
@@ -3732,7 +3666,7 @@ void RunRouterGemmTopk(
   p.out_ids = static_cast<int32_t*>(out_ids.data_ptr());
   p.bias = (bias_mode != 0) ? bias.data_ptr() : nullptr;
   p.is_padding = (pad_elem_bytes != 0) ? static_cast<const uint8_t*>(is_padding.data_ptr()) : nullptr;
-  p.counters = get_device_counters(dev_id, stream);
+  p.counters = reinterpret_cast<uint32_t*>(counters.data_ptr());
   p.x_ptr = static_cast<const __nv_bfloat16*>(x.data_ptr());
   p.w_ptr = w.data_ptr();
   p.x_stride = x.stride(0);
@@ -3751,7 +3685,10 @@ void RunRouterGemmTopk(
       : div_ceil_u32(N, plan.tile_w);
   p.expected_arrivals = p.num_n_tiles * p.split_k;
 
-  TVM_FFI_ICHECK_LE(p.num_m_tiles, kMaxCounterMtiles);
+  const uint64_t need_counter_bytes =
+      uint64_t(p.num_m_tiles) * uint64_t(kCounterWordsPerMtile) * sizeof(uint32_t);
+  TVM_FFI_ICHECK_GE(static_cast<uint64_t>(counters.size(0)), need_counter_bytes);
+  TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(counters.data_ptr()) & 15u, 0u);
   const uint32_t total_ctas_needed = p.num_m_tiles * p.expected_arrivals;
   const uint32_t eff_cap = (plan.family == PlanFamily::kBf16_2CtaW) ? (cta_cap & ~1u) : cta_cap;
   const uint32_t target_chunks = max_u32(1u, min_u32(plan.tile_m, p.expected_arrivals));

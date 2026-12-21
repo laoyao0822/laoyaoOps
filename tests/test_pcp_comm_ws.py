@@ -727,6 +727,59 @@ def test_pcp_dsa_ws_edge_cases_strided_and_cuda_graph() -> None:
         assert torch.equal(mla_cg, mla_r), f"CG replay it={it}: mla_raw_pool mismatch"
         assert torch.equal(idx_cg, idx_r), f"CG replay it={it}: idx_raw_pool mismatch"
 
+    # 5. PDL-chained t_global == 0 persist-only test: preceding GPU kernel mutates index arrays
+    #    immediately before pcp_dsa_ws_scatter_persist (verifies pdl_wait() happens before index loads).
+    p_src_dyn = torch.zeros((n_p,), dtype=torch.int32, device=dev)
+    p_dst_m_dyn = torch.zeros((n_p,), dtype=torch.int32, device=dev)
+    p_dst_i_dyn = torch.zeros((n_p,), dtype=torch.int32, device=dev)
+    empty_gp = torch.empty((0, 736), dtype=torch.uint8, device=dev)
+    empty_i32 = torch.empty((0,), dtype=torch.int32, device=dev)
+    for it in range(10):
+        src_vals = torch.randperm(20, device=dev, generator=gen)[:n_p].to(torch.int32)
+        dst_m_vals = torch.randperm(20, device=dev, generator=gen)[:n_p].to(torch.int32)
+        dst_i_vals = torch.randperm(20, device=dev, generator=gen)[:n_p].to(torch.int32)
+        ws_pdl = torch.randint(0, 256, (20, page_stride), dtype=torch.uint8, device=dev, generator=gen)
+        mla_pdl = torch.randint(0, 256, (20, mla_pb), dtype=torch.uint8, device=dev, generator=gen)
+        idx_pdl = torch.randint(0, 256, (20, idx_pb), dtype=torch.uint8, device=dev, generator=gen)
+        mla_pdl_ref = mla_pdl.clone()
+        idx_pdl_ref = idx_pdl.clone()
+        # GPU-side producer writes index tensors immediately before persist-only launch (no host sync!)
+        torch.add(src_vals, 0, out=p_src_dyn)
+        torch.add(dst_m_vals, 0, out=p_dst_m_dyn)
+        torch.add(dst_i_vals, 0, out=p_dst_i_dyn)
+        pcp_dsa_ws_scatter_persist(
+            empty_gp,
+            ws_pdl,
+            empty_i32,
+            empty_i32,
+            page_size=page_size,
+            mla_row_bytes=mla_b,
+            idx_data_bytes=idx_d,
+            idx_scale_bytes=idx_s,
+            mla_raw_pool=mla_pdl,
+            idx_raw_pool=idx_pdl,
+            persist_src_ws=p_src_dyn,
+            persist_dst_phys=p_dst_m_dyn,
+            persist_dst_idx_phys=p_dst_i_dyn,
+        )
+        _ref_pcp_dsa_ws_scatter_persist(
+            empty_gp,
+            ws_pdl,
+            empty_i32,
+            empty_i32,
+            page_size=page_size,
+            mla_row_bytes=mla_b,
+            idx_data_bytes=idx_d,
+            idx_scale_bytes=idx_s,
+            mla_raw_pool=mla_pdl_ref,
+            idx_raw_pool=idx_pdl_ref,
+            persist_src_ws=src_vals,
+            persist_dst_phys=dst_m_vals,
+            persist_dst_idx_phys=dst_i_vals,
+        )
+        assert torch.equal(mla_pdl, mla_pdl_ref), f"PDL persist-only it={it}: mla_raw_pool mismatch"
+        assert torch.equal(idx_pdl, idx_pdl_ref), f"PDL persist-only it={it}: idx_raw_pool mismatch"
+
 
 # ===========================================================================
 # Track 6b Single-GPU Latency Benchmark (32K chunk vs 6 PyTorch Ops)
@@ -1076,6 +1129,22 @@ def _run_distributed_tests() -> None:
                 continue
             ref = _ref_dist_ag_tensor(s, world_size, d, group)
             _assert_bit_exact(o, ref, f"8-seg mix idx={i} dim={d} shape={tuple(s.shape)}")
+
+        # 2b. Regression: 2D gather_dim=1 with rows == 1 (previously crashed on dst_gap_packs check).
+        r1_srcs = [
+            torch.randn((1, 8), dtype=torch.bfloat16, device=dev),
+            torch.randn((1, 16), dtype=torch.bfloat16, device=dev),
+            torch.randn((1, 128), dtype=torch.float32, device=dev),
+            torch.randn((3, 16), dtype=torch.bfloat16, device=dev),
+        ]
+        r1_dims = [1, 1, 1, 1]
+        r1_specs = [((s.shape[0], world_size * s.shape[1]), s.dtype) for s in r1_srcs]
+        r1_outs, r1_ptrs = pool.next_views(r1_specs)
+        r1_got = lamport_all_gather_2d_batch(
+            r1_srcs, r1_outs, r1_ptrs, buf_2s, gather_dims=r1_dims, max_ctas=12
+        )
+        for i, (s, o, d) in enumerate(zip(r1_srcs, r1_got, r1_dims)):
+            _assert_bit_exact(o, _ref_dist_ag_tensor(s, world_size, d, group), f"rows=1 dim=1 seg={i}")
 
         # 3. Interleave freely with `lamport_all_gather` on BOTH num_stages=2 and num_stages=3!
         for num_stages, cbuf in ((2, buf_2s), (3, buf_3s)):

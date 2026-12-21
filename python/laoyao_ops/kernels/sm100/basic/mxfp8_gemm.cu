@@ -222,7 +222,7 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];"
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];"
                :: "r"(to_shared(bar)) : "memory");
 }
 
@@ -232,7 +232,7 @@ __device__ __forceinline__ void mbar_arrive_local_cluster(uint64_t* bar) {
 }
 
 __device__ __forceinline__ void mbar_arrive_cluster(uint32_t bar_cluster_addr) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
+  asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];"
                :: "r"(bar_cluster_addr) : "memory");
 }
 
@@ -789,6 +789,7 @@ __global__ __launch_bounds__(192, 1) void mxfp8_swapped_1cta_kernel(
         }
       }
     }
+    tc_fence_before();
     bar_sync_epilogue();
 
     if (wid == 0u) tmem_dealloc_1cta<Cfg::kTmemCols>(tmem_base);
@@ -1018,6 +1019,9 @@ __global__ __launch_bounds__(192, 1) void mxfp8_large_128n_kernel(
     const __grid_constant__ CUtensorMap tma_sfb,
     Mxfp8GemmParams p) {
 #if LAOYAO_MXFP8_SM100_ARCH
+  static_assert(
+      kCtaGroup == 1u,
+      "mxfp8_large_128n_kernel is 1-CTA only; 2-CTA uses mxfp8_large_2cta_kernel");
   using Cfg = Large128NCfg<kCtaGroup, kStages>;
   constexpr bool kIs2Cta = (kCtaGroup == 2u);
   constexpr uint32_t kAccStages = Cfg::kAccStages;
@@ -1565,10 +1569,12 @@ __device__ __forceinline__ void epilogue_drain_32col_tile(
         if (elect_one()) mbar_arrive_cluster(to0_bar);
       }
     }
-    if (te0_bar != 0u && s == kChunks - 1u) {
+    if (s == kChunks - 1u) {
       tc_fence_before();
-      __syncwarp();
-      if (elect_one()) mbar_arrive_cluster(te0_bar);
+      if (te0_bar != 0u) {
+        __syncwarp();
+        if (elect_one()) mbar_arrive_cluster(te0_bar);
+      }
     }
 
     if (vec_ok) {
@@ -1704,6 +1710,7 @@ __device__ __forceinline__ void epilogue_drain_64col_tile(
       }
     }
   }
+  tc_fence_before();
 }
 #endif  // LAOYAO_MXFP8_SM100_ARCH
 
@@ -2015,6 +2022,7 @@ __global__ __launch_bounds__(192, 1) void mxfp8_swapped_2cta_kernel(
         }
       }
     }
+    tc_fence_before();
   }
   cluster_sync();
   if (wid == 0u) tmem_dealloc_2cta<Cfg::kTmemCols>(*tmem_base_smem);
@@ -2155,7 +2163,13 @@ __global__ __launch_bounds__(224, 1) void mxfp8_2cta_64n_kernel(
         p_sf[lane] = v;
         fence_proxy_async_shared_cta();
         __syncwarp();
-        if (elect_one()) mbar_arrive_cluster(f0 + st * 8u);
+        if (elect_one()) {
+          if (rank == 0u) {
+            mbar_arrive_cta(&full_mbar[st]);
+          } else {
+            mbar_arrive_cluster(f0 + st * 8u);
+          }
+        }
         if (++st == kStages) {
           st = 0u;
           fp ^= 1u;
@@ -2736,7 +2750,13 @@ void mxfp8_large_2cta_kernel(
               fence_proxy_async_shared_cta();
             }
             __syncwarp();
-            if (elect_one()) mbar_arrive_cluster(f0 + st * 8u);
+            if (elect_one()) {
+              if (rank == 0u) {
+                mbar_arrive_cta(&full_mbar[st]);
+              } else {
+                mbar_arrive_cluster(f0 + st * 8u);
+              }
+            }
             if (++st == kStages) {
               st = 0u;
               fp ^= 1u;

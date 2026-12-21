@@ -840,6 +840,109 @@ def test_norm_attnres_cuda_graph() -> None:
     print("[PASS] Norm/AttnRes CUDA Graph capture & 2 mutated replays (zero cutlass)")
 
 
+def test_attn_residual_pdl_chain_and_tmem_stress() -> None:
+    """Test non-divisible T, CUDA-Graph PDL bank chains, and high-priority aux_stream TMEM SM contention."""
+    torch.manual_seed(1190)
+    dev = torch.device("cuda")
+    cw = torch.randn((7168,), dtype=torch.bfloat16, device=dev) * 0.25
+    ow = 0.8 + 0.4 * torch.rand((7168,), dtype=torch.bfloat16, device=dev)
+
+    # 1. Non-divisible T across Decode & Prefill
+    for t in (1, 3, 7, 13, 31, 63, 65, 127, 193, 257):
+        phase = ExecPhase.DECODE if t <= 31 else ExecPhase.PREFILL
+        for nvb in (0, 1, 4, 8):
+            p = torch.randn((t, 7168), dtype=torch.bfloat16, device=dev)
+            d = torch.randn((t, 7168), dtype=torch.bfloat16, device=dev)
+            b = torch.randn((t, 8, 7168), dtype=torch.bfloat16, device=dev)
+            p_ref, b_ref = p.clone(), b.clone()
+            got = attn_residual(p, b, cw, ow, nvb=nvb, delta=d, phase=phase)
+            ref = attn_residual_ref(p_ref, b_ref, cw, ow, nvb=nvb, delta=d)
+            _assert_close(got, ref, atol=2.5e-2, rtol=2.5e-2, label=f"attn_res non-div T={t} nvb={nvb}")
+
+    # 2. CUDA-Graph PDL chain: kda_fused_decode / kda_recoverssm_verify -> attn_residual MODE 1 (writing bank[:, 0, :])
+    t_ar, h_ar = 16, 56  # 56 * 128 == 7168
+    d_proj, dim3 = h_ar * 128, 3 * h_ar * 128
+    qkv_d = torch.randn((t_ar, dim3), dtype=torch.bfloat16, device=dev) * 0.4
+    rg_d = torch.randn((t_ar, d_proj), dtype=torch.bfloat16, device=dev) * 0.3
+    og_d = torch.randn((t_ar, h_ar, 128), dtype=torch.bfloat16, device=dev) * 0.4
+    rb_d = torch.randn((t_ar, h_ar), dtype=torch.bfloat16, device=dev) * 0.5
+    wc_d = torch.randn((dim3, 4), dtype=torch.float32, device=dev) * 0.25
+    al_d = torch.randn((h_ar,), dtype=torch.float32, device=dev) * 0.4 - 1.0
+    db_d = torch.randn((h_ar, 128), dtype=torch.float32, device=dev) * 0.2
+    nw_d = torch.ones((128,), dtype=torch.float32, device=dev)
+    oidx_d = torch.arange(1, t_ar + 1, dtype=torch.int32, device=dev)
+    pref0 = torch.randn((t_ar, 7168), dtype=torch.bfloat16, device=dev)
+    delt_ar = torch.randn((t_ar, 7168), dtype=torch.bfloat16, device=dev)
+    bank0 = torch.full((t_ar, 8, 7168), 5.0, dtype=torch.bfloat16, device=dev)
+    cs_d0 = torch.randn((t_ar + 4, 4, dim3), dtype=torch.bfloat16, device=dev) * 0.3
+    ss_d0 = torch.randn((t_ar + 4, h_ar, 128, 128), dtype=torch.float32, device=dev) * 0.1
+
+    bank_s = bank0.clone()
+    ops.kda_fused_decode(
+        qkv_d, rb_d, og_d, wc_d, al_d, db_d, nw_d, cs_d0.clone(), ss_d0.clone(), oidx_d,
+        raw_g=rg_d, out=bank_s[:, 0, :].view(t_ar, h_ar, 128),
+    )
+    torch.cuda.synchronize()
+    out_ar_sync = attn_residual(pref0.clone(), bank_s, cw, ow, nvb=4, delta=delt_ar, phase=ExecPhase.DECODE)
+    torch.cuda.synchronize()
+
+    s = torch.cuda.Stream(device=dev)
+    cs_dw, ss_dw, bank_w, pref_w = cs_d0.clone(), ss_d0.clone(), bank0.clone(), pref0.clone()
+    out_ar_w = torch.empty_like(pref_w)
+    with torch.cuda.stream(s):
+        ops.kda_fused_decode(
+            qkv_d, rb_d, og_d, wc_d, al_d, db_d, nw_d, cs_dw, ss_dw, oidx_d,
+            raw_g=rg_d, out=bank_w[:, 0, :].view(t_ar, h_ar, 128),
+        )
+        attn_residual(pref_w, bank_w, cw, ow, nvb=4, delta=delt_ar, phase=ExecPhase.DECODE, out=out_ar_w)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        ops.kda_fused_decode(
+            qkv_d, rb_d, og_d, wc_d, al_d, db_d, nw_d, cs_dw, ss_dw, oidx_d,
+            raw_g=rg_d, out=bank_w[:, 0, :].view(t_ar, h_ar, 128),
+        )
+        attn_residual(pref_w, bank_w, cw, ow, nvb=4, delta=delt_ar, phase=ExecPhase.DECODE, out=out_ar_w)
+    for _ in range(25):
+        cs_dw.copy_(cs_d0)
+        ss_dw.copy_(ss_d0)
+        bank_w.copy_(bank0)
+        pref_w.copy_(pref0)
+        torch.cuda.synchronize()
+        g.replay()
+        torch.cuda.synchronize()
+        _assert_close(out_ar_w, out_ar_sync, atol=1e-3, rtol=1e-3, label="PDL chain FusedDecode->AttnRes(MODE1)")
+
+    # 3. High-priority aux_stream (priority=-1) concurrent TMEM SM-contention stress test
+    #    Covers RELEASE_TMEM=False prefill shapes (nvb in {1, 2, 4, 8}, T=512) concurrent with high-priority TMEM kernels!
+    lo_stream = torch.cuda.Stream(device=dev, priority=0)
+    hi_stream = torch.cuda.Stream(device=dev, priority=-1)
+    p_hi0 = torch.randn((192, 7168), dtype=torch.bfloat16, device=dev)
+    d_hi = torch.randn((192, 7168), dtype=torch.bfloat16, device=dev)
+    b_hi = torch.randn((192, 8, 7168), dtype=torch.bfloat16, device=dev)
+    ref_hi = attn_residual_ref(p_hi0.clone(), b_hi.clone(), cw, ow, nvb=4, delta=d_hi)
+    for nvb in (1, 2, 4, 8):
+        p_lo0 = torch.randn((512, 7168), dtype=torch.bfloat16, device=dev)
+        d_lo = torch.randn((512, 7168), dtype=torch.bfloat16, device=dev)
+        b_lo = torch.randn((512, 8, 7168), dtype=torch.bfloat16, device=dev)
+        ref_lo = attn_residual_ref(p_lo0.clone(), b_lo.clone(), cw, ow, nvb=nvb, delta=d_lo)
+        out_lo = torch.empty_like(p_lo0)
+        out_hi = torch.empty_like(p_hi0)
+        for _ in range(10):
+            p_lo = p_lo0.clone()
+            p_hi = p_hi0.clone()
+            torch.cuda.synchronize()
+            with torch.cuda.stream(lo_stream):
+                attn_residual(p_lo, b_lo, cw, ow, nvb=nvb, delta=d_lo, phase=ExecPhase.PREFILL, out=out_lo)
+            with torch.cuda.stream(hi_stream):
+                attn_residual(p_hi, b_hi, cw, ow, nvb=4, delta=d_hi, phase=ExecPhase.PREFILL, out=out_hi)
+            torch.cuda.synchronize()
+        _assert_close(out_lo, ref_lo, atol=2.5e-2, rtol=2.5e-2, label=f"TMEM stress lo nvb={nvb}")
+        _assert_close(out_hi, ref_hi, atol=2.5e-2, rtol=2.5e-2, label=f"TMEM stress hi nvb={nvb}")
+
+    print("[PASS] test_attn_residual_pdl_chain_and_tmem_stress")
+
+
 def main() -> int:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required")
@@ -853,6 +956,7 @@ def main() -> int:
     test_fused_q_kv_rmsnorm()
     test_fused_mtp_input()
     test_norm_attnres_cuda_graph()
+    test_attn_residual_pdl_chain_and_tmem_stress()
     print("ALL NORM & ATTNRES TESTS PASSED!")
     return 0
 

@@ -962,6 +962,93 @@ def test_chunk_prefill_fused_fb_proj_cuda_graph() -> None:
     print("[PASS] test_chunk_prefill_fused_fb_proj_cuda_graph")
 
 
+def test_recoverssm_verify_persistent_variant1a_and_growing_smem() -> None:
+    """Verify persistent Variant 1A kIndexed=True BF16 output (int32/int64) and growing conv_state_len CUDA Graph safety."""
+    torch.manual_seed(1080)
+    dev = torch.device("cuda")
+    h = 12
+    d_proj = h * 128
+    dim3 = 3 * d_proj
+
+    # 1. Persistent Variant 1A kIndexed=True (B*H=1536 > gridDim.x) with int32 & int64 token_indx and Deferred mode
+    b_size, q_val = 128, 4
+    t_tot = b_size * q_val
+    w_conv = torch.randn((dim3, 4), dtype=torch.float32, device=dev) * 0.25
+    a_log = torch.randn((h,), dtype=torch.float32, device=dev) * 0.4 - 1.0
+    dt_bias = torch.randn((h, 128), dtype=torch.float32, device=dev) * 0.2
+    nw = torch.randn((128,), dtype=torch.float32, device=dev) * 0.2 + 1.0
+    sidx = torch.arange(1, b_size + 1, dtype=torch.int32, device=dev)
+    ridx = torch.arange(b_size, dtype=torch.int32, device=dev)
+
+    for idx_dtype, deferred in ((torch.int32, False), (torch.int64, True)):
+        perm = torch.randperm(t_tot, dtype=idx_dtype, device=dev)
+        qkv = torch.randn((t_tot, dim3), dtype=torch.bfloat16, device=dev) * 0.35
+        rg = torch.randn((t_tot, d_proj), dtype=torch.bfloat16, device=dev) * 0.35
+        rb = torch.randn((t_tot, h), dtype=torch.bfloat16, device=dev)
+        og = torch.randn((t_tot, h, 128), dtype=torch.bfloat16, device=dev) * 0.35
+        cs0 = _make_conv_state(b_size + 2, 3 + 2 * q_val, dim3, torch.bfloat16, "SD", dev)
+        ss0 = _make_ssm_state(b_size + 2, h, torch.bfloat16, dev)
+        corr0 = torch.randn((b_size, h, q_val, 128), dtype=torch.float32, device=dev) * 0.1
+        kg0 = torch.randn((b_size, h, q_val, 256), dtype=torch.bfloat16, device=dev) * 0.2
+        pend = torch.randint(0, q_val + 1, (b_size,), dtype=torch.int32, device=dev) if deferred else None
+
+        qkv_g = qkv.index_select(0, perm.long())
+        rg_g = rg.index_select(0, perm.long())
+        rb_g = rb.index_select(0, perm.long())
+        og_g = og.index_select(0, perm.long())
+        cs_r, ss_r, corr_r, kg_r = cs0.clone(), ss0.clone(), corr0.clone(), kg0.clone()
+        out_g = ops.kda_recoverssm_verify(
+            qkv_g, rb_g, w_conv, a_log, dt_bias, cs_r, ss_r, sidx, ridx, corr_r, kg_r,
+            raw_g=rg_g, o_gate=og_g, norm_weight=nw, pending_accepted=pend, conv_layout="SD",
+        )
+        ref = torch.empty_like(out_g)
+        ref.index_copy_(0, perm.long(), out_g)
+
+        cs_i, ss_i, corr_i, kg_i = cs0.clone(), ss0.clone(), corr0.clone(), kg0.clone()
+        out_i = ops.kda_recoverssm_verify(
+            qkv, rb, w_conv, a_log, dt_bias, cs_i, ss_i, sidx, ridx, corr_i, kg_i,
+            raw_g=rg, o_gate=og, norm_weight=nw, pending_accepted=pend,
+            token_indx=perm, conv_layout="SD",
+        )
+        assert _max_abs(out_i, ref) < 2e-2, f"Variant 1A persistent {idx_dtype}/def={deferred} max_abs={_max_abs(out_i, ref)}"
+        assert torch.equal(cs_i[1:], cs_r[1:]), f"Variant 1A persistent {idx_dtype}/def={deferred} cs mismatch"
+        assert torch.equal(corr_i, corr_r), f"Variant 1A persistent {idx_dtype}/def={deferred} corr mismatch"
+        _assert_slot0_nan_untouched(cs_i, f"Variant 1A persistent {idx_dtype}/def={deferred}")
+
+    # 2. Growing conv_state_len across eager + CUDA Graph capture (verifies one-time optin SMEM attr)
+    s = torch.cuda.Stream(device=dev)
+    for s_dtype in (torch.bfloat16, torch.float32):
+        bg, qg = 32, 4
+        tg = bg * qg
+        qkv = torch.randn((tg, dim3), dtype=torch.bfloat16, device=dev) * 0.3
+        rg = torch.randn((tg, d_proj), dtype=torch.bfloat16, device=dev) * 0.3
+        rb = torch.randn((tg, h), dtype=torch.bfloat16, device=dev)
+        si = torch.arange(1, bg + 1, dtype=torch.int32, device=dev)
+        ri = torch.arange(bg, dtype=torch.int32, device=dev)
+        corr = torch.zeros((bg, h, qg, 128), dtype=torch.float32, device=dev)
+        kg = torch.zeros((bg, h, qg, 256), dtype=torch.bfloat16, device=dev)
+        ss = _make_ssm_state(bg + 2, h, s_dtype, dev)
+
+        # Warm up with small conv_state_len=6, then immediately capture CUDA Graph with larger conv_state_len=12!
+        cs_small = _make_conv_state(bg + 2, 6, dim3, torch.bfloat16, "DS", dev)
+        ops.kda_recoverssm_verify(qkv, rb, w_conv, a_log, dt_bias, cs_small, ss, si, ri, corr, kg, raw_g=rg, conv_layout="DS")
+        torch.cuda.synchronize()
+
+        cs_large = _make_conv_state(bg + 2, 12, dim3, torch.bfloat16, "DS", dev)
+        out_large = torch.empty((tg, h, 128), dtype=torch.bfloat16, device=dev)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            ops.kda_recoverssm_verify(
+                qkv, rb, w_conv, a_log, dt_bias, cs_large, ss, si, ri, corr, kg,
+                raw_g=rg, conv_layout="DS", out=out_large,
+            )
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_large).all()
+
+    print("[PASS] test_recoverssm_verify_persistent_variant1a_and_growing_smem")
+
+
 def main() -> None:
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported at runtime"
     test_conv1d_prefill_checkpoint_boundaries()
@@ -972,6 +1059,7 @@ def main() -> None:
     test_recoverssm_verify_token_indx_cuda_graph_and_fail_fast()
     test_chunk_prefill_fused_fb_proj_parity()
     test_chunk_prefill_fused_fb_proj_cuda_graph()
+    test_recoverssm_verify_persistent_variant1a_and_growing_smem()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
     print("ALL KDA PARITY TESTS PASSED!")
 

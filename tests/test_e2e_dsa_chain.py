@@ -44,6 +44,7 @@ from laoyao_ops import (
 )
 from laoyao_ops.kernels.ref import (
     dense_mla_fwd_ref,
+    dsa_fused_prologue_ref,
     mla_value_gate_ref,
     sparse_mla_fwd_ref,
 )
@@ -64,6 +65,17 @@ def _cos_sim(a: torch.Tensor, b: torch.Tensor) -> float:
     if af.norm().item() == 0.0 and bf.norm().item() == 0.0:
         return 1.0
     return torch.nn.functional.cosine_similarity(af, bf, dim=0).item()
+
+
+def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
+    af, bf = a.float(), b.float()
+    return (af - bf).norm().item() / max(bf.norm().item(), 1e-12)
+
+
+def _max_abs(a: torch.Tensor, b: torch.Tensor) -> float:
+    if a.numel() == 0:
+        return 0.0
+    return (a.float() - b.float()).abs().max().item()
 
 
 def _alloc_mla_cache(num_blocks: int, fmt: KVCacheFormat, dev: torch.device) -> torch.Tensor:
@@ -168,6 +180,26 @@ def test_e2e_dsa_prefill_chain() -> None:
             assert out_q_c.shape == (t_total, _Q_LORA_DIM)
             assert out_kv_c.shape == (t_total, _KV_DIM)
             assert (topk_init == -1).all()
+            ref_q_c, ref_kv_c = dsa_fused_prologue_ref(
+                q_c,
+                kv_c,
+                k_pe,
+                idx_k,
+                q_norm_w,
+                kv_norm_w,
+                k_norm_w,
+                k_norm_b,
+                1e-6,
+                mla_kv_format=mla_fmt,
+                index_kv_format=idx_fmt,
+                mla_k_scale=k_scale if mla_fmt == KVCacheFormat.FP8_E4M3 else None,
+            )
+            assert _rel_l2(out_q_c, ref_q_c) < 2e-3 and _max_abs(out_q_c, ref_q_c) < 2e-2, (
+                f"{mla_fmt}/{idx_fmt}: prologue out_q_c mismatch"
+            )
+            assert _rel_l2(out_kv_c, ref_kv_c) < 2e-3 and _max_abs(out_kv_c, ref_kv_c) < 2e-2, (
+                f"{mla_fmt}/{idx_fmt}: prologue out_kv_c mismatch"
+            )
 
             if idx_fmt == KVCacheFormat.MXFP4:
                 q_quant, q_sc, w_fold = dsa_indexer_q_quant_fold(
@@ -247,12 +279,22 @@ def test_e2e_dsa_prefill_chain() -> None:
                 sm_scale=_SM_SCALE,
             )
             cos_mla = _cos_sim(latent_out, latent_ref)
-            assert cos_mla > 0.999, f"{mla_fmt}/{idx_fmt}: sparse_mla_fwd cos={cos_mla}"
+            rel_mla = _rel_l2(latent_out, latent_ref)
+            abs_mla = _max_abs(latent_out, latent_ref)
+            rel_tol_mla = 3.5e-2 if mla_fmt == KVCacheFormat.FP8_E4M3 else 1.5e-2
+            abs_tol_mla = 1.0e-1 if mla_fmt == KVCacheFormat.FP8_E4M3 else 2.5e-2
+            assert cos_mla > 0.999 and rel_mla < rel_tol_mla and abs_mla < abs_tol_mla, (
+                f"{mla_fmt}/{idx_fmt}: sparse_mla_fwd cos={cos_mla:.6f} rel_l2={rel_mla:.5f} max_abs={abs_mla:.5f}"
+            )
 
             final_out = mla_value_gate(latent_out, w_uv, gate)
             final_ref = mla_value_gate_ref(latent_out, w_uv, gate)
             cos_val = _cos_sim(final_out, final_ref)
-            assert cos_val > 0.9995, f"{mla_fmt}/{idx_fmt}: mla_value_gate cos={cos_val}"
+            rel_val = _rel_l2(final_out, final_ref)
+            abs_val = _max_abs(final_out, final_ref)
+            assert cos_val > 0.9995 and rel_val < 1e-2 and abs_val < 5e-2, (
+                f"{mla_fmt}/{idx_fmt}: mla_value_gate cos={cos_val:.6f} rel_l2={rel_val:.5f} max_abs={abs_val:.5f}"
+            )
 
 
 def test_e2e_dsa_decode_and_verify_chain_cuda_graph() -> None:
@@ -485,9 +527,13 @@ def test_e2e_dsa_decode_and_verify_chain_cuda_graph() -> None:
             sm_scale=_SM_SCALE,
         )
         final_ref = mla_value_gate_ref(latent_ref, w_uv, gate)
-        assert _cos_sim(graph_out, final_ref) > 0.999, (
+        rel_cg_ref = _rel_l2(graph_out, final_ref)
+        abs_cg_ref = _max_abs(graph_out, final_ref)
+        rel_cg_tol = 4e-2 if mla_fmt == KVCacheFormat.FP8_E4M3 else 2e-2
+        abs_cg_tol = 6e-2 if mla_fmt == KVCacheFormat.FP8_E4M3 else 3e-2
+        assert _cos_sim(graph_out, final_ref) > 0.999 and rel_cg_ref < rel_cg_tol and abs_cg_ref < abs_cg_tol, (
             f"CUDA Graph vs ref mismatch for B={batch_size} Q={q_len} {mla_fmt}/{idx_fmt}: "
-            f"cos={_cos_sim(graph_out, final_ref)}"
+            f"cos={_cos_sim(graph_out, final_ref):.6f} rel_l2={rel_cg_ref:.5f} max_abs={abs_cg_ref:.5f}"
         )
 
 
@@ -558,6 +604,8 @@ def test_e2e_short_context_dense_mla_and_merge() -> None:
             return_lse=True,
         )
         assert _cos_sim(full_out, ref_out) > 0.999
+        assert _rel_l2(full_out, ref_out) < (3.5e-2 if fmt == KVCacheFormat.FP8_E4M3 else 1e-2)
+        assert _max_abs(full_out, ref_out) < (4e-2 if fmt == KVCacheFormat.FP8_E4M3 else 2e-2)
 
         # Split at 1 block (64 tokens) -> merge prefix + suffix.
         pre_lens = torch.full((batch_size,), _BLOCK_SIZE, dtype=torch.int32, device=dev)
@@ -593,12 +641,15 @@ def test_e2e_short_context_dense_mla_and_merge() -> None:
             suf_lse.reshape(-1, _H_MLA),
             return_lse=True,
         )
-        assert _cos_sim(merged_out, full_out.reshape(-1, _H_MLA, _KV_DIM)) > 0.9998
+        full_flat = full_out.reshape(-1, _H_MLA, _KV_DIM)
+        assert _cos_sim(merged_out, full_flat) > 0.9998
+        assert _rel_l2(merged_out, full_flat) < 1e-2 and _max_abs(merged_out, full_flat) < 2e-2
         assert torch.allclose(merged_lse, full_lse.reshape(-1, _H_MLA), atol=2e-2, rtol=1e-2)
 
         val_out = mla_value_gate(merged_out, w_uv, None)
         val_ref = mla_value_gate_ref(merged_out, w_uv, None)
         assert _cos_sim(val_out, val_ref) > 0.9998
+        assert _rel_l2(val_out, val_ref) < 1e-2 and _max_abs(val_out, val_ref) < 2e-2
 
 
 def test_e2e_zero_cutlass_runtime_import() -> None:

@@ -288,11 +288,21 @@ def test_dsa_fused_prologue_all_6_formats() -> None:
                 kv_g, pe_g = _dequant_mla_entry(mla_got[b_idx, t_off], mla_fmt, kv_dim, rope_dim, k_scale_val)
                 kv_r, pe_r = _dequant_mla_entry(mla_ref[b_idx, t_off], mla_fmt, kv_dim, rope_dim, k_scale_val)
                 assert _cos_sim(kv_g, kv_r) > 0.9999, f"{label} tok={tok} MLA kv cos={_cos_sim(kv_g, kv_r)}"
+                mla_rel_tol = 2e-3 if mla_fmt == KVCacheFormat.BF16 else 2.5e-2
+                mla_abs_tol = 2e-2 if mla_fmt == KVCacheFormat.BF16 else 2.5e-1
+                assert _rel_l2(kv_g, kv_r) < mla_rel_tol and _max_abs(kv_g, kv_r) < mla_abs_tol, (
+                    f"{label} tok={tok} MLA kv rel_l2={_rel_l2(kv_g, kv_r):.5f} max_abs={_max_abs(kv_g, kv_r):.5f}"
+                )
                 assert torch.equal(pe_g, pe_r), f"{label} tok={tok} MLA k_pe mismatch"
 
                 ik_g = _dequant_index_slot(idx_got, s, index_dim, idx_fmt, mx_scale)
                 ik_r = _dequant_index_slot(idx_ref, s, index_dim, idx_fmt, mx_scale)
+                idx_rel_tol = 6e-2 if idx_fmt == KVCacheFormat.MXFP4 else 2.5e-2
+                idx_abs_tol = 6e-1 if idx_fmt == KVCacheFormat.MXFP4 else 2.5e-1
                 assert _cos_sim(ik_g, ik_r) > 0.999, f"{label} tok={tok} index_k cos={_cos_sim(ik_g, ik_r)}"
+                assert _rel_l2(ik_g, ik_r) < idx_rel_tol and _max_abs(ik_g, ik_r) < idx_abs_tol, (
+                    f"{label} tok={tok} index_k rel_l2={_rel_l2(ik_g, ik_r):.5f} max_abs={_max_abs(ik_g, ik_r):.5f}"
+                )
 
             # Exact byte check on all-zero token 0 (slot 0) to verify floor exponents!
             assert torch.equal(mla_got[0, 0], mla_ref[0, 0]), f"{label}: zero-token MLA floor bytes mismatch"
@@ -337,7 +347,12 @@ def test_dsa_fused_prologue_all_6_formats() -> None:
         mla_kv_format=KVCacheFormat.BF16,
         index_kv_format=KVCacheFormat.MXFP4,
     )
-    assert _rel_l2(mla_bf16_got[1], mla_bf16_ref[1]) < 2e-3
+    assert _rel_l2(mla_bf16_got, mla_bf16_ref) < 2e-3 and _max_abs(mla_bf16_got, mla_bf16_ref) < 2e-2
+    assert torch.equal(mla_bf16_got[0], mla_bf16_ref[0]) and torch.equal(mla_bf16_got[2:], mla_bf16_ref[2:])
+    for s in slots_i32.tolist():
+        ig = _dequant_index_slot(idx_spread_got, s, index_dim, KVCacheFormat.MXFP4, True)
+        ir = _dequant_index_slot(idx_spread_ref, s, index_dim, KVCacheFormat.MXFP4, True)
+        assert _rel_l2(ig, ir) < 6e-2 and _max_abs(ig, ir) < 6e-1
 
     # Optional None caches (profile run) + FP8 unit scale + index_mx_scale=False
     oq_prof, okv_prof = dsa_fused_prologue(
@@ -346,7 +361,15 @@ def test_dsa_fused_prologue_all_6_formats() -> None:
         mla_kv_format=KVCacheFormat.FP8_E4M3, index_kv_format=KVCacheFormat.FP8_E4M3,
         mla_k_scale=None, index_mx_scale=False,
     )
+    oq_prof_ref, okv_prof_ref = dsa_fused_prologue_ref(
+        q_c, kv_c, k_pe, index_k, q_w, kv_w, k_w_bf16, k_b_fp32, 1e-6,
+        mla_cache=None, mla_slot_mapping=None, index_cache=None, index_slot_mapping=None,
+        mla_kv_format=KVCacheFormat.FP8_E4M3, index_kv_format=KVCacheFormat.FP8_E4M3,
+        mla_k_scale=None, index_mx_scale=False,
+    )
     assert oq_prof.shape == (t_tokens, q_dim) and okv_prof.shape == (t_tokens, kv_dim)
+    assert _rel_l2(oq_prof, oq_prof_ref) < 2e-3 and _max_abs(oq_prof, oq_prof_ref) < 2e-2
+    assert _rel_l2(okv_prof, okv_prof_ref) < 2e-3 and _max_abs(okv_prof, okv_prof_ref) < 2e-2
 
 
 def test_dsa_fused_prologue_dynamic_shapes_and_t0() -> None:
@@ -420,11 +443,17 @@ def test_dsa_fused_prologue_dynamic_shapes_and_t0() -> None:
                 b_idx, t_off = tok // bs, tok % bs
                 kv_g, pe_g = _dequant_mla_entry(mla_g[b_idx, t_off], mla_fmt, kvd, rd, 1.0)
                 kv_r, pe_r = _dequant_mla_entry(mla_r[b_idx, t_off], mla_fmt, kvd, rd, 1.0)
+                mla_rel_tol = 3e-3 if mla_fmt == KVCacheFormat.BF16 else 3.5e-2
+                mla_abs_tol = 3e-2 if mla_fmt == KVCacheFormat.BF16 else 3.5e-1
                 assert _cos_sim(kv_g, kv_r) > 0.999
+                assert _rel_l2(kv_g, kv_r) < mla_rel_tol and _max_abs(kv_g, kv_r) < mla_abs_tol
                 assert torch.equal(pe_g, pe_r)
                 ik_g = _dequant_index_slot(idx_g, tok, idxd, idx_fmt, mx_sc)
                 ik_r = _dequant_index_slot(idx_r, tok, idxd, idx_fmt, mx_sc)
+                idx_rel_tol = 7e-2 if idx_fmt == KVCacheFormat.MXFP4 else 3.5e-2
+                idx_abs_tol = 7e-1 if idx_fmt == KVCacheFormat.MXFP4 else 3.5e-1
                 assert _cos_sim(ik_g, ik_r) > 0.998
+                assert _rel_l2(ik_g, ik_r) < idx_rel_tol and _max_abs(ik_g, ik_r) < idx_abs_tol
 
 
 # ---------------------------------------------------------------------------
@@ -480,7 +509,10 @@ def test_dsa_indexer_k_quant_insert() -> None:
                 continue
             g_dq = _dequant_index_slot(cache_g, s, head_dim, idx_fmt, mx_sc)
             r_dq = _dequant_index_slot(cache_r, s, head_dim, idx_fmt, mx_sc)
+            rel_tol = 7e-2 if idx_fmt == KVCacheFormat.MXFP4 else 3.5e-2
+            abs_tol = 7e-1 if idx_fmt == KVCacheFormat.MXFP4 else 3.5e-1
             assert _cos_sim(g_dq, r_dq) > 0.998
+            assert _rel_l2(g_dq, r_dq) < rel_tol and _max_abs(g_dq, r_dq) < abs_tol
 
         # Exact floor check on zero token at slot 0
         blk_g = torch.as_strided(cache_g[0], (bs * entry_b,), (1,))
@@ -521,10 +553,12 @@ def test_dsa_indexer_k_quant_insert() -> None:
             for s in slots_big.tolist():
                 if s < 0:
                     continue
-                assert _cos_sim(
-                    _dequant_index_slot(cg, s, hd, idx_fmt, True),
-                    _dequant_index_slot(cr, s, hd, idx_fmt, True),
-                ) > 0.998
+                g_dq = _dequant_index_slot(cg, s, hd, idx_fmt, True)
+                r_dq = _dequant_index_slot(cr, s, hd, idx_fmt, True)
+                rel_tol = 7e-2 if idx_fmt == KVCacheFormat.MXFP4 else 3.5e-2
+                abs_tol = 7e-1 if idx_fmt == KVCacheFormat.MXFP4 else 3.5e-1
+                assert _cos_sim(g_dq, r_dq) > 0.998
+                assert _rel_l2(g_dq, r_dq) < rel_tol and _max_abs(g_dq, r_dq) < abs_tol
 
     # T == 0 no-op + topk_indices_buffer=None
     _, c0 = _make_strided_cache(2, 64, 68, 4352, 0xEE, dev)
@@ -834,13 +868,33 @@ def test_cuda_graph_capture_replay_all_4_ops() -> None:
         g.replay()
         torch.cuda.synchronize()
 
-        # Verify against reference
+        # Verify against reference (including mla_cache and idx_cache_2 from CG replay!)
+        mla_ref_cg = torch.zeros_like(mla_cache)
+        idx_ref_cg = torch.zeros_like(idx_cache)
         ref_q, ref_kv = dsa_fused_prologue_ref(
             q_c, kv_c, k_pe, idx_k, q_w, kv_w, k_w, k_b, 1e-6,
+            mla_cache=mla_ref_cg, mla_slot_mapping=slots,
+            index_cache=idx_ref_cg, index_slot_mapping=slots,
             mla_kv_format=KVCacheFormat.FP8_E4M3, index_kv_format=KVCacheFormat.MXFP4,
+            mla_k_scale=mla_scale,
         )
-        assert _rel_l2(out_q, ref_q) < 2e-3 and _rel_l2(out_kv, ref_kv) < 2e-3
+        assert _rel_l2(out_q, ref_q) < 2e-3 and _max_abs(out_q, ref_q) < 2e-2
+        assert _rel_l2(out_kv, ref_kv) < 2e-3 and _max_abs(out_kv, ref_kv) < 2e-2
         assert (topk_buf == -1).all()
+
+        idx_cache_2_ref = torch.zeros_like(idx_cache_2)
+        dsa_indexer_k_quant_insert_ref(
+            idx_k, k_w, k_b, 1e-6, idx_cache_2_ref, slots, kv_format=KVCacheFormat.FP8_E4M3, mx_scale=True,
+        )
+        for s in slots.tolist():
+            b_idx, t_off = s // 64, s % 64
+            kv_g, pe_g = _dequant_mla_entry(mla_cache[b_idx, t_off], KVCacheFormat.FP8_E4M3, kv_dim, rope_dim, 0.5)
+            kv_r, pe_r = _dequant_mla_entry(mla_ref_cg[b_idx, t_off], KVCacheFormat.FP8_E4M3, kv_dim, rope_dim, 0.5)
+            assert _rel_l2(kv_g, kv_r) < 3.5e-2 and _max_abs(kv_g, kv_r) < 3.5e-1
+            assert torch.equal(pe_g, pe_r)
+            ik2_g = _dequant_index_slot(idx_cache_2, s, D, KVCacheFormat.FP8_E4M3, True)
+            ik2_r = _dequant_index_slot(idx_cache_2_ref, s, D, KVCacheFormat.FP8_E4M3, True)
+            assert _rel_l2(ik2_g, ik2_r) < 3.5e-2 and _max_abs(ik2_g, ik2_r) < 3.5e-1
 
         rk, rs = dsa_indexer_k_gather_ref(idx_cache, bt, cu, t2s, kv_format=KVCacheFormat.MXFP4)
         assert torch.equal(gather_k, rk) and torch.equal(gather_s, rs)

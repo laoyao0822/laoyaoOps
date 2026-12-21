@@ -31,6 +31,7 @@ from laoyao_ops.kernels.ref import (
     merge_attn_states_ref,
     pack_fp8_ds_mla_kv_ref,
     sparse_mla_fwd_fp8_ds_ref,
+    sparse_mla_fwd_ref,
 )
 
 
@@ -630,6 +631,134 @@ def test_dense_mla_plus_merge_cross_consistency() -> None:
     print("[PASS] test_dense_mla_plus_merge_cross_consistency")
 
 
+def test_dense_and_ds_mla_varlen_all_neg1_and_aux_contention() -> None:
+    """Extreme mixed varlen, prime/non-div shapes, all-(-1) dense chunks (Bug 1), and aux_stream contention."""
+    torch.manual_seed(2114)
+    dev = torch.device("cuda")
+    block_size = 64
+    varlen = [0, 1, 3, 17, 63, 64, 65, 127, 255, 256, 257, 1023, 2049]
+    b_v = len(varlen)
+    max_blks = (max(varlen) + block_size - 1) // block_size
+    num_blks = 1 + sum((s + block_size - 1) // block_size for s in varlen) + 4
+    bt_v = torch.full((b_v, max_blks), -1, dtype=torch.int32, device=dev)
+    cur = 1
+    for bi, s in enumerate(varlen):
+        nb = (s + block_size - 1) // block_size
+        for lb in range(nb):
+            bt_v[bi, lb] = cur
+            cur += 1
+    sl_v = torch.tensor(varlen, dtype=torch.int32, device=dev)
+
+    # 1. Extreme mixed varlen + prime H/Q across all 3 dense_mla kernels
+    for fmt, q_dt, q_len, h, causal in (
+        (KVCacheFormat.FP8_E4M3, torch.float8_e4m3fn, 3, 13, True),
+        (KVCacheFormat.FP8_E4M3, torch.bfloat16, 5, 37, False),
+        (KVCacheFormat.BF16, torch.bfloat16, 3, 13, True),
+        (KVCacheFormat.FP8_E4M3, torch.bfloat16, 1, 96, False),
+    ):
+        kv = _make_dense_kv_cache(num_blks, block_size, fmt, dev, k_scale=0.5)
+        q_raw = torch.randn((b_v, q_len, h, 576), dtype=torch.bfloat16, device=dev) * 0.4
+        if q_dt == torch.float8_e4m3fn:
+            q_in = torch.clamp(q_raw.float() / 0.25, -448.0, 448.0).to(torch.float8_e4m3fn)
+            q_sc = torch.tensor([0.25], dtype=torch.float32, device=dev)
+        else:
+            q_in = q_raw
+            q_sc = None
+        k_sc = torch.tensor([0.5], dtype=torch.float32, device=dev) if fmt == KVCacheFormat.FP8_E4M3 else None
+        out, lse = dense_mla_fwd(
+            q_in, kv, bt_v, sl_v, kv_format=fmt, sm_scale=192.0**-0.5,
+            q_scale=q_sc, k_scale=k_sc, causal=causal, return_lse=True,
+        )
+        ref_o, ref_l = dense_mla_fwd_ref(
+            q_in, kv, bt_v, sl_v, kv_format=fmt, sm_scale=192.0**-0.5,
+            q_scale=q_sc, k_scale=k_sc, causal=causal, return_lse=True,
+        )
+        tag = f"dense_varlen {fmt.value}/{q_dt}/Q={q_len}/H={h}"
+        assert _cos_sim(out, ref_o) > 0.9995 and _max_abs(out, ref_o) < 2.0e-2, tag
+        _assert_lse_close(lse, ref_l, 1.5e-2, tag)
+
+    # 2. Bug 1 regression: dense_mla_bf16q_fp8kv_kernel with all-(-1) 64-token chunks!
+    kv_neg = _make_dense_kv_cache(32, block_size, KVCacheFormat.FP8_E4M3, dev, k_scale=0.5)
+    ks_neg = torch.tensor([0.5], dtype=torch.float32, device=dev)
+    b_neg, q_neg, h_neg = 4, 2, 96
+    # Req 0: alternating valid and all-(-1) chunks; Req 1: all-(-1); Req 2: leading -1 then valid; Req 3: valid then -1
+    bt_neg = torch.tensor([
+        [1, -1, 2, -1, 3, -1, 4, -1],
+        [-1, -1, -1, -1, -1, -1, -1, -1],
+        [-1, -1, 5, 6, -1, 7, -1, 8],
+        [9, 10, -1, -1, -1, -1, 11, -1],
+    ], dtype=torch.int32, device=dev)
+    sl_neg = torch.tensor([512, 256, 512, 480], dtype=torch.int32, device=dev)
+    q_neg_t = torch.randn((b_neg, q_neg, h_neg, 576), dtype=torch.bfloat16, device=dev) * 0.4
+    # Build exact physical_topk equivalent for sparse_mla_fwd_ref
+    max_k_neg = 512
+    ptopk_neg = torch.full((b_neg * q_neg, max_k_neg), -1, dtype=torch.int32, device=dev)
+    for bi in range(b_neg):
+        sl_i = int(sl_neg[bi].item())
+        for qi in range(q_neg):
+            for pos in range(sl_i):
+                blk_id = int(bt_neg[bi, pos // block_size].item())
+                if blk_id >= 0:
+                    ptopk_neg[bi * q_neg + qi, pos] = blk_id * block_size + (pos % block_size)
+    ref_neg_o, ref_neg_l = sparse_mla_fwd_ref(
+        q_neg_t.reshape(b_neg * q_neg, h_neg, 576),
+        kv_neg,
+        ptopk_neg,
+        sm_scale=192.0**-0.5,
+        k_scale=ks_neg,
+        kv_format=KVCacheFormat.FP8_E4M3,
+        block_size=block_size,
+        return_lse=True,
+    )
+    for _ in range(20):
+        got_neg_o, got_neg_l = dense_mla_fwd(
+            q_neg_t, kv_neg, bt_neg, sl_neg, kv_format=KVCacheFormat.FP8_E4M3,
+            sm_scale=192.0**-0.5, k_scale=ks_neg, causal=False, return_lse=True,
+        )
+    torch.cuda.synchronize(dev)
+    assert _cos_sim(got_neg_o.reshape(-1, h_neg, 512), ref_neg_o) > 0.9995
+    assert _max_abs(got_neg_o.reshape(-1, h_neg, 512), ref_neg_o) < 2.0e-2
+    _assert_lse_close(got_neg_l.reshape(-1, h_neg), ref_neg_l, 1.5e-2, "dense_mla all-(-1) chunks")
+    assert (got_neg_o[1] == 0).all() and torch.isneginf(got_neg_l[1]).all()
+
+    # 3. Extreme mixed-length varlen & prime H for sparse_mla_fwd_fp8_ds
+    kv_ds = _make_fp8_ds_cache(48, block_size, dev)
+    vc_ds = torch.tensor(varlen, dtype=torch.int32, device=dev)
+    for h_ds in (13, 37, 96):
+        q_ds = torch.randn((b_v, h_ds, 576), dtype=torch.bfloat16, device=dev) * 0.4
+        ptopk_ds = torch.randint(block_size, 48 * block_size, (b_v, 2049), dtype=torch.int32, device=dev)
+        ptopk_ds[2, :128] = -1  # all-(-1) first chunk
+        o_ds, l_ds = sparse_mla_fwd_fp8_ds(q_ds, kv_ds, ptopk_ds, valid_counts=vc_ds, return_lse=True)
+        ro_ds, rl_ds = sparse_mla_fwd_fp8_ds_ref(q_ds, kv_ds, ptopk_ds, valid_counts=vc_ds, return_lse=True)
+        assert _cos_sim(o_ds, ro_ds) > 0.9995 and _max_abs(o_ds, ro_ds) < 2.0e-2
+        _assert_lse_close(l_ds, rl_ds, 1.5e-2, f"sparse_ds varlen H={h_ds}")
+
+    # 4. High-priority aux_stream (priority=-1) concurrent SM-contention hang stress
+    aux_stream = torch.cuda.Stream(device=dev, priority=-1)
+    main_stream = torch.cuda.current_stream(dev)
+    ma = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    mb = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    kv_bf_c = _make_dense_kv_cache(num_blks, block_size, KVCacheFormat.BF16, dev)
+    kv_f8_c = _make_dense_kv_cache(num_blks, block_size, KVCacheFormat.FP8_E4M3, dev, k_scale=0.5)
+    q_bf_c = torch.randn((b_v, 2, 96, 576), dtype=torch.bfloat16, device=dev) * 0.4
+    q_f8_c = torch.clamp(q_bf_c.float() / 0.25, -448.0, 448.0).to(torch.float8_e4m3fn)
+    qs_c = torch.tensor([0.25], dtype=torch.float32, device=dev)
+    q_ds_c = torch.randn((b_v, 96, 576), dtype=torch.bfloat16, device=dev) * 0.4
+    ptopk_c = torch.randint(block_size, 48 * block_size, (b_v, 2049), dtype=torch.int32, device=dev)
+    for _ in range(15):
+        with torch.cuda.stream(aux_stream):
+            _ = torch.mm(ma, mb)
+            _ = torch.mm(ma, mb)
+        with torch.cuda.stream(main_stream):
+            dense_mla_fwd(q_f8_c, kv_f8_c, bt_v, sl_v, kv_format=KVCacheFormat.FP8_E4M3, q_scale=qs_c, k_scale=ks_neg, causal=False)
+            dense_mla_fwd(q_bf_c, kv_f8_c, bt_v, sl_v, kv_format=KVCacheFormat.FP8_E4M3, k_scale=ks_neg, causal=False)
+            dense_mla_fwd(q_neg_t, kv_neg, bt_neg, sl_neg, kv_format=KVCacheFormat.FP8_E4M3, k_scale=ks_neg, causal=False)
+            dense_mla_fwd(q_bf_c, kv_bf_c, bt_v, sl_v, kv_format=KVCacheFormat.BF16, causal=True)
+            sparse_mla_fwd_fp8_ds(q_ds_c, kv_ds, ptopk_c, valid_counts=vc_ds, return_lse=True)
+    torch.cuda.synchronize(dev)
+    print("[PASS] test_dense_and_ds_mla_varlen_all_neg1_and_aux_contention")
+
+
 def main() -> None:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required for test_dense_and_ds_mla.py")
@@ -637,6 +766,7 @@ def main() -> None:
     test_dense_mla_fwd()
     test_merge_attn_states()
     test_dense_mla_plus_merge_cross_consistency()
+    test_dense_and_ds_mla_varlen_all_neg1_and_aux_contention()
     print("ALL DENSE/DS-MLA & MERGE TESTS PASSED!")
 
 

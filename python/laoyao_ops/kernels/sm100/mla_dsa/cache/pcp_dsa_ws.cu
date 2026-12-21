@@ -121,6 +121,7 @@ struct PersistParams {
   uint32_t src_is_i64;
   uint32_t dst_mla_is_i64;
   uint32_t dst_idx_is_i64;
+  uint32_t wait_before_idx;
 };
 
 // ---------------------------------------------------------------------------
@@ -588,7 +589,10 @@ pcp_dsa_ws_persist_kernel(PersistParams p) {
   const uint32_t tid = blockIdx.y * kPersistThreads + threadIdx.x;
   const uint32_t stride = gridDim.y * kPersistThreads;
 
-  // Overlap metadata loads with Phase 1 tail before waiting on Phase 1 ws_raw writes.
+  if (p.wait_before_idx != 0u) {
+    pdl_wait();
+  }
+
   const int64_t src_p = load_idx(p.persist_src_ws, i, p.src_is_i64);
   const int64_t dst_mla = load_idx(p.persist_dst_phys, i, p.dst_mla_is_i64);
   const uint8_t* const ws_page = p.ws_raw + static_cast<uint64_t>(src_p) * p.ws_row_stride;
@@ -599,7 +603,9 @@ pcp_dsa_ws_persist_kernel(PersistParams p) {
     idx_dst = p.idx_raw_pool + static_cast<uint64_t>(dst_idx) * p.idx_pool_row_stride;
   }
 
-  pdl_wait();
+  if (p.wait_before_idx == 0u) {
+    pdl_wait();
+  }
 
   copy_bytes_strided_persist(ws_page, mla_dst, p.mla_page_bytes, tid, stride);
   if (p.has_idx_persist != 0u) {
@@ -844,6 +850,7 @@ void RunPcpDsaWsScatterPersist(
     pp.src_is_i64 = p_src_i64;
     pp.dst_mla_is_i64 = p_mla_i64;
     pp.dst_idx_is_i64 = p_idx_i64;
+    pp.wait_before_idx = (t_global64 == 0) ? 1u : 0u;
 
     const uint32_t sm_count = get_sm_count_cached(dev_id);
     const uint64_t total_page_bytes =

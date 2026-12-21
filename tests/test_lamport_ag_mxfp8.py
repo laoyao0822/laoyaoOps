@@ -213,7 +213,7 @@ def test_lamport_ag_mxfp8_fail_fast_contracts() -> None:
     )
     assert oq_mc0.shape == (0, 128) and osf_mc0.shape == (0, 4)
 
-    # max_ctas fail-fast contracts
+    # max_ctas & barrier_slot fail-fast contracts
     for bad_mcta in (0, -1, -16, True, False, 2.5, "32"):
         with pytest.raises(ValueError, match="max_ctas"):
             lamport_all_gather_mxfp8(x_q, x_sf, buf, max_ctas=bad_mcta)  # type: ignore[arg-type]
@@ -222,7 +222,13 @@ def test_lamport_ag_mxfp8_fail_fast_contracts() -> None:
                 x_q, x_sf, buf_2s, out_q=out_q_mc_t, out_sf=out_sf_mc_t,
                 out_q_mc_ptr=0x20000, out_sf_mc_ptr=0x30000, max_ctas=bad_mcta,  # type: ignore[arg-type]
             )
-    oq_m0, osf_m0 = lamport_all_gather_mxfp8(eq, esf, buf, swizzled=True, max_ctas=16)
+    for bad_slot in (-1, 8, 16, True, False, 1.0, "0"):
+        with pytest.raises(ValueError, match="barrier_slot"):
+            lamport_all_gather_mxfp8(
+                x_q, x_sf, buf_2s, out_q=out_q_mc_t, out_sf=out_sf_mc_t,
+                out_q_mc_ptr=0x20000, out_sf_mc_ptr=0x30000, barrier_slot=bad_slot,  # type: ignore[arg-type]
+            )
+    oq_m0, osf_m0 = lamport_all_gather_mxfp8(eq, esf, buf, swizzled=True, max_ctas=16, barrier_slot=7)
     assert oq_m0.shape == (0, 128) and osf_m0.shape == (0, 4)
     for idx_dt in (torch.int32, torch.int64):
         for idx_sh in ((0,), (8, 0)):
@@ -434,11 +440,23 @@ def _run_distributed_tests() -> None:
                     got_q, got_sf, ref_q, ref_sf, f"sentinel_torture mc={use_mc} sw={sw}"
                 )
 
-            # All-NaN word (0xFFFFFFFF) safety check (must never hang on Direct)
+            # All-NaN word (0xFFFFFFFF) safety & exact value/scale check (Direct encodes 0xFFFFFFFF ->
+            # 0x7FFFFFFF across peers while preserving FP8 NaN semantics, own rank stays 0xFFFFFFFF;
+            # G=2 sf packs have upper bytes 0x0000 so sf stays bit-exact 0xFF).
             nan_q = torch.full((4, 64), 0xFF, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
             nan_sf = torch.full((4, 2), 0xFF, dtype=torch.uint8, device=dev)
             got_nq, got_nsf = lamport_all_gather_mxfp8(nan_q, nan_sf, buf, swizzled=False)
             assert got_nq.shape == (world_size * 4, 64) and got_nsf.shape == (world_size * 4, 2)
+            assert torch.isnan(got_nq.float()).all(), f"All-NaN Q must remain NaN everywhere (mc={use_mc})"
+            got_nq_u32 = got_nq.view(torch.uint8).view(world_size, 4, 16, 4)
+            exp_nq_u8 = torch.tensor([0xFF, 0xFF, 0xFF, 0x7F], dtype=torch.uint8, device=dev).expand(
+                world_size, 4, 16, 4
+            ).clone()
+            exp_nq_u8[rank, :, :, 3] = 0xFF
+            assert torch.equal(got_nq_u32, exp_nq_u8), f"All-NaN Q exact bytes mismatch (mc={use_mc})"
+            assert torch.equal(got_nsf, torch.full_like(got_nsf, 0xFF)), (
+                f"All-NaN SF (G=2) exact bytes mismatch (mc={use_mc})"
+            )
 
             # 3. Direct-Scatter (Direct path): global 1D/2D & local 1D, int32 & int64, swizzled True/False
             #    (48, 32) also exercises >16 rows/CTA (non-SMEM fused local-idx path) and G=1!
@@ -740,6 +758,10 @@ def _run_distributed_tests() -> None:
                 xq_big_cg, xsf_big_cg, cg_buf, swizzled=True, out_q=oq_big_sc, out_sf=osf_big_sc, dst_row_indices=idx_big_loc_cg
             )
 
+        grs_full_cg = torch.empty((world_size, world_size * 64, 7168), dtype=torch.float32, device=dev)
+        _ALL_GATHER_FN(grs_full_cg, a_cg.float() @ b_cg.float().T)
+        grs_ref_cg = grs_full_cg[:, rank * 64 : (rank + 1) * 64].sum(dim=0).to(torch.bfloat16)
+
         for it in range(20):
             nq_sm, nsf_sm = _make_mxfp8_inputs(p_cg_sm, k_cg, rank, 30000 + it * 13, dev)
             nq_big, nsf_big = _make_mxfp8_inputs(p_cg_big, k_cg, rank, 40000 + it * 17, dev)
@@ -756,6 +778,7 @@ def _run_distributed_tests() -> None:
             osf_sm_sc.fill_(0xAB)
             osf_big_cg.fill_(0xAB)
             osf_big_sc.fill_(0xAB)
+            out_grs_cg.zero_()
 
             g_mix.replay()
             if it in (0, 10, 19):
@@ -765,6 +788,9 @@ def _run_distributed_tests() -> None:
                     xq_sm_cg, xsf_sm_cg, world_size, swizzled=True, dst_row_indices=idx_sm_cg, is_local_idx=False
                 )
                 _assert_mxfp8_exact(oq_sm_sc, osf_sm_sc, rq, rsf, f"CG sm scatter it={it}")
+                assert torch.allclose(out_grs_cg, grs_ref_cg, atol=2e-2, rtol=2e-2), (
+                    f"CG g_mix out_grs_cg accuracy mismatch it={it}"
+                )
                 rq, rsf = _ref_ag_mxfp8(xq_big_cg, xsf_big_cg, world_size, swizzled=True)
                 _assert_mxfp8_exact(oq_big_cg, osf_big_cg, rq, rsf, f"CG big contig it={it}")
                 rq, rsf = _ref_ag_mxfp8(
@@ -1039,11 +1065,15 @@ def _run_distributed_tests() -> None:
                     torch.randperm(world_size * max_p_mc, generator=gen_p, device=dev, dtype=torch.int32)
                     .view(world_size, max_p_mc)[rank]
                 )
+                out_grs_cg.zero_()
                 g_mc.replay()
                 if it in (0, 10, 19):
                     _assert_mxfp8_exact(
                         oq_pp0, osf_pp0, *_ref_ag_mxfp8(xq_pp, xsf_pp, world_size, swizzled=True),
                         f"CG DirectMC contig it={it}",
+                    )
+                    assert torch.allclose(out_grs_cg, grs_ref_cg, atol=2e-2, rtol=2e-2), (
+                        f"CG g_mc out_grs_cg accuracy mismatch it={it}"
                     )
                     _assert_mxfp8_exact(
                         oq_pp1, osf_pp1,
@@ -1291,7 +1321,169 @@ def _run_distributed_tests() -> None:
             main_stream.wait_event(ev_e)
         torch.cuda.synchronize(dev)
         _assert_mxfp8_exact(oq_p03, osf_p03, rq_p03, rsf_p03, "P0-3 throttled swizzled local idx P=640")
+
+        # 11. Non-divisible / prime P & non-power-of-2 K matrix (G in {1, 3, 5, 7, 11})
+        for p_pr in (1, 3, 7, 13, 31, 63, 65, 127, 193, 257):
+            for k_np2 in (32, 96, 160, 224, 352):
+                xq_p, xsf_p = _make_mxfp8_inputs(p_pr, k_np2, rank, 101000 + p_pr * 23 + k_np2, dev)
+                sw_p = (p_pr + k_np2) % 2 == 0
+                rq_p, rsf_p = _ref_ag_mxfp8(xq_p, xsf_p, world_size, swizzled=sw_p)
+                gq_p, gsf_p = lamport_all_gather_mxfp8(xq_p, xsf_p, cg_buf, swizzled=sw_p)
+                _assert_mxfp8_exact(gq_p, gsf_p, rq_p, rsf_p, f"prime MXFP8 ({p_pr},{k_np2}) sw={sw_p}")
+                if p_pr in (1, 13, 65, 193) and k_np2 in (96, 352):
+                    g_pr = torch.Generator(device=dev).manual_seed(102000 + p_pr)
+                    loc_pr = torch.randperm(world_size * p_pr, generator=g_pr, device=dev, dtype=torch.int32).view(
+                        world_size, p_pr
+                    )[rank].contiguous()
+                    rq_pl, rsf_pl = _ref_ag_mxfp8(
+                        xq_p, xsf_p, world_size, swizzled=True, dst_row_indices=loc_pr, is_local_idx=True
+                    )
+                    gq_pl, gsf_pl = lamport_all_gather_mxfp8(
+                        xq_p, xsf_p, cg_buf, swizzled=True, dst_row_indices=loc_pr
+                    )
+                    _assert_mxfp8_exact(gq_pl, gsf_pl, rq_pl, rsf_pl, f"prime MXFP8 loc ({p_pr},{k_np2})")
+
+        # 12. Direct(stage 2) -> Large MC (num_rows < 96 and >= 96) -> Direct(stage 2) stress (Bug 1)
+        s2_buf = create_lamport_comm_buffer(group, stage_bytes=2 * 1024 * 1024, device=dev, use_multicast=True)
+        xq_d2, xsf_d2 = _make_mxfp8_inputs(24, 7168, rank, 103000, dev)   # ~1.4 MiB <= 2 MiB (Direct)
+        xq_l48, xsf_l48 = _make_mxfp8_inputs(48, 7168, rank, 103100, dev) # ~2.8 MiB > 2 MiB, num_rows=48 < 96
+        xq_l128, xsf_l128 = _make_mxfp8_inputs(128, 7168, rank, 103200, dev) # ~7.5 MiB > 2 MiB, num_rows=128 >= 96
+        rq_d2, rsf_d2 = _ref_ag_mxfp8(xq_d2, xsf_d2, world_size, swizzled=True)
+        rq_l48, rsf_l48 = _ref_ag_mxfp8(xq_l48, xsf_l48, world_size, swizzled=True)
+        rq_l128, rsf_l128 = _ref_ag_mxfp8(xq_l128, xsf_l128, world_size, swizzled=True)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+        for it in range(25):
+            _ = lamport_all_gather_mxfp8(xq_d2, xsf_d2, s2_buf, swizzled=True)
+            _ = lamport_all_gather_mxfp8(xq_d2, xsf_d2, s2_buf, swizzled=True)
+            _ = lamport_all_gather_mxfp8(xq_d2, xsf_d2, s2_buf, swizzled=True)
+            if (it & 1) == 0:
+                gq_l, gsf_l = lamport_all_gather_mxfp8(xq_l48, xsf_l48, s2_buf, swizzled=True)
+            else:
+                gq_l, gsf_l = lamport_all_gather_mxfp8(xq_l128, xsf_l128, s2_buf, swizzled=True)
+            gq_after, gsf_after = lamport_all_gather_mxfp8(xq_d2, xsf_d2, s2_buf, swizzled=True)
+        torch.cuda.synchronize(dev)
+        _assert_mxfp8_exact(gq_l, gsf_l, rq_l48, rsf_l48, "MXFP8 Direct(s2)->LargeMC(num_rows<96)")
+        _assert_mxfp8_exact(gq_after, gsf_after, rq_d2, rsf_d2, "MXFP8 Direct(s2)->LargeMC->Direct(s2)")
+        del s2_buf
+
+        # 13. Bug 2 & Bug 4 regressions under high-priority aux_stream (priority=-1) partial SM residency:
+        #     (a) Back-to-back idx_mode=2 stress with mutated local indices (strictly 1 writer/r_rel)
+        #     (b) Mismatched 16B vs 32B pointer alignment across ranks (zero q_al32 divergence deadlock!)
+        hi_stream = torch.cuda.Stream(device=dev, priority=-1)
+        locs_b2 = []
+        for s in range(4):
+            g_b2 = torch.Generator(device=dev).manual_seed(104000 + s)
+            locs_b2.append(
+                torch.randperm(world_size * 288, generator=g_b2, device=dev, dtype=torch.int32)
+                .view(world_size, 288)[rank].contiguous()
+            )
+        raw_q_mis = torch.randint(0, 120, (288 * 7168 + 64,), dtype=torch.uint8, device=dev)
+        q_off_mis = (
+            (16 - (raw_q_mis.data_ptr() % 32)) % 32
+            if (rank % 2 == 0)
+            else ((32 - (raw_q_mis.data_ptr() % 32)) % 32)
+        )
+        xq_mis = raw_q_mis[q_off_mis : q_off_mis + 288 * 7168].view(288, 7168).view(torch.float8_e4m3fn)
+        assert (xq_mis.data_ptr() & 15) == 0
+        assert ((xq_mis.data_ptr() & 31) == 16) == (rank % 2 == 0)
+        xsf_mis = torch.randint(1, 200, (288, 7168 // 32), dtype=torch.uint8, device=dev)
+        rq_mis, rsf_mis = _ref_ag_mxfp8(xq_mis, xsf_mis, world_size, swizzled=True)
+        rq_b2_last, rsf_b2_last = _ref_ag_mxfp8(
+            xq_c2, xsf_c2, world_size, swizzled=True, dst_row_indices=locs_b2[3], is_local_idx=True
+        )
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+        for step in range(20):
+            ev_s.record(main_stream)
+            hi_stream.wait_event(ev_s)
+            with torch.cuda.stream(hi_stream):
+                if (rank % 2) == 0:
+                    torch.cuda._sleep(200_000)
+                mxfp8_gemm_reduce_scatter(
+                    a_rs_q, a_rs_sf, b_rs_q, b_rs_sf, aux_rs_buf, out=out_rs_aux, max_ctas=112
+                )
+                ev_e.record(hi_stream)
+            if (rank % 2) == 1:
+                torch.cuda._sleep(200_000)
+            # (a) Back-to-back idx_mode=2 (4 consecutive calls covering full 3-stage wraparound!)
+            for k_b2 in range(4):
+                lamport_all_gather_mxfp8(
+                    xq_c2, xsf_c2, cg_buf, swizzled=True, dst_row_indices=locs_b2[k_b2],
+                    out_q=oq_c2l, out_sf=osf_c2l, max_ctas=16,
+                )
+            # (b) Mismatched 16B vs 32B pointer alignment across ranks (sum <= SM count with cooperative GEMM-RS)
+            lamport_all_gather_mxfp8(
+                xq_mis, xsf_mis, cg_buf, swizzled=True, out_q=oq_c2, out_sf=osf_c2, max_ctas=32
+            )
+            main_stream.wait_event(ev_e)
+        # Also test unthrottled mismatched 16B/32B alignment under high-priority heavy GEMM SM contention
+        for step in range(15):
+            ev_s.record(main_stream)
+            hi_stream.wait_event(ev_s)
+            with torch.cuda.stream(hi_stream):
+                torch.mm(big_a, big_b, out=big_c)
+                torch.mm(big_a, big_b, out=big_c)
+                ev_e.record(hi_stream)
+            lamport_all_gather_mxfp8(xq_mis, xsf_mis, cg_buf, swizzled=True, out_q=oq_c2, out_sf=osf_c2)
+            main_stream.wait_event(ev_e)
+        torch.cuda.synchronize(dev)
+        _assert_mxfp8_exact(oq_c2l, osf_c2l, rq_b2_last, rsf_b2_last, "Bug 2 back-to-back idx_mode=2 hi_stream")
+        _assert_mxfp8_exact(oq_c2, osf_c2, rq_mis, rsf_mis, "Bug 4 mismatched 16B/32B q_al32 hi_stream")
         del aux_rs_buf
+
+        # 14. Multi-slot Path A Direct MC barrier_slot in 0..7 + concurrent 2-stream Direct MC (Bug 5)
+        if cg_buf.use_multicast:
+            import torch.distributed._symmetric_memory as symm_mem
+
+            p_bs = 64
+            pm_bs, pg_bs = mxfp8_swizzled_scale_shape(world_size * p_bs, 7168)
+            sq_b0 = symm_mem.empty((world_size * p_bs * 7168,), dtype=torch.uint8, device=dev)
+            hq_b0 = symm_mem.rendezvous(sq_b0, group=group)
+            sq_b1 = symm_mem.empty((world_size * p_bs * 7168,), dtype=torch.uint8, device=dev)
+            hq_b1 = symm_mem.rendezvous(sq_b1, group=group)
+            ssf_b0 = symm_mem.empty((pm_bs * pg_bs,), dtype=torch.uint8, device=dev)
+            hsf_b0 = symm_mem.rendezvous(ssf_b0, group=group)
+            ssf_b1 = symm_mem.empty((pm_bs * pg_bs,), dtype=torch.uint8, device=dev)
+            hsf_b1 = symm_mem.rendezvous(ssf_b1, group=group)
+            mcq_b0, mcq_b1 = int(hq_b0.multicast_ptr), int(hq_b1.multicast_ptr)
+            mcsf_b0, mcsf_b1 = int(hsf_b0.multicast_ptr), int(hsf_b1.multicast_ptr)
+            oq_b0 = sq_b0.view(world_size * p_bs, 7168).view(torch.float8_e4m3fn)
+            oq_b1 = sq_b1.view(world_size * p_bs, 7168).view(torch.float8_e4m3fn)
+            osf_b0 = ssf_b0.view(pm_bs, pg_bs)
+            osf_b1 = ssf_b1.view(pm_bs, pg_bs)
+            xq_b0, xsf_b0 = _make_mxfp8_inputs(p_bs, 7168, rank, 105000, dev)
+            xq_b1, xsf_b1 = _make_mxfp8_inputs(p_bs, 7168, rank, 106000, dev)
+            rq_b0, rsf_b0 = _ref_ag_mxfp8(xq_b0, xsf_b0, world_size, swizzled=True)
+            rq_b1, rsf_b1 = _ref_ag_mxfp8(xq_b1, xsf_b1, world_size, swizzled=True)
+            for slot in range(8):
+                osf_b0.fill_(0xAB)
+                torch.cuda.synchronize(dev)
+                dist.barrier(group=group)
+                lamport_all_gather_mxfp8(
+                    xq_b0, xsf_b0, cg_buf, swizzled=True, out_q=oq_b0, out_sf=osf_b0,
+                    out_q_mc_ptr=mcq_b0, out_sf_mc_ptr=mcsf_b0, barrier_slot=slot,
+                )
+                _assert_mxfp8_exact(oq_b0, osf_b0, rq_b0, rsf_b0, f"MXFP8 DirectMC barrier_slot={slot}")
+            st_a = torch.cuda.Stream(device=dev)
+            st_b = torch.cuda.Stream(device=dev)
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+            for _ in range(15):
+                with torch.cuda.stream(st_a):
+                    lamport_all_gather_mxfp8(
+                        xq_b0, xsf_b0, cg_buf, swizzled=True, out_q=oq_b0, out_sf=osf_b0,
+                        out_q_mc_ptr=mcq_b0, out_sf_mc_ptr=mcsf_b0, max_ctas=32, barrier_slot=3,
+                    )
+                with torch.cuda.stream(st_b):
+                    lamport_all_gather_mxfp8(
+                        xq_b1, xsf_b1, cg_buf, swizzled=True, out_q=oq_b1, out_sf=osf_b1,
+                        out_q_mc_ptr=mcq_b1, out_sf_mc_ptr=mcsf_b1, max_ctas=32, barrier_slot=4,
+                    )
+            torch.cuda.synchronize(dev)
+            _assert_mxfp8_exact(oq_b0, osf_b0, rq_b0, rsf_b0, "MXFP8 Concurrent DirectMC slot=3")
+            _assert_mxfp8_exact(oq_b1, osf_b1, rq_b1, rsf_b1, "MXFP8 Concurrent DirectMC slot=4")
+            del sq_b0, sq_b1, ssf_b0, ssf_b1, hq_b0, hq_b1, hsf_b0, hsf_b1
 
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)

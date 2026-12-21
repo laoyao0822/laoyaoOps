@@ -51,6 +51,24 @@ def moe_router_gemm_topk_workspace_bytes(
     return max(256, sk_upper * row_bytes)
 
 
+def moe_router_gemm_topk_counter_bytes(
+    m: int,
+    weight_mode: int,
+    tma_ok: bool,
+) -> int:
+    """Return exact byte upper bound for self-resetting per-M-tile arrival counters `[num_m_tiles, 4] u32`."""
+    if m <= 0:
+        return 256
+    if not tma_ok:
+        min_tile_m = 1 if m == 1 else 4
+    elif weight_mode == 2:
+        min_tile_m = 8
+    else:
+        min_tile_m = 16
+    max_m_tiles = (m + min_tile_m - 1) // min_tile_m
+    return max(256, max_m_tiles * 16)
+
+
 def get_moe_router_gemm_topk_aot_specs() -> list[CudaAotSpec]:
     """Return the offline CUDA AOT spec for single-launch fused `moe_router_gemm_topk`."""
     return [

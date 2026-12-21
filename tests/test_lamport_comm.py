@@ -188,7 +188,7 @@ def test_lamport_comm_fail_fast_contracts() -> None:
     )
     assert empty_mc.shape == (0, 64) and empty_mc.data_ptr() == empty_mc_out.data_ptr()
 
-    # max_ctas fail-fast contracts
+    # max_ctas & barrier_slot fail-fast contracts
     for bad_mcta in (0, -1, -32, True, False, 1.5, "24"):
         with pytest.raises(ValueError, match="max_ctas"):
             lamport_all_gather(x_ag, buf, max_ctas=bad_mcta)  # type: ignore[arg-type]
@@ -196,10 +196,23 @@ def test_lamport_comm_fail_fast_contracts() -> None:
             lamport_all_gather(
                 x_ag, buf_2s, out=out_mc_t, out_mc_ptr=0x20000, max_ctas=bad_mcta  # type: ignore[arg-type]
             )
+        with pytest.raises(ValueError, match="max_ctas"):
+            lamport_reduce_scatter(
+                torch.zeros((32, 16), dtype=torch.bfloat16, device=dev), buf, max_ctas=bad_mcta  # type: ignore[arg-type]
+            )
+    for bad_slot in (-1, 8, 16, True, False, 1.0, "0"):
+        with pytest.raises(ValueError, match="barrier_slot"):
+            lamport_all_gather(
+                x_ag, buf_2s, out=out_mc_t, out_mc_ptr=0x20000, barrier_slot=bad_slot  # type: ignore[arg-type]
+            )
     empty_mcta = lamport_all_gather(
-        torch.empty((0, 64), dtype=torch.bfloat16, device=dev), buf, max_ctas=16
+        torch.empty((0, 64), dtype=torch.bfloat16, device=dev), buf, max_ctas=16, barrier_slot=7
     )
     assert empty_mcta.shape == (0, 64)
+    empty_rs_mcta = lamport_reduce_scatter(
+        torch.empty((0, 64), dtype=torch.bfloat16, device=dev), buf, max_ctas=16
+    )
+    assert empty_rs_mcta.shape == (0, 64)
 
 
 # ---------------------------------------------------------------------------
@@ -440,50 +453,49 @@ def _run_distributed_tests() -> None:
                         f"AG large scatter local zigzag i64 mc={use_mc} t={t_big}",
                     )
 
-                if use_mc:
-                    x_big_rs = (
-                        torch.randn((world_size * t_big, 7168), dtype=torch.bfloat16, device=dev)
-                        * 0.25
-                    )
-                    _assert_rs_parity(
-                        lamport_reduce_scatter(x_big_rs, buf),
-                        _ref_reduce_scatter_fp32(x_big_rs, rank, world_size),
-                        f"RS large t_ep={t_big}",
-                    )
-                    # Interleave Direct (both tiny 1-CTA metadata AG and role-specialized RS)
-                    # immediately after Large to exercise stage-0 gate & stage-2 recovery.
-                    x_meta_sm = torch.randint(0, 10000, (4,), dtype=torch.int32, device=dev).view(
-                        torch.float32
-                    )
-                    _assert_ag_exact(
-                        lamport_all_gather(x_meta_sm, buf),
-                        _ref_all_gather(x_meta_sm, world_size),
-                        f"AG meta(4) after large t_ep={t_big}",
-                    )
-                    x_big_rs2 = (
-                        torch.randn((world_size * t_big, 7168), dtype=torch.bfloat16, device=dev)
-                        * 0.25
-                    )
-                    _assert_rs_parity(
-                        lamport_reduce_scatter(x_big_rs2, buf),
-                        _ref_reduce_scatter_fp32(x_big_rs2, rank, world_size),
-                        f"RS large-2 t_ep={t_big}",
-                    )
-                    x_sm_rs = (
-                        torch.randn((world_size * 16, 7168), dtype=torch.bfloat16, device=dev)
-                        * 0.25
-                    )
-                    _assert_rs_parity(
-                        lamport_reduce_scatter(x_sm_rs, buf),
-                        _ref_reduce_scatter_fp32(x_sm_rs, rank, world_size),
-                        f"RS small directly after large t_ep={t_big}",
-                    )
-                    x_sm_ag = torch.randn((16, 7168), dtype=torch.bfloat16, device=dev)
-                    _assert_ag_exact(
-                        lamport_all_gather(x_sm_ag, buf),
-                        _ref_all_gather(x_sm_ag, world_size),
-                        f"AG small after RS t_ep={t_big}",
-                    )
+                x_big_rs = (
+                    torch.randn((world_size * t_big, 7168), dtype=torch.bfloat16, device=dev)
+                    * 0.25
+                )
+                _assert_rs_parity(
+                    lamport_reduce_scatter(x_big_rs, buf),
+                    _ref_reduce_scatter_fp32(x_big_rs, rank, world_size),
+                    f"RS large mc={use_mc} t_ep={t_big}",
+                )
+                # Interleave Direct (both tiny 1-CTA metadata AG and Direct RS)
+                # immediately after Large to exercise stage-0 gate & stage-2 recovery.
+                x_meta_sm = torch.randint(0, 10000, (4,), dtype=torch.int32, device=dev).view(
+                    torch.float32
+                )
+                _assert_ag_exact(
+                    lamport_all_gather(x_meta_sm, buf),
+                    _ref_all_gather(x_meta_sm, world_size),
+                    f"AG meta(4) after large mc={use_mc} t_ep={t_big}",
+                )
+                x_big_rs2 = (
+                    torch.randn((world_size * t_big, 7168), dtype=torch.bfloat16, device=dev)
+                    * 0.25
+                )
+                _assert_rs_parity(
+                    lamport_reduce_scatter(x_big_rs2, buf),
+                    _ref_reduce_scatter_fp32(x_big_rs2, rank, world_size),
+                    f"RS large-2 mc={use_mc} t_ep={t_big}",
+                )
+                x_sm_rs = (
+                    torch.randn((world_size * 16, 7168), dtype=torch.bfloat16, device=dev)
+                    * 0.25
+                )
+                _assert_rs_parity(
+                    lamport_reduce_scatter(x_sm_rs, buf),
+                    _ref_reduce_scatter_fp32(x_sm_rs, rank, world_size),
+                    f"RS small directly after large mc={use_mc} t_ep={t_big}",
+                )
+                x_sm_ag = torch.randn((16, 7168), dtype=torch.bfloat16, device=dev)
+                _assert_ag_exact(
+                    lamport_all_gather(x_sm_ag, buf),
+                    _ref_all_gather(x_sm_ag, world_size),
+                    f"AG small after RS mc={use_mc} t_ep={t_big}",
+                )
 
             # 3b. Direct-Scatter comprehensive matrix (Direct path, dtypes, 3D, odd row_packs, tiny M=3)
             for dtype in (torch.bfloat16, torch.float16, torch.float32):
@@ -1198,6 +1210,179 @@ def _run_distributed_tests() -> None:
         _assert_rs_parity(o_dr_rs_1, ref_dr_rs_1, "P0-2 Large->DirectRS Call1")
         _assert_rs_parity(o_dr_rs_2, ref_dr_rs_2, "P0-2 Large->DirectRS->DirectRS Call2")
         _assert_ag_exact(o_dr_ag_2, ref_dr_ag_2, "P0-2 Large->DirectRS->DirectAG Call2")
+
+        # 9. Non-divisible / prime P & non-power-of-2 K matrix (AG, Direct-Scatter, RS + max_ctas)
+        for p_pr in (1, 3, 7, 13, 31, 63, 65, 127, 193, 257):
+            for k_np2 in (24, 56, 72, 136):  # BF16 row_bytes = 48, 112, 144, 272 (div by 16)
+                torch.manual_seed(31000 + p_pr * 19 + k_np2 + rank * 7)
+                xp = torch.randn((p_pr, k_np2), dtype=torch.bfloat16, device=dev)
+                _assert_ag_exact(
+                    lamport_all_gather(xp, cg_buf),
+                    _ref_all_gather(xp, world_size),
+                    f"prime AG ({p_pr},{k_np2})",
+                )
+                if p_pr in (1, 7, 63, 193) and k_np2 in (24, 72):
+                    g_pr = torch.Generator(device=dev).manual_seed(32000 + p_pr)
+                    perm_pr = torch.randperm(world_size * p_pr, generator=g_pr, device=dev, dtype=torch.int32)
+                    loc_pr = perm_pr.view(world_size, p_pr)[rank].contiguous()
+                    _assert_ag_exact(
+                        lamport_all_gather(xp, cg_buf, dst_row_indices=loc_pr),
+                        _ref_scatter_ag(xp, loc_pr, world_size, is_local=True),
+                        f"prime AG local scatter ({p_pr},{k_np2})",
+                    )
+                xrs_p = torch.randn((world_size * p_pr, k_np2), dtype=torch.bfloat16, device=dev) * 0.25
+                _assert_rs_parity(
+                    lamport_reduce_scatter(xrs_p, cg_buf),
+                    _ref_reduce_scatter_fp32(xrs_p, rank, world_size),
+                    f"prime RS ({p_pr},{k_np2})",
+                )
+
+        # 9b. lamport_reduce_scatter max_ctas (Direct & Large) + mismatched 16B/32B alignment across ranks
+        x_rs_mcta = torch.randn((world_size * 192, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+        ref_rs_mcta = _ref_reduce_scatter_fp32(x_rs_mcta, rank, world_size)
+        for mc in (1, 16, 48, None):
+            _assert_rs_parity(
+                lamport_reduce_scatter(x_rs_mcta, cg_buf, max_ctas=mc),
+                ref_rs_mcta,
+                f"Direct RS max_ctas={mc}",
+            )
+        t_rs_lg = 8192 // world_size
+        x_rs_lg_m = torch.randn((world_size * t_rs_lg, 7168), dtype=torch.bfloat16, device=dev) * 0.25
+        ref_rs_lg_m = _ref_reduce_scatter_fp32(x_rs_lg_m, rank, world_size)
+        for mc in (16, 32, None):
+            _assert_rs_parity(
+                lamport_reduce_scatter(x_rs_lg_m, cg_buf, max_ctas=mc),
+                ref_rs_lg_m,
+                f"Large RS max_ctas={mc}",
+            )
+        # Mismatched 16B vs 32B pointer alignment across ranks for Direct RS
+        raw_rs = torch.randn((world_size * 64 * 7168 + 64,), dtype=torch.bfloat16, device=dev) * 0.25
+        rs_off = ((16 - (raw_rs.data_ptr() % 32)) % 32) // 2 if (rank % 2 == 0) else ((32 - (raw_rs.data_ptr() % 32)) % 32) // 2
+        x_rs_al = raw_rs[rs_off : rs_off + world_size * 64 * 7168].view(world_size * 64, 7168)
+        _assert_rs_parity(
+            lamport_reduce_scatter(x_rs_al, cg_buf, max_ctas=16),
+            _ref_reduce_scatter_fp32(x_rs_al, rank, world_size),
+            "Direct RS mismatched 16B/32B alignment",
+        )
+
+        # 9c. Direct(stage 2) -> Large MC (num_rows < 96 and >= 96) -> Direct(stage 2) stress (Bug 1)
+        #     Also verifies immediate non-default stream use right after create_lamport_comm_buffer (Bug 6).
+        s2_stream = torch.cuda.Stream(device=dev)
+        s2_buf = create_lamport_comm_buffer(group, stage_bytes=2 * 1024 * 1024, device=dev, use_multicast=True)
+        x_d_s2 = torch.randn((16, 7168), dtype=torch.bfloat16, device=dev)  # 1.75 MiB <= 2 MiB (Direct)
+        x_l_lt96 = torch.randn((48, 7168), dtype=torch.bfloat16, device=dev)  # 5.25 MiB > 2 MiB, num_rows=48 < 96
+        x_l_ge96 = torch.randn((128, 7168), dtype=torch.bfloat16, device=dev)  # 14 MiB > 2 MiB, num_rows=128 >= 96
+        p_lt96 = _make_zigzag_pcp_perm(48, world_size, dev, torch.int32)
+        p_ge96 = _make_zigzag_pcp_perm(128, world_size, dev, torch.int32)
+        ref_d_s2 = _ref_all_gather(x_d_s2, world_size)
+        ref_lt96 = _ref_scatter_ag(x_l_lt96, p_lt96, world_size, is_local=False)
+        ref_ge96 = _ref_scatter_ag(x_l_ge96, p_ge96, world_size, is_local=False)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+        with torch.cuda.stream(s2_stream):
+            for it in range(25):
+                # 3 Direct calls ensure stage 2 is dirtied right before Large MC
+                _ = lamport_all_gather(x_d_s2, s2_buf)
+                _ = lamport_all_gather(x_d_s2, s2_buf)
+                _ = lamport_all_gather(x_d_s2, s2_buf)
+                if (it & 1) == 0:
+                    o_lg_chk = lamport_all_gather(x_l_lt96, s2_buf, dst_row_indices=p_lt96)
+                else:
+                    o_lg_chk = lamport_all_gather(x_l_ge96, s2_buf, dst_row_indices=p_ge96)
+                o_d_after = lamport_all_gather(x_d_s2, s2_buf)
+        torch.cuda.synchronize(dev)
+        _assert_ag_exact(o_lg_chk, ref_lt96, "Direct(s2)->LargeMC(num_rows<96)")
+        _assert_ag_exact(o_d_after, ref_d_s2, "Direct(s2)->LargeMC->Direct(s2)")
+        del s2_buf
+
+        # 9d. Multi-slot Direct MC AG barrier_slot in 0..7 + concurrent 2-stream Direct MC (Bug 5)
+        if cg_buf.use_multicast:
+            import torch.distributed._symmetric_memory as symm_mem
+
+            m_bs = 64
+            s_bs0 = symm_mem.empty((world_size * m_bs * 7168,), dtype=torch.bfloat16, device=dev)
+            h_bs0 = symm_mem.rendezvous(s_bs0, group=group)
+            s_bs1 = symm_mem.empty((world_size * m_bs * 7168,), dtype=torch.bfloat16, device=dev)
+            h_bs1 = symm_mem.rendezvous(s_bs1, group=group)
+            mc_bs0, mc_bs1 = int(h_bs0.multicast_ptr), int(h_bs1.multicast_ptr)
+            o_bs0 = s_bs0.view(world_size * m_bs, 7168)
+            o_bs1 = s_bs1.view(world_size * m_bs, 7168)
+            x_bs0 = torch.randn((m_bs, 7168), dtype=torch.bfloat16, device=dev)
+            x_bs1 = torch.randn((m_bs, 7168), dtype=torch.bfloat16, device=dev)
+            ref_bs0 = _ref_all_gather(x_bs0, world_size)
+            ref_bs1 = _ref_all_gather(x_bs1, world_size)
+            for slot in range(8):
+                o_bs0.zero_()
+                torch.cuda.synchronize(dev)
+                dist.barrier(group=group)
+                lamport_all_gather(x_bs0, cg_buf, out=o_bs0, out_mc_ptr=mc_bs0, barrier_slot=slot)
+                assert torch.equal(o_bs0, ref_bs0), f"DirectMC barrier_slot={slot}"
+            st_a = torch.cuda.Stream(device=dev)
+            st_b = torch.cuda.Stream(device=dev)
+            torch.cuda.synchronize(dev)
+            dist.barrier(group=group)
+            for _ in range(15):
+                with torch.cuda.stream(st_a):
+                    lamport_all_gather(x_bs0, cg_buf, out=o_bs0, out_mc_ptr=mc_bs0, max_ctas=32, barrier_slot=1)
+                with torch.cuda.stream(st_b):
+                    lamport_all_gather(x_bs1, cg_buf, out=o_bs1, out_mc_ptr=mc_bs1, max_ctas=32, barrier_slot=2)
+            torch.cuda.synchronize(dev)
+            assert torch.equal(o_bs0, ref_bs0), "Concurrent DirectMC slot=1"
+            assert torch.equal(o_bs1, ref_bs1), "Concurrent DirectMC slot=2"
+            del s_bs0, s_bs1, h_bs0, h_bs1
+
+        # 9e. High-priority aux_stream (priority=-1) SM-contention hang stress for Direct RS (Bug 3):
+        #     (a) Throttled Direct RS (max_ctas=32) + cooperative mxfp8_gemm_rs (max_ctas=112) with
+        #         opposite rank skew (sum <= SM count, zero deadlock).
+        #     (b) Unthrottled Direct RS (P=512/1024) + heavy GEMM + mxfp8_gemm_rs (max_ctas=112) on hi_stream.
+        from laoyao_ops import mxfp8_gemm_reduce_scatter, mxfp8_quant
+
+        hi_stream = torch.cuda.Stream(device=dev, priority=-1)
+        main_stream = torch.cuda.current_stream(dev)
+        ev_hi_s, ev_hi_e = torch.cuda.Event(), torch.cuda.Event()
+        aux_rs_buf = create_lamport_comm_buffer(group, stage_bytes=32 * 1024 * 1024, device=dev)
+        a_hi_q, a_hi_sf = mxfp8_quant(
+            torch.randn((world_size * 192, 2048), dtype=torch.bfloat16, device=dev) * 0.05, swizzled=True
+        )
+        b_hi_q, b_hi_sf = mxfp8_quant(
+            torch.randn((7168, 2048), dtype=torch.bfloat16, device=dev) * 0.05, swizzled=True
+        )
+        out_hi_aux = torch.empty((192, 7168), dtype=torch.bfloat16, device=dev)
+        big_a_hi = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+        big_b_hi = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+        big_c_hi = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
+        p_rs_hi = 512 if world_size == 8 else 1024
+        x_rs_hi = torch.randn((world_size * p_rs_hi, 7168), dtype=torch.bfloat16, device=dev) * 0.1
+        out_rs_hi = torch.empty((p_rs_hi, 7168), dtype=torch.bfloat16, device=dev)
+        ref_rs_hi = _ref_reduce_scatter_fp32(x_rs_hi, rank, world_size)
+        lamport_reduce_scatter(x_rs_hi, cg_buf, out=out_rs_hi, max_ctas=32)
+        mxfp8_gemm_reduce_scatter(a_hi_q, a_hi_sf, b_hi_q, b_hi_sf, aux_rs_buf, out=out_hi_aux, max_ctas=112)
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=group)
+        for _ in range(15):
+            ev_hi_s.record(main_stream)
+            hi_stream.wait_event(ev_hi_s)
+            with torch.cuda.stream(hi_stream):
+                if (rank % 2) == 0:
+                    torch.cuda._sleep(250_000)
+                mxfp8_gemm_reduce_scatter(a_hi_q, a_hi_sf, b_hi_q, b_hi_sf, aux_rs_buf, out=out_hi_aux, max_ctas=112)
+                ev_hi_e.record(hi_stream)
+            if (rank % 2) == 1:
+                torch.cuda._sleep(250_000)
+            lamport_reduce_scatter(x_rs_hi, cg_buf, out=out_rs_hi, max_ctas=32)
+            main_stream.wait_event(ev_hi_e)
+        for _ in range(15):
+            ev_hi_s.record(main_stream)
+            hi_stream.wait_event(ev_hi_s)
+            with torch.cuda.stream(hi_stream):
+                torch.mm(big_a_hi, big_b_hi, out=big_c_hi)
+                torch.mm(big_a_hi, big_b_hi, out=big_c_hi)
+                ev_hi_e.record(hi_stream)
+            lamport_reduce_scatter(x_rs_hi, cg_buf, out=out_rs_hi)
+            main_stream.wait_event(ev_hi_e)
+        torch.cuda.synchronize(dev)
+        _assert_rs_parity(out_rs_hi, ref_rs_hi, "Direct RS high-priority aux_stream SM-contention")
+        del aux_rs_buf
 
         assert "cutlass" not in sys.modules
         dist.barrier(group=group)

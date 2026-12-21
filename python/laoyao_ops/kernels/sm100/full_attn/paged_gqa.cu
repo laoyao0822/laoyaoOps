@@ -273,7 +273,9 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
+  // 1-CTA (cta_group::1) CTA-local arrive: use .release.cta so ptxas does not emit
+  // MEMBAR.ALL.GPU + ERRBAR + CGAERRBAR (.release.cluster) inside the hot KV-tile loop.
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
@@ -1434,7 +1436,7 @@ void paged_gqa_tcgen05_kernel(
   const uint32_t split_id = blockIdx.z;
   const bool use_pdl = kVarlen || (p.num_splits > 1u);
 
-  if constexpr (kVarlen) pdl_wait();
+  if (use_pdl) pdl_wait();
 
   const uint32_t flat_x = blockIdx.x;
   const uint32_t tile_pos = flat_x / p.H_kv;
@@ -2029,8 +2031,10 @@ void paged_gqa_tcgen05_kernel(
   }
 
   __syncthreads();
-  if (warp == 0u) tcgen05_dealloc(tmem_base, kTmemCols);
-  if (use_pdl) pdl_launch_dependents();
+  if (warp == 0u) {
+    tcgen05_dealloc(tmem_base, kTmemCols);
+    if (use_pdl && lane == 0u) pdl_launch_dependents();
+  }
 #else
   (void)k_tmap;
   (void)v_tmap;
@@ -2413,7 +2417,7 @@ void paged_gqa_bm64_kernel(
   const uint32_t total_work = flat_splits ? p.total_work : total_flat_x;
   const bool use_pdl = kVarlen || (p.num_splits > 1u);
 
-  if constexpr (kVarlen) pdl_wait();
+  if (use_pdl) pdl_wait();
 
   if (blockIdx.x >= total_work) {
     if (use_pdl) pdl_launch_dependents();
@@ -3161,8 +3165,10 @@ void paged_gqa_bm64_kernel(
   }
 
   __syncthreads();
-  if (use_pdl) pdl_launch_dependents();
-  if (warp == 0u) tcgen05_dealloc(tmem_base, kBm64TmemCols);
+  if (warp == 0u) {
+    tcgen05_dealloc(tmem_base, kBm64TmemCols);
+    if (use_pdl && lane == 0u) pdl_launch_dependents();
+  }
 #else
   (void)k_tmap;
   (void)v_tmap;
@@ -3180,6 +3186,8 @@ __global__ __launch_bounds__(kReduceThreads, 8) void paged_gqa_split_reduce_kern
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   const uint32_t row_in_cta = threadIdx.x / kReduceRowThreads;
   const uint32_t rlane = threadIdx.x & (kReduceRowThreads - 1u);
+  const uint32_t sub_mask =
+      (kReduceRowThreads == 16u) ? ((threadIdx.x & 16u) ? 0xFFFF0000u : 0x0000FFFFu) : 0xFFFFFFFFu;
   const int64_t row_id = int64_t(blockIdx.x) * 4LL + int64_t(row_in_cta);
   const int64_t cap_rows = int64_t(p.T) * int64_t(p.H_q);
   if (row_id >= cap_rows) return;
@@ -3245,7 +3253,7 @@ __global__ __launch_bounds__(kReduceThreads, 8) void paged_gqa_split_reduce_kern
   }
 #pragma unroll
   for (uint32_t off = kReduceRowThreads >> 1; off > 0u; off >>= 1) {
-    max_lse = fmaxf(max_lse, __shfl_xor_sync(0xFFFFFFFFu, max_lse, off));
+    max_lse = fmaxf(max_lse, __shfl_xor_sync(sub_mask, max_lse, off, kReduceRowThreads));
   }
 
   if (!isfinite(max_lse)) {
@@ -3263,7 +3271,7 @@ __global__ __launch_bounds__(kReduceThreads, 8) void paged_gqa_split_reduce_kern
   }
 #pragma unroll
   for (uint32_t off = kReduceRowThreads >> 1; off > 0u; off >>= 1) {
-    denom += __shfl_xor_sync(0xFFFFFFFFu, denom, off);
+    denom += __shfl_xor_sync(sub_mask, denom, off, kReduceRowThreads);
   }
   const float inv_denom = 1.0f / denom;
 
@@ -3287,8 +3295,8 @@ __global__ __launch_bounds__(kReduceThreads, 8) void paged_gqa_split_reduce_kern
     uint32_t k = 0u;
     // 2x unrolled split accumulation overlaps LDG.128 latency across consecutive splits
     for (; k + 1u < end_s; k += 2u) {
-      const float wa = __shfl_sync(0xFFFFFFFFu, wc, k, kReduceRowThreads);
-      const float wb = __shfl_sync(0xFFFFFFFFu, wc, k + 1u, kReduceRowThreads);
+      const float wa = __shfl_sync(sub_mask, wc, k, kReduceRowThreads);
+      const float wb = __shfl_sync(sub_mask, wc, k + 1u, kReduceRowThreads);
       const float4 va =
           (wa != 0.0f)
               ? __ldg(reinterpret_cast<const float4*>(
@@ -3305,7 +3313,7 @@ __global__ __launch_bounds__(kReduceThreads, 8) void paged_gqa_split_reduce_kern
       acc3 = fmaf(wb, vb.w, fmaf(wa, va.w, acc3));
     }
     if (k < end_s) {
-      accum_one(base_s + k, __shfl_sync(0xFFFFFFFFu, wc, k, kReduceRowThreads));
+      accum_one(base_s + k, __shfl_sync(sub_mask, wc, k, kReduceRowThreads));
     }
   }
 

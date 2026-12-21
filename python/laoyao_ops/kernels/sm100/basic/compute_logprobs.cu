@@ -1066,6 +1066,8 @@ compute_logprobs_single_cta_kernel(LogprobsParams p) {
   const void* row_ptr = get_row_ptr(p, row_id);
   LseAcc st = make_empty_lse();
 
+  pdl_wait();
+
   if constexpr (!kHasTopK) {
     __shared__ BlockSmemNoTopK sm;
     float x_sampled = -INFINITY;
@@ -1122,6 +1124,8 @@ compute_logprobs_split_stage1_kernel(LogprobsParams p) {
 
   LseAcc st = make_empty_lse();
   const int64_t slot = static_cast<int64_t>(row_id) * p.splits + split_id;
+
+  pdl_wait();
 
   if constexpr (!kHasTopK) {
     __shared__ BlockSmemNoTopK sm;

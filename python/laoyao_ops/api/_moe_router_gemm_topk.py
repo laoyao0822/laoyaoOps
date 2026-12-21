@@ -14,7 +14,10 @@ import torch
 from laoyao_ops._core.loader import register_kernel_cache, require_aot_kernel
 from laoyao_ops._core.registry import StaticKey, canonicalize_key
 from laoyao_ops._core.workspace import get_dummy_tensor, get_workspace
-from laoyao_ops.kernels.sm100.moe.router_gemm_topk import moe_router_gemm_topk_workspace_bytes
+from laoyao_ops.kernels.sm100.moe.router_gemm_topk import (
+    moe_router_gemm_topk_counter_bytes,
+    moe_router_gemm_topk_workspace_bytes,
+)
 
 __all__ = ["moe_router_gemm_topk"]
 
@@ -24,6 +27,45 @@ _SCORING_MODES: dict[str, int] = {"sigmoid": 0, "softmax": 1}
 _ROUTER_GEMM_TOPK_KEY: StaticKey = canonicalize_key(dtype="bf16")
 _FN_CACHE: dict[Optional[int], Any] = register_kernel_cache({})
 _SM_COUNT_CACHE: dict[int, int] = {}
+_get_raw_stream = getattr(
+    torch._C, "_cuda_getCurrentRawStream", lambda idx: torch.cuda.current_stream(idx).cuda_stream
+)
+_is_capturing = getattr(
+    torch._C, "_cuda_isCurrentStreamCapturing", torch.cuda.is_current_stream_capturing
+)
+# Per-device pre-zeroed counter slab for CUDA Graph capture so captured graphs get disjoint
+# self-resetting counters without inserting a `cudaMemsetAsync` node into the graph.
+_GRAPH_COUNTER_SLAB_BYTES = 512 * 1024
+_GRAPH_COUNTER_REFILL_THRESH = 128 * 1024
+# dev_idx -> [buf, offset, ready_event, alloc_stream_ptr, is_ready]
+_GRAPH_COUNTER_SLABS: dict[int, list[Any]] = {}
+_PINNED_GRAPH_COUNTER_SLABS: list[torch.Tensor] = []
+
+
+def _alloc_counters(dev: torch.device, counter_bytes: int) -> torch.Tensor:
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    aligned = max(256, (counter_bytes + 255) & ~255)
+    cur_stream = _get_raw_stream(dev_idx)
+    if _is_capturing():
+        entry = _GRAPH_COUNTER_SLABS.get(dev_idx)
+        if entry is not None:
+            buf, off, _, alloc_stream, is_ready = entry
+            if off + aligned <= buf.numel() and (is_ready or cur_stream == alloc_stream):
+                entry[1] = off + aligned
+                return buf[off : off + counter_bytes]
+        return get_workspace("moe_router_gemm_topk_counters", counter_bytes, dev, zero_init=True)
+
+    entry = _GRAPH_COUNTER_SLABS.get(dev_idx)
+    if entry is not None and not entry[4] and entry[2].query():
+        entry[4] = True
+    if entry is None or (entry[0].numel() - entry[1]) < _GRAPH_COUNTER_REFILL_THRESH:
+        if entry is not None:
+            _PINNED_GRAPH_COUNTER_SLABS.append(entry[0])
+        slab = torch.zeros((_GRAPH_COUNTER_SLAB_BYTES,), dtype=torch.uint8, device=dev)
+        ev = torch.cuda.Event()
+        ev.record(torch.cuda.current_stream(dev_idx))
+        _GRAPH_COUNTER_SLABS[dev_idx] = [slab, 0, ev, cur_stream, False]
+    return get_workspace("moe_router_gemm_topk_counters", counter_bytes, dev, zero_init=True)
 
 
 def _get_fn(dev_idx: Optional[int]) -> Any:
@@ -236,11 +278,10 @@ def moe_router_gemm_topk(
     ws_bytes = moe_router_gemm_topk_workspace_bytes(
         m, n, k, top_k, weight_mode, _get_sm_count(dev.index), max_ctas_i
     )
-    ws = (
-        get_dummy_tensor(dev, torch.uint8, (256,))
-        if ws_bytes <= 256
-        else get_workspace("moe_router_gemm_topk_ws", ws_bytes, dev, zero_init=False)
-    )
+    ws = get_workspace("moe_router_gemm_topk_ws", max(ws_bytes, 256), dev, zero_init=False)
+    tma_ok = (k > 0) and (m <= 1 or x.stride(0) >= k) and (n <= 1 or w_arg.stride(0) >= k)
+    counter_bytes = moe_router_gemm_topk_counter_bytes(m, weight_mode, tma_ok)
+    counters = _alloc_counters(dev, counter_bytes)
     fn(
         x,
         w_arg,
@@ -249,6 +290,7 @@ def moe_router_gemm_topk(
         out_weights,
         out_ids,
         ws,
+        counters,
         weight_mode,
         bias_mode,
         pad_elem_bytes,

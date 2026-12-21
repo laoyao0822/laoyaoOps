@@ -61,10 +61,33 @@ def _make_weights(e_local: int, h: int, inter: int, dev: torch.device, seed: int
     return _make_weights_pair(e_local, h, inter, dev, seed)[0]
 
 
-def _assert_parity(out: torch.Tensor, ref: torch.Tensor, label: str, cos_thr: float = 0.9999, l2_thr: float = 8e-3) -> None:
+def _max_abs(a: torch.Tensor, b: torch.Tensor) -> float:
+    return (a.float() - b.float()).abs().max().item() if a.numel() > 0 else 0.0
+
+
+def _assert_parity(
+    out: torch.Tensor,
+    ref: torch.Tensor,
+    label: str,
+    cos_thr: float = 0.9999,
+    l2_thr: float = 8e-3,
+    max_abs_rel: float = 0.12,
+    max_abs_floor: float = 3e-2,
+) -> None:
+    assert torch.isfinite(out).all(), f"{label}: non-finite output"
     cos = _cos_sim(out, ref)
     err = _rel_l2(out, ref)
-    assert cos > cos_thr and err < l2_thr, f"{label}: cos={cos:.6f} rel_l2={err:.5f}"
+    mabs = _max_abs(out, ref)
+    ref_peak = ref.float().abs().max().item() if ref.numel() > 0 else 0.0
+    mabs_thr = max(max_abs_floor, max_abs_rel * ref_peak)
+    assert cos > cos_thr and err < l2_thr and mabs < mabs_thr, (
+        f"{label}: cos={cos:.6f} rel_l2={err:.5f} (thr={l2_thr}) "
+        f"max_abs={mabs:.5f} (thr={mabs_thr:.5f}, peak={ref_peak:.4f})"
+    )
+
+
+def _assert_ref_parity(out: torch.Tensor, ref: torch.Tensor, label: str) -> None:
+    _assert_parity(out, ref, label, cos_thr=0.999, l2_thr=3.5e-2, max_abs_rel=0.30, max_abs_floor=6e-2)
 
 
 def _decode_ref(
@@ -130,11 +153,12 @@ def _run_concurrent_stream_stress(
     rank: int = 0,
     ep: int = 1,
 ) -> None:
-    aux_stream = torch.cuda.Stream(device=dev)
+    aux_stream = torch.cuda.Stream(device=dev, priority=-1)
     ga = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
     gb = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
     gc = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
     cos_thr = 0.9999 if distributed else 0.99999
+    l2_thr = 8e-3 if distributed else 6e-3
 
     for t, bn, max_ctas in cases:
         x = torch.randn((t, h), dtype=torch.bfloat16, device=dev) * 0.4
@@ -153,8 +177,9 @@ def _run_concurrent_stream_stress(
         torch.cuda.synchronize()
         if distributed:
             dist.barrier()
-        assert _cos_sim(out, ref) > cos_thr, (
-            f"EP={ep} rank={rank} eager concurrent bn={bn} max_ctas={max_ctas} cos={_cos_sim(out, ref):.6f}"
+        _assert_parity(
+            out, ref, f"EP={ep} rank={rank} eager concurrent bn={bn} max_ctas={max_ctas}",
+            cos_thr=cos_thr, l2_thr=l2_thr,
         )
 
         g = torch.cuda.CUDAGraph()
@@ -170,8 +195,9 @@ def _run_concurrent_stream_stress(
         torch.cuda.synchronize()
         if distributed:
             dist.barrier()
-        assert _cos_sim(out, ref) > cos_thr, (
-            f"EP={ep} rank={rank} graph concurrent bn={bn} max_ctas={max_ctas} cos={_cos_sim(out, ref):.6f}"
+        _assert_parity(
+            out, ref, f"EP={ep} rank={rank} graph concurrent bn={bn} max_ctas={max_ctas}",
+            cos_thr=cos_thr, l2_thr=l2_thr,
         )
 
 
@@ -272,7 +298,38 @@ def test_mxfp4_mega_moe_ep1_parity_and_features() -> None:
             swizzled=True,
         )
         ref = (ref.float() * scale + (res.float() if res is not None else 0.0)).to(torch.bfloat16)
-        assert _cos_sim(out, ref) > 0.999, f"EP1 T={t} act={act} bn={bn}: vs ref cos={_cos_sim(out, ref):.6f}"
+        _assert_ref_parity(out, ref, f"EP1 T={t} act={act} bn={bn} vs ref")
+
+    # Non-divisible T_local sweep against FP32 latent_moe_routed_ref (rel_l2 + max_abs)
+    for t_nd in (1, 3, 7, 17, 63, 65, 127, 193, 289):
+        x_nd = torch.randn((t_nd, h), dtype=torch.bfloat16, device=dev) * 0.5
+        logits_nd = torch.randn((t_nd, e_local), dtype=torch.float32, device=dev)
+        tw_nd, tid_nd = ops.moe_topk_routing(logits_nd, top_k, scoring_func="sigmoid", renormalize=True)
+        out_nd = ops.mxfp4_mega_moe(
+            x_nd, tid_nd, tw_nd, w13_q, w13_sf, w2_q, w2_sf, symm_buf, block_n_override=0
+        )
+        ref_nd = latent_moe_routed_ref(
+            x_nd, tid_nd, tw_nd, dw13_q, dw13_sf, dw2_q, dw2_sf, expert_offset=0, swizzled=True
+        )
+        _assert_ref_parity(out_nd, ref_nd, f"EP1 non-divisible T={t_nd} vs ref")
+
+    # All-padded is_padding (both 1-SM bn=16 and 2-SM bn=64, with and without residual)
+    for bn_pad in (16, 64):
+        x_ap = torch.randn((32, h), dtype=torch.bfloat16, device=dev) * 0.5
+        ids_ap = torch.randint(0, e_local, (32, top_k), dtype=torch.int32, device=dev)
+        ws_ap = torch.full((32, top_k), 1.0 / top_k, dtype=torch.float32, device=dev)
+        all_pad = torch.ones((32,), dtype=torch.bool, device=dev)
+        out_ap0 = ops.mxfp4_mega_moe(
+            x_ap, ids_ap, ws_ap, w13_q, w13_sf, w2_q, w2_sf, symm_buf,
+            is_padding=all_pad, block_n_override=bn_pad,
+        )
+        assert (out_ap0 == 0).all(), f"All-padded bn={bn_pad} without residual must be exact 0"
+        res_ap = torch.randn((32, h), dtype=torch.bfloat16, device=dev) * 0.3
+        out_apr = ops.mxfp4_mega_moe(
+            x_ap, ids_ap, ws_ap, w13_q, w13_sf, w2_q, w2_sf, symm_buf,
+            is_padding=all_pad, residual=res_ap, block_n_override=bn_pad,
+        )
+        assert torch.equal(out_apr, res_ap), f"All-padded bn={bn_pad} with residual must equal residual"
 
     # Edge cases: T=0, all-miss (topk_ids == -1), int32 is_padding
     out_empty = ops.mxfp4_mega_moe(
@@ -513,7 +570,89 @@ def test_mxfp4_mega_moe_fail_fast_and_zero_cutlass() -> None:
         ops.mxfp4_mega_moe(
             x_ok, ids_ok, ws_ok, w13_q, w13_sf, w2_q, w2_sf, symm_buf, block_n_override=64, max_ctas=1
         )
+    with pytest.raises(ValueError, match="top_k"):
+        ops.create_mxfp4_mega_moe_buffer(
+            None, max_num_tokens=16, hidden_size=256, intermediate_size=128, num_local_experts=4, top_k=5, device=dev
+        )
+    # 8-byte-only aligned (16B-misaligned) x / out / residual must fail fast with ValueError (no CUDA crash!)
+    x_pad = torch.randn((8, 260), dtype=torch.bfloat16, device=dev)
+    x_misalign_ptr = x_pad[:1, 4:260]  # data_ptr % 16 == 8
+    x_misalign_stride = x_pad[:, :256]  # stride(0) == 260 (% 8 == 4)
+    assert (x_misalign_ptr.data_ptr() & 15) == 8
+    for bad_x in (x_misalign_ptr, x_misalign_stride):
+        t_b = bad_x.shape[0]
+        with pytest.raises(ValueError, match="aligned|divisible"):
+            ops.mxfp4_mega_moe(
+                bad_x, ids_ok[:t_b], ws_ok[:t_b], w13_q, w13_sf, w2_q, w2_sf, symm_buf
+            )
+    for bad_res in (x_misalign_ptr, x_misalign_stride):
+        t_b = bad_res.shape[0]
+        with pytest.raises(ValueError, match="aligned|divisible"):
+            ops.mxfp4_mega_moe(
+                x_ok[:t_b], ids_ok[:t_b], ws_ok[:t_b], w13_q, w13_sf, w2_q, w2_sf, symm_buf, residual=bad_res
+            )
+    for bad_out in (x_misalign_ptr, x_misalign_stride):
+        t_b = bad_out.shape[0]
+        with pytest.raises(ValueError, match="aligned|divisible"):
+            ops.mxfp4_mega_moe(
+                x_ok[:t_b], ids_ok[:t_b], ws_ok[:t_b], w13_q, w13_sf, w2_q, w2_sf, symm_buf, out=bad_out
+            )
     assert "cutlass" not in sys.modules, "cutlass must NEVER be imported at runtime!"
+
+
+def test_mxfp4_mega_moe_2sm_ring_deadlock_and_wraparound() -> None:
+    """Regressions for 2-SM ring-buffer backpressure (H=256,I=2048 & H=512,I=3072) and bar_seq/gen wraparound."""
+    torch.manual_seed(2030)
+    dev = torch.device("cuda")
+    aux_stream = torch.cuda.Stream(device=dev, priority=-1)
+    ga = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+    gb = torch.randn((4096, 4096), dtype=torch.bfloat16, device=dev)
+    gc = torch.empty((4096, 4096), dtype=torch.bfloat16, device=dev)
+
+    # 1. High I/H ratio 2-SM shapes where old scheduler could lap ring_blocks and deadlock on l2_empty
+    for h_r, i_r in ((256, 2048), (512, 3072)):
+        e_r, k_r, t_r = 16, 8, 2048
+        mega_w, std_w = _make_weights_pair(e_r, h_r, i_r, dev, seed=1100 + h_r)
+        symm = ops.create_mxfp4_mega_moe_buffer(
+            None, max_num_tokens=t_r, hidden_size=h_r, intermediate_size=i_r,
+            num_local_experts=e_r, top_k=k_r, device=dev,
+        )
+        x = torch.randn((t_r, h_r), dtype=torch.bfloat16, device=dev) * 0.4
+        ids = _sample_zipf_topk(t_r, e_r, k_r, alpha=1.3, dev=dev, seed=1200 + h_r, tail_hot=True)
+        ws = torch.full((t_r, k_r), 1.0 / k_r, dtype=torch.float32, device=dev)
+        for _ in range(5):
+            with torch.cuda.stream(aux_stream):
+                torch.mm(ga, gb, out=gc)
+            out = ops.mxfp4_mega_moe(x, ids, ws, *mega_w, symm, block_n_override=64)
+        torch.cuda.synchronize()
+        ref = latent_moe_routed_ref(x, ids, ws, *std_w, expert_offset=0, swizzled=True)
+        _assert_ref_parity(out, ref, f"2-SM ring backpressure H={h_r} I={i_r} vs ref")
+
+    # 2. 32-bit bar_seq wraparound (0xFFFFFFF8 -> 0x0000000x) and 64-bit gen carry (0xFFFFFFFF -> 0x100000000)
+    e_w, h_w, i_w, k_w = 16, 512, 256, 4
+    mega_ww, std_ww = _make_weights_pair(e_w, h_w, i_w, dev, seed=1300)
+    symm_w = ops.create_mxfp4_mega_moe_buffer(
+        None, max_num_tokens=128, hidden_size=h_w, intermediate_size=i_w,
+        num_local_experts=e_w, top_k=k_w, device=dev,
+    )
+    x_w = torch.randn((128, h_w), dtype=torch.bfloat16, device=dev) * 0.4
+    ids_w = torch.randint(0, e_w, (128, k_w), dtype=torch.int32, device=dev)
+    ws_w = torch.softmax(torch.randn((128, k_w), dtype=torch.float32, device=dev), dim=-1)
+    ref_w = latent_moe_routed_ref(x_w, ids_w, ws_w, *std_ww, expert_offset=0, swizzled=True)
+
+    # Seed bar_seq = 0xFFFFFFF8 (-8), gen = 0x00000000_FFFFFFFE (low=-2, high=0)
+    symm_w.local_state[1] = -8
+    symm_w.local_state[2] = -2
+    symm_w.local_state[3] = 0
+    torch.cuda.synchronize()
+    for step, bn_w in enumerate((16, 64, 16, 64, 32, 64)):
+        out_w = ops.mxfp4_mega_moe(x_w, ids_w, ws_w, *mega_ww, symm_w, block_n_override=bn_w)
+        torch.cuda.synchronize()
+        _assert_ref_parity(out_w, ref_w, f"bar_seq/gen wrap step={step} bn={bn_w}")
+    # After 6 calls from gen=0xFFFFFFFE, gen must be 0x100000004 (high word == 1, low word == 4)!
+    assert symm_w.local_state[3].item() == 1 and symm_w.local_state[2].item() == 4, (
+        f"Expected 64-bit gen carry to (low=4, high=1), got {symm_w.local_state[:4].tolist()}"
+    )
 
 
 def test_mxfp4_mega_moe_ep1_concurrent_stream_no_deadlock() -> None:
@@ -879,5 +1018,6 @@ if __name__ == "__main__":
         test_mxfp4_mega_moe_ep1_zipf_and_extreme_skew()
         test_mxfp4_mega_moe_ep1_cuda_graph_and_multilayer()
         test_mxfp4_mega_moe_fail_fast_and_zero_cutlass()
+        test_mxfp4_mega_moe_2sm_ring_deadlock_and_wraparound()
         test_mxfp4_mega_moe_ep1_concurrent_stream_no_deadlock()
         print("ALL EP1 MXFP4 MEGA MOE TESTS PASSED!")

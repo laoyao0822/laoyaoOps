@@ -289,19 +289,33 @@ def test_kda_chunk_prefill() -> None:
     _assert_slot0_nan_untouched(ssm0, "chunk_prefill T=0")
     _assert_slot0_nan_untouched(ssm0_fb, "chunk_prefill T=0 fused")
 
-    # H == 1 with padded dim-1 stride on ssm_state (regression for P1-1)
-    ssm_h1 = torch.zeros((4, 2, 128, 128), dtype=torch.float32, device=dev)[:, :1, :, :]
+    # H == 1 with padded dim-1 stride on ssm_state (regression for P1-1): check exact FP32 reference!
+    ssm_h1_full = torch.zeros((4, 2, 128, 128), dtype=torch.float32, device=dev)
+    ssm_h1 = ssm_h1_full[:, :1, :, :]
+    ssm_h1_ref = ssm_h1.clone()
     q_h1 = torch.randn((16, 1, 128), dtype=torch.bfloat16, device=dev) * 0.4
+    k_h1 = torch.randn((16, 1, 128), dtype=torch.bfloat16, device=dev) * 0.4
+    v_h1 = torch.randn((16, 1, 128), dtype=torch.bfloat16, device=dev) * 0.4
+    g_h1 = torch.randn((16, 1, 128), dtype=torch.bfloat16, device=dev) * 0.4
     b_h1 = torch.randn((16, 1), dtype=torch.bfloat16, device=dev)
+    al_h1 = torch.zeros((1,), device=dev)
+    dt_h1 = torch.zeros((1, 128), device=dev)
+    cu_h1 = torch.tensor([0, 16], dtype=torch.int32, device=dev)
+    out_h1_idx = torch.tensor([1], dtype=torch.int32, device=dev)
+    in_h1_idx = torch.tensor([0], dtype=torch.int32, device=dev)
     o_h1 = ops.kda_chunk_prefill(
-        q_h1, q_h1, q_h1, q_h1, b_h1,
-        torch.zeros((1,), device=dev), torch.zeros((1, 128), device=dev),
-        ssm_h1,
-        torch.tensor([0, 16], dtype=torch.int32, device=dev),
-        torch.tensor([1], dtype=torch.int32, device=dev),
-        in_state_indices=torch.tensor([0], dtype=torch.int32, device=dev),
+        q_h1, k_h1, v_h1, g_h1, b_h1, al_h1, dt_h1,
+        ssm_h1, cu_h1, out_h1_idx, in_state_indices=in_h1_idx,
+    )
+    o_h1_ref = kda_chunk_prefill_ref(
+        q_h1, k_h1, v_h1, g_h1, b_h1, al_h1, dt_h1,
+        ssm_h1_ref, cu_h1, out_h1_idx, in_state_indices=in_h1_idx,
     )
     assert o_h1.shape == (16, 1, 128) and torch.isfinite(o_h1).all()
+    assert _cos_sim(o_h1, o_h1_ref) > 0.9995, f"H==1 padded stride cos={_cos_sim(o_h1, o_h1_ref)}"
+    assert _rel_l2(o_h1, o_h1_ref) < 2e-2, f"H==1 padded stride rel_l2={_rel_l2(o_h1, o_h1_ref)}"
+    assert _rel_l2(ssm_h1[1], ssm_h1_ref[1]) < 2e-2, f"H==1 padded stride state rel_l2={_rel_l2(ssm_h1[1], ssm_h1_ref[1])}"
+    assert (ssm_h1_full[:, 1:, :, :] == 0).all(), "H==1 padded stride mutated adjacent head slice"
 
     # Fail-fast checks
     _assert_raises(
@@ -1471,6 +1485,255 @@ def test_kda_deferred_jit_commit_verify() -> None:
     print("[PASS] test_kda_deferred_jit_commit_verify")
 
 
+def test_kda_non_divisible_and_extreme_varlen() -> None:
+    """Non-divisible T/B/Q sizes, extreme mixed-length varlen cu_seqlens, and multi-stream QSL cache safety."""
+    torch.manual_seed(915)
+    dev = torch.device("cuda")
+    h = 4
+    d_proj = h * 128
+    dim3 = 3 * d_proj
+
+    # 1. Extreme mixed-length varlen cu_seqlens on kda_chunk_prefill
+    cu_list = [0, 1, 3, 17, 63, 64, 65, 127, 255, 256, 257, 1023]
+    cu = torch.tensor(cu_list, dtype=torch.int32, device=dev)
+    t_total = cu_list[-1]
+    n_seqs = len(cu_list) - 1
+    q = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev) * 0.35
+    k = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev) * 0.35
+    v = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev) * 0.35
+    raw_g = torch.randn((t_total, h, 128), dtype=torch.bfloat16, device=dev) * 0.35
+    raw_beta = torch.randn((t_total, h), dtype=torch.bfloat16, device=dev)
+    a_log = torch.randn((h,), dtype=torch.float32, device=dev) * 0.4 - 1.0
+    dt_bias = torch.randn((h, 128), dtype=torch.float32, device=dev) * 0.2
+    in_idx = torch.arange(1, n_seqs + 1, dtype=torch.int32, device=dev)
+    out_idx = torch.arange(n_seqs + 1, 2 * n_seqs + 1, dtype=torch.int32, device=dev)
+
+    for s_dtype in (torch.float32, torch.bfloat16):
+        ssm = _make_ssm_state(2 * n_seqs + 4, h, s_dtype, dev)
+        ssm_ref = ssm.clone()
+        out = ops.kda_chunk_prefill(
+            q, k, v, raw_g, raw_beta, a_log, dt_bias, ssm, cu, out_idx, in_state_indices=in_idx,
+        )
+        ref = kda_chunk_prefill_ref(
+            q, k, v, raw_g, raw_beta, a_log, dt_bias, ssm_ref, cu, out_idx, in_state_indices=in_idx,
+        )
+        tol = 3.5e-2 if s_dtype == torch.bfloat16 else 2.5e-2
+        assert _cos_sim(out, ref) > 0.999, f"extreme varlen {s_dtype} cos={_cos_sim(out, ref)}"
+        assert _rel_l2(out, ref) < tol, f"extreme varlen {s_dtype} rel_l2={_rel_l2(out, ref)}"
+        for slot in range(n_seqs + 1, 2 * n_seqs + 1):
+            assert _rel_l2(ssm[slot], ssm_ref[slot]) < tol, f"extreme varlen {s_dtype} slot {slot}"
+        _assert_slot0_nan_untouched(ssm, f"extreme varlen {s_dtype}")
+
+    # 2. Non-divisible B on kda_fused_decode
+    w_conv = torch.randn((dim3, 4), dtype=torch.float32, device=dev) * 0.25
+    nw = torch.randn((128,), dtype=torch.float32, device=dev) * 0.25 + 1.0
+    for b_size in (1, 3, 7, 13, 31, 63, 65, 127, 193, 257):
+        s_dtype = torch.bfloat16 if (b_size % 3 == 0) else torch.float32
+        qkv = torch.randn((b_size, dim3), dtype=torch.bfloat16, device=dev) * 0.35
+        rg = torch.randn((b_size, d_proj), dtype=torch.bfloat16, device=dev) * 0.35
+        og = torch.randn((b_size, h, 128), dtype=torch.bfloat16, device=dev) * 0.35
+        rb = torch.randn((b_size, h), dtype=torch.bfloat16, device=dev)
+        cs = _make_conv_state(b_size + 2, 4, dim3, torch.bfloat16, "DS", dev)
+        ss = _make_ssm_state(b_size + 2, h, s_dtype, dev)
+        cs_ref, ss_ref = cs.clone(), ss.clone()
+        oidx = torch.arange(1, b_size + 1, dtype=torch.int32, device=dev)
+        out = ops.kda_fused_decode(
+            qkv, rb, og, w_conv, a_log, dt_bias, nw, cs, ss, oidx, raw_g=rg, conv_layout="DS",
+        )
+        ref = kda_fused_decode_ref(
+            qkv, rb, og, w_conv, a_log, dt_bias, nw, cs_ref, ss_ref, oidx, raw_g=rg, conv_layout="DS",
+        )
+        tol = 3e-2 if s_dtype == torch.bfloat16 else 2e-2
+        assert _cos_sim(out, ref) > 0.999, f"decode B={b_size} cos={_cos_sim(out, ref)}"
+        assert _rel_l2(out, ref) < tol, f"decode B={b_size} rel_l2={_rel_l2(out, ref)}"
+
+    # 3. Non-divisible B & Q on kda_recoverssm_verify + cross-stream _UNIFORM_QSL_CACHE isolation
+    s1 = torch.cuda.Stream(device=dev)
+    s2 = torch.cuda.Stream(device=dev)
+    for b_size, q_val in ((1, 1), (3, 3), (7, 5), (13, 7), (31, 3), (63, 5), (65, 1)):
+        t_tot = b_size * q_val
+        qkv = torch.randn((t_tot, dim3), dtype=torch.bfloat16, device=dev) * 0.35
+        rg = torch.randn((t_tot, d_proj), dtype=torch.bfloat16, device=dev) * 0.35
+        rb = torch.randn((t_tot, h), dtype=torch.bfloat16, device=dev)
+        cs = _make_conv_state(b_size + 2, 3 + q_val, dim3, torch.bfloat16, "DS", dev)
+        ss = _make_ssm_state(b_size + 2, h, torch.bfloat16, dev)
+        cs_ref, ss_ref = cs.clone(), ss.clone()
+        sidx = torch.arange(1, b_size + 1, dtype=torch.int32, device=dev)
+        ridx = torch.arange(b_size, dtype=torch.int32, device=dev)
+        corr = torch.zeros((b_size, h, q_val, 128), dtype=torch.float32, device=dev)
+        kg = torch.zeros((b_size, h, q_val, 256), dtype=torch.bfloat16, device=dev)
+        corr_ref, kg_ref = corr.clone(), kg.clone()
+        stream = s1 if (b_size & 1) else s2
+        with torch.cuda.stream(stream):
+            out = ops.kda_recoverssm_verify(
+                qkv, rb, w_conv, a_log, dt_bias, cs, ss, sidx, ridx, corr, kg,
+                raw_g=rg, conv_layout="DS",
+            )
+        stream.synchronize()
+        ref = kda_recoverssm_verify_ref(
+            qkv, rb, w_conv, a_log, dt_bias, cs_ref, ss_ref, sidx, ridx, corr_ref, kg_ref,
+            raw_g=rg, conv_layout="DS",
+        )
+        assert _cos_sim(out, ref) > 0.9985, f"verify B={b_size} Q={q_val} cos={_cos_sim(out, ref)}"
+        assert _rel_l2(out, ref) < 3.5e-2, f"verify B={b_size} Q={q_val} rel_l2={_rel_l2(out, ref)}"
+
+    print("[PASS] test_kda_non_divisible_and_extreme_varlen")
+
+
+def test_kda_pdl_chain_and_persistent_indexed_bf16() -> None:
+    """Verify persistent Variant 1A kIndexed=True BF16 output and back-to-back CUDA-Graph PDL chains."""
+    torch.manual_seed(916)
+    dev = torch.device("cuda")
+    h = 12
+    d_proj = h * 128
+    dim3 = 3 * d_proj
+
+    # 1. Persistent Variant 1A (BF16 ssm_state, SD conv_layout, kIndexed=True, BF16 output, B*H > gridDim.x)
+    b_size, q_val = 128, 4  # 128 * 12 = 1536 items > 148 * 5 = 740 CTAs -> multi-item persistent loop
+    t_tot = b_size * q_val
+    l2_flush = torch.empty((64 * 1024 * 1024,), dtype=torch.int32, device=dev)
+    w_conv = torch.randn((dim3, 4), dtype=torch.float32, device=dev) * 0.25
+    a_log = torch.randn((h,), dtype=torch.float32, device=dev) * 0.4 - 1.0
+    dt_bias = torch.randn((h, 128), dtype=torch.float32, device=dev) * 0.2
+    nw = torch.randn((128,), dtype=torch.float32, device=dev) * 0.25 + 1.0
+    sidx = torch.arange(1, b_size + 1, dtype=torch.int32, device=dev)
+    ridx = torch.arange(b_size, dtype=torch.int32, device=dev)
+
+    for fuse_onorm in (False, True):
+        perm = torch.randperm(t_tot, dtype=torch.int32, device=dev)
+        qkv = torch.randn((t_tot, dim3), dtype=torch.bfloat16, device=dev) * 0.35
+        rg = torch.randn((t_tot, d_proj), dtype=torch.bfloat16, device=dev) * 0.35
+        rb = torch.randn((t_tot, h), dtype=torch.bfloat16, device=dev)
+        og = torch.randn((t_tot, h, 128), dtype=torch.bfloat16, device=dev) * 0.35 if fuse_onorm else None
+        cs0 = _make_conv_state(b_size + 2, 3 + q_val, dim3, torch.bfloat16, "SD", dev)
+        ss0 = _make_ssm_state(b_size + 2, h, torch.bfloat16, dev)
+
+        qkv_g = qkv.index_select(0, perm.long())
+        rg_g = rg.index_select(0, perm.long())
+        rb_g = rb.index_select(0, perm.long())
+        og_g = og.index_select(0, perm.long()) if og is not None else None
+        corr_r = torch.zeros((b_size, h, q_val, 128), dtype=torch.float32, device=dev)
+        kg_r = torch.zeros((b_size, h, q_val, 256), dtype=torch.bfloat16, device=dev)
+        out_g = ops.kda_recoverssm_verify(
+            qkv_g, rb_g, w_conv, a_log, dt_bias, cs0.clone(), ss0, sidx, ridx, corr_r, kg_r,
+            raw_g=rg_g, o_gate=og_g, norm_weight=(nw if fuse_onorm else None), conv_layout="SD",
+        )
+        ref = torch.empty_like(out_g)
+        ref.index_copy_(0, perm.long(), out_g)
+        torch.cuda.synchronize()
+
+        for _ in range(10):
+            cs = cs0.clone()
+            corr = torch.zeros_like(corr_r)
+            kg = torch.zeros_like(kg_r)
+            l2_flush.zero_()
+            out = ops.kda_recoverssm_verify(
+                qkv, rb, w_conv, a_log, dt_bias, cs, ss0, sidx, ridx, corr, kg,
+                raw_g=rg, o_gate=og, norm_weight=(nw if fuse_onorm else None),
+                token_indx=perm, conv_layout="SD",
+            )
+            max_abs = (out.float() - ref.float()).abs().max().item()
+            assert max_abs < 2e-2, f"Variant 1A persistent indexed fuse_onorm={fuse_onorm} max_abs={max_abs}"
+            assert torch.equal(corr, corr_r), f"Variant 1A persistent indexed corr mismatch"
+
+    # 2. Back-to-back CUDA-Graph PDL chain: verify(1B & 2B) -> commit -> verify
+    s = torch.cuda.Stream(device=dev)
+    for s_dtype in (torch.bfloat16, torch.float32):
+        bc, qc = 32, 4
+        tc = bc * qc
+        qkv1 = torch.randn((tc, dim3), dtype=torch.bfloat16, device=dev) * 0.35
+        qkv2 = torch.randn((tc, dim3), dtype=torch.bfloat16, device=dev) * 0.35
+        rg_c = torch.randn((tc, d_proj), dtype=torch.bfloat16, device=dev) * 0.35
+        rb_c = torch.randn((tc, h), dtype=torch.bfloat16, device=dev)
+        si_c = torch.arange(1, bc + 1, dtype=torch.int32, device=dev)
+        ri_c = torch.arange(bc, dtype=torch.int32, device=dev)
+        cl_c = torch.full((bc,), qc, dtype=torch.int32, device=dev)
+        cs0 = _make_conv_state(bc + 4, 3 + qc, dim3, torch.bfloat16, "DS", dev)
+        ss0 = _make_ssm_state(bc + 4, h, s_dtype, dev)
+
+        # Synchronized ground truth
+        cs_s, ss_s = cs0.clone(), ss0.clone()
+        corr_s = torch.zeros((bc, h, qc, 128), dtype=torch.float32, device=dev)
+        kg_s = torch.zeros((bc, h, qc, 256), dtype=torch.bfloat16, device=dev)
+        tbl_s = ops.pack_kda_recoverssm_commit_table([cs_s], [ss_s], [corr_s], [kg_s], [a_log], [dt_bias], conv_layout="DS")
+        ops.kda_recoverssm_verify(qkv1, rb_c, w_conv, a_log, dt_bias, cs_s, ss_s, si_c, ri_c, corr_s, kg_s, raw_g=rg_c, conv_layout="DS")
+        torch.cuda.synchronize()
+        ops.kda_recoverssm_commit(si_c, si_c, ri_c, cl_c, table=tbl_s)
+        torch.cuda.synchronize()
+        out_sync = ops.kda_recoverssm_verify(qkv2, rb_c, w_conv, a_log, dt_bias, cs_s, ss_s, si_c, ri_c, corr_s, kg_s, raw_g=rg_c, conv_layout="DS")
+        torch.cuda.synchronize()
+
+        # CUDA-Graph chained (zero CPU gap -> full hardware PDL chain!)
+        cs_w, ss_w = cs0.clone(), ss0.clone()
+        corr_w = torch.zeros_like(corr_s)
+        kg_w = torch.zeros_like(kg_s)
+        out1_w = torch.empty((tc, h, 128), dtype=torch.bfloat16, device=dev)
+        out2_w = torch.empty((tc, h, 128), dtype=torch.bfloat16, device=dev)
+        tbl_w = ops.pack_kda_recoverssm_commit_table([cs_w], [ss_w], [corr_w], [kg_w], [a_log], [dt_bias], conv_layout="DS")
+        with torch.cuda.stream(s):
+            ops.kda_recoverssm_verify(qkv1, rb_c, w_conv, a_log, dt_bias, cs_w, ss_w, si_c, ri_c, corr_w, kg_w, raw_g=rg_c, conv_layout="DS", out=out1_w)
+            ops.kda_recoverssm_commit(si_c, si_c, ri_c, cl_c, table=tbl_w)
+            ops.kda_recoverssm_verify(qkv2, rb_c, w_conv, a_log, dt_bias, cs_w, ss_w, si_c, ri_c, corr_w, kg_w, raw_g=rg_c, conv_layout="DS", out=out2_w)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            ops.kda_recoverssm_verify(qkv1, rb_c, w_conv, a_log, dt_bias, cs_w, ss_w, si_c, ri_c, corr_w, kg_w, raw_g=rg_c, conv_layout="DS", out=out1_w)
+            ops.kda_recoverssm_commit(si_c, si_c, ri_c, cl_c, table=tbl_w)
+            ops.kda_recoverssm_verify(qkv2, rb_c, w_conv, a_log, dt_bias, cs_w, ss_w, si_c, ri_c, corr_w, kg_w, raw_g=rg_c, conv_layout="DS", out=out2_w)
+        for _ in range(15):
+            cs_w.copy_(cs0)
+            ss_w.copy_(ss0)
+            torch.cuda.synchronize()
+            g.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out2_w, out_sync), f"PDL chain {s_dtype} verify->commit->verify out mismatch"
+            assert torch.equal(cs_w[1:], cs_s[1:]), f"PDL chain {s_dtype} verify->commit->verify cs mismatch"
+            assert torch.equal(ss_w[1:], ss_s[1:]), f"PDL chain {s_dtype} verify->commit->verify ss mismatch"
+
+    # 3. Back-to-back CUDA-Graph PDL chain: chunk_prefill (segmented scan T=1400) -> fused_decode
+    t_pf = 1400
+    qp = torch.randn((t_pf, h, 128), dtype=torch.bfloat16, device=dev) * 0.3
+    kp = torch.randn((t_pf, h, 128), dtype=torch.bfloat16, device=dev) * 0.3
+    vp = torch.randn((t_pf, h, 128), dtype=torch.bfloat16, device=dev) * 0.3
+    gp = torch.randn((t_pf, h, 128), dtype=torch.bfloat16, device=dev) * 0.3
+    bp = torch.randn((t_pf, h), dtype=torch.bfloat16, device=dev)
+    cu_p = torch.tensor([0, t_pf], dtype=torch.int32, device=dev)
+    idx_p = torch.tensor([1], dtype=torch.int32, device=dev)
+    qkv_d = torch.randn((1, dim3), dtype=torch.bfloat16, device=dev) * 0.3
+    rg_d = torch.randn((1, d_proj), dtype=torch.bfloat16, device=dev) * 0.3
+    og_d = torch.randn((1, h, 128), dtype=torch.bfloat16, device=dev) * 0.3
+    rb_d = torch.randn((1, h), dtype=torch.bfloat16, device=dev)
+    cs_p0 = _make_conv_state(4, 4, dim3, torch.bfloat16, "SD", dev)
+    ss_p0 = _make_ssm_state(4, h, torch.float32, dev)
+
+    cs_ps, ss_ps = cs_p0.clone(), ss_p0.clone()
+    ops.kda_chunk_prefill(qp, kp, vp, gp, bp, a_log, dt_bias, ss_ps, cu_p, idx_p)
+    torch.cuda.synchronize()
+    out_ds = ops.kda_fused_decode(qkv_d, rb_d, og_d, w_conv, a_log, dt_bias, nw, cs_ps, ss_ps, idx_p, raw_g=rg_d)
+    torch.cuda.synchronize()
+
+    cs_pw, ss_pw = cs_p0.clone(), ss_p0.clone()
+    out_pfw = torch.empty((t_pf, h, 128), dtype=torch.bfloat16, device=dev)
+    out_dw = torch.empty((1, h, 128), dtype=torch.bfloat16, device=dev)
+    with torch.cuda.stream(s):
+        ops.kda_chunk_prefill(qp, kp, vp, gp, bp, a_log, dt_bias, ss_pw, cu_p, idx_p, out=out_pfw)
+        ops.kda_fused_decode(qkv_d, rb_d, og_d, w_conv, a_log, dt_bias, nw, cs_pw, ss_pw, idx_p, raw_g=rg_d, out=out_dw)
+    torch.cuda.synchronize()
+    gp_cg = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gp_cg, stream=s):
+        ops.kda_chunk_prefill(qp, kp, vp, gp, bp, a_log, dt_bias, ss_pw, cu_p, idx_p, out=out_pfw)
+        ops.kda_fused_decode(qkv_d, rb_d, og_d, w_conv, a_log, dt_bias, nw, cs_pw, ss_pw, idx_p, raw_g=rg_d, out=out_dw)
+    for _ in range(10):
+        cs_pw.copy_(cs_p0)
+        ss_pw.copy_(ss_p0)
+        torch.cuda.synchronize()
+        gp_cg.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_dw, out_ds), "PDL chain chunk_prefill(seg)->fused_decode out mismatch"
+
+    print("[PASS] test_kda_pdl_chain_and_persistent_indexed_bf16")
+
+
 def main() -> None:
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported at runtime"
     status = ops.aot_status()
@@ -1499,6 +1762,8 @@ def main() -> None:
     test_full_kimi_k31p_kda_layer_cross_consistency()
     test_kda_cuda_graphs()
     test_kda_deferred_jit_commit_verify()
+    test_kda_non_divisible_and_extreme_varlen()
+    test_kda_pdl_chain_and_persistent_indexed_bf16()
     assert "cutlass" not in sys.modules, "cutlass must NOT be imported during execution"
     print("ALL KDA + RECOVERSSM E2E TESTS PASSED!")
 

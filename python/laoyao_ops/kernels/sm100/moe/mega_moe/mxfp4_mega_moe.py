@@ -33,11 +33,18 @@ MAX_EP_SIZE = 8
 
 def _compute_act_ring_blocks(hidden_size: int, inter_size: int, block_n: int) -> int:
     _ = block_n
+    max_clusters = 96
     b1 = inter_size // 128
     b2 = ((hidden_size // 128) + 1) // 2
     target = 48
-    warmup_fc1 = (b1 + b2 - 1) // b2 + 1
-    min_safe = (96 * (warmup_fc1 + 1) + b1 - 1) // b1 + (_INFO_DEPTH_2SM * 96 + b1 + b2 - 1) // (b1 + b2) + 8
+    lead_v = (max_clusters + b2 - 1) // b2 + 1
+    warmup_fc1 = (lead_v * b1 + max_clusters - 1) // max_clusters + 1
+    min_safe = (
+        lead_v
+        + (max_clusters * (warmup_fc1 + 1) + b1 - 1) // b1
+        + (_INFO_DEPTH_2SM * max_clusters + b1 + b2 - 1) // (b1 + b2)
+        + 8
+    )
     return target if target >= min_safe else min_safe
 
 
@@ -72,6 +79,8 @@ def mxfp4_mega_moe_symm_bytes(
     two_st = 2 * slot_tokens
     comb_bytes = 2 * max_num_tokens * hidden_size * 4
     e_glob = ep_size * num_local_experts
+    if top_k > e_glob:
+        raise ValueError(f"top_k ({top_k}) must be <= ep_size * num_local_experts ({e_glob})")
     pull_src_stride = (max_num_tokens * top_k) if e_glob <= 32 else max_num_tokens
     off = 0
     off = _align_up_1024(off + two_st * hidden_size)               # dispatch_x

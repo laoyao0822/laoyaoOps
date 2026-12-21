@@ -311,11 +311,11 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t tx_bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
                ::"r"(to_shared(bar)), "r"(tx_bytes)
                : "memory");
 }
@@ -334,7 +334,7 @@ __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t parity) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
       "@!p bra WAIT_CTA_%=;\n\t"
       "}"
       ::"r"(to_shared(bar)), "r"(parity)
@@ -1307,11 +1307,13 @@ sparse_mla_fp8_kernel(
         }
         issue_part1(st, pr);
         cp_async_wait_group<1>();
+        fence_proxy_async_shared();
         mbar_arrive(&smem.mbar_kv_full_p0[st]);
         if (c + 1u < num_chunks) {
           pr = prefetch_chunk(topk_row, split_start, split_end, c + 1u);
         }
         cp_async_wait_group<0>();
+        fence_proxy_async_shared();
         mbar_arrive(&smem.mbar_kv_full_p1[st]);
         ++kv_seq;
       }
@@ -1377,6 +1379,7 @@ sparse_mla_fp8_kernel(
           }
           cp_async_commit();
           cp_async_wait_group<0>();
+          fence_proxy_async_shared();
           mbar_arrive(&smem.mbar_pe_full);
           ++pe_seq;
         }

@@ -302,11 +302,11 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t tx_bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
                ::"r"(to_shared(bar)), "r"(tx_bytes)
                : "memory");
 }
@@ -316,7 +316,7 @@ __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t parity) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
       "@!p bra WAIT_CTA_%=;\n\t"
       "}"
       ::"r"(to_shared(bar)), "r"(parity)
@@ -1148,6 +1148,7 @@ sparse_mla_bf16_kernel(const SparseMlaBf16Params p, __grid_constant__ const CUte
         }
         // Signal d=0 as soon as 1st of 4 in-flight groups lands, then issue K_pe (144 KiB pipeline!)
         cp_async_wait_group<3>();
+        fence_proxy_async_shared();
         mbar_arrive(&smem.mbar_v_full[0]);
 
         if (chunk_seq > 0u) {
@@ -1167,12 +1168,16 @@ sparse_mla_bf16_kernel(const SparseMlaBf16Params p, __grid_constant__ const CUte
         }
         cp_async_commit();
         cp_async_wait_group<3>();
+        fence_proxy_async_shared();
         mbar_arrive(&smem.mbar_v_full[1]);
         cp_async_wait_group<2>();
+        fence_proxy_async_shared();
         mbar_arrive(&smem.mbar_v_full[2]);
         cp_async_wait_group<1>();
+        fence_proxy_async_shared();
         mbar_arrive(&smem.mbar_v_full[3]);
         cp_async_wait_group<0>();
+        fence_proxy_async_shared();
         mbar_arrive(&smem.mbar_pe_full);
         ++chunk_seq;
       }

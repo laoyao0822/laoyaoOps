@@ -152,7 +152,7 @@ class MegaMoESymmBuffer:
     device: torch.device
     peer_ptrs_cpu: torch.Tensor   # CPU int64[ep_size], 1024B aligned
     mc_base: int                  # NVSwitch multicast base (1024B aligned) or 0
-    local_state: torch.Tensor     # CUDA int32[8]: [0]=grid_cnt, [1]=phase_flag, [2]=gen
+    local_state: torch.Tensor     # CUDA int32[8]: [0]=grid_cnt, [1]=phase_flag, [2..3]=uint64 gen
     workspace: torch.Tensor       # CUDA uint8[ws_bytes]
     _raw_symm: torch.Tensor       # keeps symmetric allocation alive
     _symm_hdl: Any                # keeps PyTorch symmetric memory handle alive
@@ -208,14 +208,25 @@ def create_mxfp4_mega_moe_buffer(
         ep_rank = dist.get_rank(ep_group)
     if ep_size < 1 or ep_size > MAX_EP_SIZE:
         raise ValueError(f"create_mxfp4_mega_moe_buffer: ep_size={ep_size} must be in [1, {MAX_EP_SIZE}]")
+    e_glob = ep_size * num_local_experts
+    if top_k > e_glob:
+        raise ValueError(
+            f"create_mxfp4_mega_moe_buffer: top_k ({top_k}) must be <= ep_size * num_local_experts ({e_glob})"
+        )
 
     symm_bytes = mxfp4_mega_moe_symm_bytes(ep_size, max_num_tokens, hidden_size, top_k, num_local_experts)
     ws_bytes = mxfp4_mega_moe_workspace_bytes(
         ep_size, max_num_tokens, top_k, num_local_experts, hidden_size, intermediate_size
     )
 
+    local_state = torch.zeros((8,), dtype=torch.int32, device=dev)
+    workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=dev)
+    dummy_u8 = torch.empty((1,), dtype=torch.uint8, device=dev)
+    dummy_bf16 = torch.empty((1, 1), dtype=torch.bfloat16, device=dev)
+
     if ep_size == 1:
         raw_symm = torch.zeros((symm_bytes + 1024,), dtype=torch.uint8, device=dev)
+        torch.cuda.synchronize(dev)
         base0 = raw_symm.data_ptr()
         pad = (1024 - (base0 & 1023)) & 1023
         peer_ptrs_cpu = torch.tensor([base0 + pad], dtype=torch.int64, device="cpu")
@@ -245,11 +256,6 @@ def create_mxfp4_mega_moe_buffer(
         peer_ptrs_cpu = torch.tensor(aligned_ptrs, dtype=torch.int64, device="cpu")
         raw_mc = int(symm_hdl.multicast_ptr)
         mc_base = (raw_mc + pad) if (use_multicast and raw_mc != 0 and ((raw_mc + pad) & 1023) == 0) else 0
-
-    local_state = torch.zeros((8,), dtype=torch.int32, device=dev)
-    workspace = torch.empty((ws_bytes,), dtype=torch.uint8, device=dev)
-    dummy_u8 = torch.empty((1,), dtype=torch.uint8, device=dev)
-    dummy_bf16 = torch.empty((1, 1), dtype=torch.bfloat16, device=dev)
 
     return MegaMoESymmBuffer(
         ep_rank=ep_rank,
@@ -304,7 +310,7 @@ def mxfp4_mega_moe(
     """
     if not isinstance(x, torch.Tensor) or not x.is_cuda or x.dtype != torch.bfloat16:
         raise ValueError("mxfp4_mega_moe requires CUDA bfloat16 input x [T_local, H]")
-    _check_row_major_2d("mxfp4_mega_moe", "x", x, align_bytes=8, stride_div=4)
+    _check_row_major_2d("mxfp4_mega_moe", "x", x, align_bytes=16, stride_div=8)
     dev = x.device
     if dev != symm_buf.device:
         raise ValueError(f"mxfp4_mega_moe: x device {dev} != symm_buf.device {symm_buf.device}")
@@ -378,7 +384,7 @@ def mxfp4_mega_moe(
     if residual is not None:
         if not isinstance(residual, torch.Tensor) or not residual.is_cuda or residual.device != dev or residual.dtype != torch.bfloat16:
             raise ValueError("mxfp4_mega_moe: residual must be CUDA bfloat16 [T_local, H]")
-        _check_row_major_2d("mxfp4_mega_moe", "residual", residual, align_bytes=8, stride_div=4)
+        _check_row_major_2d("mxfp4_mega_moe", "residual", residual, align_bytes=16, stride_div=8)
         if residual.shape != (t_local, h):
             raise ValueError(f"mxfp4_mega_moe: residual shape {tuple(residual.shape)} != {(t_local, h)}")
         res_arg = residual
@@ -392,7 +398,7 @@ def mxfp4_mega_moe(
     else:
         if not isinstance(out, torch.Tensor) or not out.is_cuda or out.device != dev or out.dtype != torch.bfloat16:
             raise ValueError("mxfp4_mega_moe: out must be CUDA bfloat16 [T_local, H]")
-        _check_row_major_2d("mxfp4_mega_moe", "out", out, align_bytes=8, stride_div=4, is_output=True)
+        _check_row_major_2d("mxfp4_mega_moe", "out", out, align_bytes=16, stride_div=8, is_output=True)
         if out.shape != (t_local, h):
             raise ValueError(f"mxfp4_mega_moe: out shape {tuple(out.shape)} != {(t_local, h)}")
         out_t = out

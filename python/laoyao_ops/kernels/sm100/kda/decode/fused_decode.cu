@@ -406,7 +406,7 @@ __device__ __forceinline__ void fence_async_shared_read_drain(const float2 h[8])
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" :: "r"(to_shared(bar)) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" :: "r"(to_shared(bar)) : "memory");
 #endif
 }
 
@@ -424,7 +424,7 @@ __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t phase) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "LAB_WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra LAB_WAIT_CTA_%=;\n\t"
       "}"
       :: "r"(addr), "r"(phase) : "memory");
@@ -1278,11 +1278,6 @@ void kda_decode_cluster_kernel(const __grid_constant__ KdaDecodeParams p) {
         int64_t(b) * p.g_row_stride + int64_t(h) * p.g_head_stride + tid];
   }
 
-  // All input loads issued; safe to release PDL dependents (dependents only prefetch read-only weights before pdl_wait)
-  if (tid == 0u) {
-    pdl_launch_dependents();
-  }
-
   // Convert conv taps at first use
   if (use_init && !p.conv_is_fp32) {
     q_h0 = bf16_bits_to_f32(q_b0);
@@ -1478,14 +1473,14 @@ void kda_decode_cluster_kernel(const __grid_constant__ KdaDecodeParams p) {
   }
 
   if (partition == 0u) {
+    mbar_wait_cluster(&sm.out_mbar, 0u);
 #if LAOYAO_KDA_OUT_MXFP8
-    // Commit Q/K conv_state taps before mbar_wait_cluster (already past cluster_wait):
-    // hides wait latency and frees 6 live registers before MXFP8 epilogue (0 spills!).
+    // Commit Q/K conv_state taps after mbar_wait_cluster (peer CTAs finished reading conv_state)
+    // and before MXFP8 epilogue so tap registers die early (0 spills!).
     const int64_t q_ch = int64_t(h) * kDim + tid;
     store_conv_taps(p, out_slot, q_ch, q_h1, q_h2, *reinterpret_cast<const __nv_bfloat16*>(&xq_raw));
     store_conv_taps(p, out_slot, d_proj + q_ch, k_h1, k_h2, *reinterpret_cast<const __nv_bfloat16*>(&xk_raw));
 #endif
-    mbar_wait_cluster(&sm.out_mbar, 0u);
     const float sumsq = compute_sumsq_128_nobar(sm.s_o, lane);
     const float rstd = rsqrt_fast(sumsq * (1.0f / 128.0f) + p.norm_eps);
     const float nw = p.nw_is_fp32 ? nw_f_raw : bf16_bits_to_f32(nw_bf_raw);
@@ -1502,6 +1497,10 @@ void kda_decode_cluster_kernel(const __grid_constant__ KdaDecodeParams p) {
     store_conv_taps(p, out_slot, q_ch, q_h1, q_h2, *reinterpret_cast<const __nv_bfloat16*>(&xq_raw));
     store_conv_taps(p, out_slot, d_proj + q_ch, k_h1, k_h2, *reinterpret_cast<const __nv_bfloat16*>(&xk_raw));
 #endif
+  }
+  named_bar_sync<1, 128>();
+  if (tid == 0u) {
+    pdl_launch_dependents();
   }
 }
 
@@ -1783,10 +1782,6 @@ void kda_decode_cluster2_kernel(const __grid_constant__ KdaDecodeParams p) {
         int64_t(b) * p.g_row_stride + int64_t(h) * p.g_head_stride + tid];
   }
 
-  if (tid == 0u) {
-    pdl_launch_dependents();
-  }
-
   if (use_init && !p.conv_is_fp32) {
     q_h0 = bf16_bits_to_f32(q_b0);
     q_h1 = bf16_bits_to_f32(q_b1);
@@ -1945,14 +1940,14 @@ void kda_decode_cluster2_kernel(const __grid_constant__ KdaDecodeParams p) {
   }
 
   if (partition == 0u) {
+    mbar_wait_cluster(&sm.out_mbar, 0u);
 #if LAOYAO_KDA_OUT_MXFP8
-    // Commit Q/K conv_state taps before mbar_wait_cluster (already past cluster_wait):
-    // hides wait latency and frees 6 live registers before MXFP8 epilogue (0 spills!).
+    // Commit Q/K conv_state taps after mbar_wait_cluster (peer CTAs finished reading conv_state)
+    // and before MXFP8 epilogue so tap registers die early (0 spills!).
     const int64_t q_ch = int64_t(h) * kDim + tid;
     store_conv_taps(p, out_slot, q_ch, q_h1, q_h2, *reinterpret_cast<const __nv_bfloat16*>(&xq_raw));
     store_conv_taps(p, out_slot, d_proj + q_ch, k_h1, k_h2, *reinterpret_cast<const __nv_bfloat16*>(&xk_raw));
 #endif
-    mbar_wait_cluster(&sm.out_mbar, 0u);
     const float sumsq = compute_sumsq_128_nobar(sm.s_o, lane);
     const float rstd = rsqrt_fast(sumsq * (1.0f / 128.0f) + p.norm_eps);
     const float nw = p.nw_is_fp32 ? nw_f_raw : bf16_bits_to_f32(nw_bf_raw);
@@ -1969,6 +1964,10 @@ void kda_decode_cluster2_kernel(const __grid_constant__ KdaDecodeParams p) {
     store_conv_taps(p, out_slot, q_ch, q_h1, q_h2, *reinterpret_cast<const __nv_bfloat16*>(&xq_raw));
     store_conv_taps(p, out_slot, d_proj + q_ch, k_h1, k_h2, *reinterpret_cast<const __nv_bfloat16*>(&xk_raw));
 #endif
+  }
+  named_bar_sync<1, 128>();
+  if (tid == 0u) {
+    pdl_launch_dependents();
   }
 }
 
@@ -2163,9 +2162,6 @@ void kda_decode_wide_kernel(const __grid_constant__ KdaDecodeParams p) {
   }
 
   __syncthreads();
-  if (tid == 0u) {
-    pdl_launch_dependents();
-  }
 
   if (section == 0u) {
     const float q_sum = (sm.s_red[0] + sm.s_red[2]) + (sm.s_red[1] + sm.s_red[3]);
@@ -2261,6 +2257,10 @@ void kda_decode_wide_kernel(const __grid_constant__ KdaDecodeParams p) {
 #else
     p.out[int64_t(b) * p.out_row_stride + int64_t(h) * p.out_head_stride + ch] = __float2bfloat16(y);
 #endif
+  }
+  __syncthreads();
+  if (tid == 0u) {
+    pdl_launch_dependents();
   }
 }
 
@@ -2371,9 +2371,6 @@ void kda_decode_ws_kernel(const __grid_constant__ KdaDecodeParams p) {
   }
   __syncthreads();
   pdl_wait();
-  if (tid == 0u) {
-    pdl_launch_dependents();
-  }
 
   if (tid < 256u) {
     // --- Scan Group (256 threads = 8 warps) ---
@@ -2736,6 +2733,10 @@ void kda_decode_ws_kernel(const __grid_constant__ KdaDecodeParams p) {
 
       mbar_arrive(&sm.ops_full[w][oslot]);
     }
+  }
+  __syncthreads();
+  if (tid == 0u) {
+    pdl_launch_dependents();
   }
 }
 

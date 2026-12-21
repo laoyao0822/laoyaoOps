@@ -20,6 +20,7 @@ from laoyao_ops._core.registry import StaticKey, canonicalize_key
 from laoyao_ops.api.comm import (
     LamportCommBuffer,
     _get_empty_i32,
+    _validate_barrier_slot,
     _validate_dst_row_indices,
     _validate_max_ctas,
 )
@@ -57,6 +58,7 @@ def lamport_all_gather_mxfp8(
     out_q_mc_ptr: Optional[int] = None,
     out_sf_mc_ptr: Optional[int] = None,
     max_ctas: Optional[int] = None,
+    barrier_slot: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Native joint MNNVL Lamport AllGather for OCP MXFP8 (`x_q` + linear `x_sf`).
 
@@ -101,6 +103,9 @@ def lamport_all_gather_mxfp8(
         max_ctas: Optional positive int capping launched CTAs (e.g. `24` or `32` to reserve
             SMs for a concurrent compute stream; must match across all ranks in `comm_buf`).
             `None` uses the regime default.
+        barrier_slot: Isolated NVSwitch exit barrier slot in `[0, 7]` for Path A Direct MC
+            (`out_q_mc_ptr`/`out_sf_mc_ptr` set), enabling concurrent multi-stream Direct MC
+            collectives on the same `comm_buf` without barrier cross-talk (default `0`).
 
     Returns:
         `(out_q, out_sf)`.
@@ -113,6 +118,7 @@ def lamport_all_gather_mxfp8(
     if not isinstance(swizzled, bool):
         raise ValueError(f"{op_name}: swizzled must be a bool, got {type(swizzled).__name__}")
     max_ctas_i = _validate_max_ctas(op_name, max_ctas)
+    barrier_slot_i = _validate_barrier_slot(op_name, barrier_slot)
 
     use_direct_mc = (out_q_mc_ptr is not None) or (out_sf_mc_ptr is not None)
     if use_direct_mc:
@@ -291,5 +297,6 @@ def lamport_all_gather_mxfp8(
         0 if out_sf_mc_ptr is None else out_sf_mc_ptr,
         comm_buf.num_stages,
         max_ctas_i,
+        barrier_slot_i,
     )
     return out_q_buf, out_sf_buf

@@ -634,3 +634,91 @@ def test_compute_logprobs_fail_fast_contracts() -> None:
         compute_logprobs(logits, ids, top_k=4, out_top_logprobs=torch.empty((4, 4), dtype=torch.bfloat16, device=dev))
     with pytest.raises(ValueError):
         compute_logprobs(logits, ids, top_k=4, out_top_logprobs=torch.empty((4, 8), dtype=torch.float32, device=dev)[:, ::2])
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("b,v", [(1, 17), (3, 257), (7, 4099), (13, 8209), (31, 16411), (127, 65537), (297, 16411)])
+def test_compute_logprobs_non_divisible_b_and_prime_v(dtype: torch.dtype, b: int, v: int) -> None:
+    """Verify exact FP64 parity on non-divisible B and prime V across Single-CTA and Split-V."""
+    torch.manual_seed(3100 + b * 13 + v)
+    dev = torch.device("cuda")
+    logits = torch.randn((b, v), dtype=dtype, device=dev) * 3.0
+    ids = torch.randint(0, v, (b,), dtype=torch.int32, device=dev)
+    for top_k in (0, 16):
+        res = compute_logprobs(logits, ids, top_k=top_k)
+        ref_slp, ref_ids, ref_tlp = _compute_logprobs_ref(logits, ids, top_k=top_k)
+        if top_k == 0:
+            _assert_logprobs_close(res, ref_slp, f"prime {dtype} B={b} V={v} k=0")
+        else:
+            _assert_logprobs_close(res[0], ref_slp, f"prime {dtype} B={b} V={v} k={top_k}")
+            assert torch.equal(res[1], ref_ids), f"prime top_ids mismatch {dtype} B={b} V={v}"
+            _assert_logprobs_close(res[2], ref_tlp, f"prime tlp {dtype} B={b} V={v} k={top_k}")
+
+
+@pytest.mark.parametrize("b,v", [(8, 16384), (300, 8192)])  # Split-V and Single-CTA
+@pytest.mark.parametrize("top_k", [0, 20])
+def test_compute_logprobs_pdl_chained_producer_and_aux_stream(b: int, v: int, top_k: int) -> None:
+    """Verify PDL-chained producer (dspark_markov -> compute_logprobs) has zero stale-read race
+    in both Single-CTA and Split-V modes, including CUDA Graph capture and high-priority aux_stream."""
+    from laoyao_ops.api._dspark_markov import dspark_markov_sample_step
+
+    torch.manual_seed(4200 + b + v + top_k)
+    dev = torch.device("cuda")
+    r = 512
+    w1 = (torch.randn((v, r), device=dev) * (r ** -0.5)).to(torch.bfloat16)
+    w2 = (torch.randn((v, r), device=dev) * (r ** -0.5)).to(torch.bfloat16)
+    prev = torch.randint(0, v, (b,), dtype=torch.int32, device=dev)
+    base = (torch.randn((b, v), device=dev) * 2.0).to(torch.bfloat16)
+
+    draft_logits = torch.empty((b, v), dtype=torch.bfloat16, device=dev)
+    sampled_tok = torch.empty((b,), dtype=torch.int32, device=dev)
+    out_slp = torch.empty((b,), dtype=torch.float32, device=dev)
+    out_ti = torch.empty((b, top_k), dtype=torch.int32, device=dev) if top_k > 0 else None
+    out_tl = torch.empty((b, top_k), dtype=torch.float32, device=dev) if top_k > 0 else None
+
+    main_stream = torch.cuda.Stream()
+    aux_stream = torch.cuda.Stream(priority=-1)
+    a_aux = torch.randn((512, 512), dtype=torch.bfloat16, device=dev)
+    b_aux = torch.randn((512, 512), dtype=torch.bfloat16, device=dev)
+
+    # Warmup on main_stream
+    main_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(main_stream):
+        dspark_markov_sample_step(prev, w1, w2, base, out_token_ids=sampled_tok, out_draft_logits=draft_logits)
+        compute_logprobs(
+            draft_logits, sampled_tok, top_k=top_k,
+            out_sampled_logprobs=out_slp, out_top_ids=out_ti, out_top_logprobs=out_tl,
+        )
+    main_stream.synchronize()
+
+    # Capture PDL-chained producer -> compute_logprobs into a CUDA Graph
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=main_stream):
+        dspark_markov_sample_step(prev, w1, w2, base, out_token_ids=sampled_tok, out_draft_logits=draft_logits)
+        compute_logprobs(
+            draft_logits, sampled_tok, top_k=top_k,
+            out_sampled_logprobs=out_slp, out_top_ids=out_ti, out_top_logprobs=out_tl,
+        )
+
+    # Poison outputs/intermediates before each replay so any missing pdl_wait() reads stale garbage!
+    for it in range(10):
+        prev.copy_(torch.randint(0, v, (b,), dtype=torch.int32, device=dev))
+        base.copy_((torch.randn((b, v), device=dev) * 2.5).to(torch.bfloat16))
+        draft_logits.fill_(-99.0)
+        sampled_tok.fill_(0)
+        out_slp.fill_(123.0)
+        if top_k > 0:
+            out_ti.fill_(-1)
+            out_tl.fill_(123.0)
+
+        with torch.cuda.stream(aux_stream):
+            _ = torch.matmul(a_aux, b_aux)
+        with torch.cuda.stream(main_stream):
+            graph.replay()
+        torch.cuda.synchronize()
+
+        ref_slp, ref_ids, ref_tlp = _compute_logprobs_ref(draft_logits, sampled_tok, top_k=top_k)
+        _assert_logprobs_close(out_slp, ref_slp, f"PDL chain B={b} V={v} k={top_k} it={it}")
+        if top_k > 0:
+            assert torch.equal(out_ti, ref_ids), f"PDL chain top_ids mismatch B={b} V={v} k={top_k} it={it}"
+            _assert_logprobs_close(out_tl, ref_tlp, f"PDL chain top_lp B={b} V={v} k={top_k} it={it}")

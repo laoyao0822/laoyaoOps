@@ -359,6 +359,147 @@ def test_fail_fast_contracts() -> None:
     print("[PASS] Fail-fast contracts (dtype/device/alignment/aliasing/missing bundle, zero cutlass)")
 
 
+def test_pdl_chained_b_producer() -> None:
+    """Verify PDL ordering when a predecessor kernel produces B (or A) right before skinny_bf16_gemm,
+    and when skinny_bf16_gemm feeds a downstream PDL consumer across all 5 kernel families."""
+    import laoyao_ops as ops
+
+    torch.manual_seed(505)
+    dev = torch.device("cuda")
+
+    # Few-CTA PDL producer (`skinny_bf16_gemm` writing B of shape (N, K)) leaves SMs free so
+    # hardware PDL launches consumer CTAs while producer is still running -> catches missing/split
+    # `pdl_wait()` on B AND premature `pdl_launch_dependents()` in all 5 compute kernels!
+    b_prod_cases = [
+        ("gemv_m1", 1, 1536, 512),
+        ("gemv_m4", 4, 1536, 512),
+        ("warp_splitk_m8", 8, 1536, 512),
+        ("warp_splitk_m16", 16, 1536, 512),
+        ("1cta_64n_m32", 32, 1536, 512),
+        ("1cta_64n_m64", 64, 1536, 512),
+        ("1cta_64n_splitk_m32", 32, 144, 1024),
+        ("1cta_128m_m96", 96, 1536, 512),
+        ("1cta_128m_m128", 128, 1536, 512),
+        ("2cta_256m_m192", 192, 1536, 512),
+        ("2cta_256m_m288", 288, 1536, 512),
+        ("2cta_256m_m300", 300, 1536, 512),
+    ]
+    for label, m, n, k in b_prod_cases:
+        a = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * (k**-0.5)
+        k_prod = 2048
+        p_a = (torch.randn((n, k_prod), dtype=torch.float32, device=dev) * (k_prod**-0.5)).to(
+            torch.bfloat16
+        )
+        p_b = (torch.randn((k, k_prod), dtype=torch.float32, device=dev) * (k_prod**-0.5)).to(
+            torch.bfloat16
+        )
+        b_buf = torch.empty((n, k), dtype=torch.bfloat16, device=dev)
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+        w_rn = torch.ones((n,), dtype=torch.bfloat16, device=dev)
+        out_rn = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+
+        # Reference computed synchronously
+        b_ref = skinny_bf16_gemm_ref(p_a, p_b)
+        out_ref = skinny_bf16_gemm_ref(a, b_ref)
+        rn_ref = ops.rmsnorm(out_ref, w_rn, eps=1e-5)
+
+        # Warmup once then capture producer -> consumer -> downstream PDL consumer in CUDA Graph
+        skinny_bf16_gemm(p_a, p_b, out=b_buf)
+        skinny_bf16_gemm(a, b_buf, out=out)
+        ops.rmsnorm(out, w_rn, eps=1e-5, out=out_rn)
+        torch.cuda.synchronize()
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            skinny_bf16_gemm(p_a, p_b, out=b_buf)
+            skinny_bf16_gemm(a, b_buf, out=out)
+            ops.rmsnorm(out, w_rn, eps=1e-5, out=out_rn)
+
+        for it in range(10):
+            b_buf.zero_()
+            out.zero_()
+            out_rn.zero_()
+            torch.cuda.synchronize()
+            g.replay()
+            torch.cuda.synchronize()
+            _assert_close(out, out_ref, atol=3e-2, rtol=3e-2, label=f"pdl_b_{label}_it{it}")
+            _assert_close(out_rn, rn_ref, atol=3e-2, rtol=3e-2, label=f"pdl_cons_{label}_it{it}")
+
+    print(f"[PASS] PDL-chained B-producer & downstream consumer ({len(b_prod_cases)} cases across all 5 regimes)")
+
+
+def test_non_divisible_dims() -> None:
+    """Verify non-divisible M, N, K across all 5 kernel families (with, without, and in-place residual)."""
+    torch.manual_seed(606)
+    dev = torch.device("cuda")
+    non_div_ms = (1, 3, 7, 13, 17, 31, 63, 65, 127, 129, 255, 257)
+    nk_pairs = (
+        (13, 24),
+        (65, 72),
+        (127, 136),
+        (257, 520),
+        (1535, 520),
+    )
+    for m in non_div_ms:
+        for n, k in nk_pairs:
+            a = torch.randn((m, k), dtype=torch.bfloat16, device=dev)
+            b = (torch.randn((n, k), dtype=torch.float32, device=dev) * (k**-0.5)).to(torch.bfloat16)
+            res = torch.randn((m, n), dtype=torch.bfloat16, device=dev)
+            _assert_close(
+                skinny_bf16_gemm(a, b),
+                skinny_bf16_gemm_ref(a, b),
+                label=f"nondiv {(m, n, k)} no_res",
+            )
+            buf = res.clone()
+            skinny_bf16_gemm(a, b, residual=buf, out=buf)
+            _assert_close(
+                buf,
+                skinny_bf16_gemm_ref(a, b, residual=res),
+                label=f"nondiv {(m, n, k)} inplace_res",
+            )
+    print(f"[PASS] Non-divisible M/N/K matrix ({len(non_div_ms)} Ms x {len(nk_pairs)} NK pairs)")
+
+
+def test_concurrent_high_priority_stream_stress() -> None:
+    """Stress all 5 regimes (1-CTA, 2-CTA, Split-K) concurrently with a high-priority aux stream."""
+    torch.manual_seed(707)
+    dev = torch.device("cuda")
+    aux_stream = torch.cuda.Stream(priority=-1)
+    bg_a = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+    bg_b = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+
+    stress_cases = [
+        (4, 1536, 7168),     # GEMV
+        (16, 1536, 7168),    # Warp Split-K
+        (32, 144, 7168),     # 1-CTA 64N + Split-K
+        (48, 3584, 7168),    # 1-CTA 64N
+        (96, 3584, 7168),    # 1-CTA 128M
+        (192, 3584, 7168),   # 2-CTA 256M
+        (288, 6288, 7168),   # 2-CTA 256M
+    ]
+    prepped = []
+    for m, n, k in stress_cases:
+        a = torch.randn((m, k), dtype=torch.bfloat16, device=dev)
+        b = (torch.randn((n, k), dtype=torch.float32, device=dev) * (k**-0.5)).to(torch.bfloat16)
+        res = torch.randn((m, n), dtype=torch.bfloat16, device=dev)
+        ref_no = skinny_bf16_gemm_ref(a, b)
+        ref_r = skinny_bf16_gemm_ref(a, b, residual=res)
+        prepped.append((m, n, k, a, b, res, ref_no, ref_r))
+
+    for it in range(6):
+        with torch.cuda.stream(aux_stream):
+            for _ in range(4):
+                _ = torch.matmul(bg_a, bg_b)
+        for m, n, k, a, b, res, ref_no, ref_r in prepped:
+            got_no = skinny_bf16_gemm(a, b)
+            buf = res.clone()
+            skinny_bf16_gemm(a, b, residual=buf, out=buf)
+            _assert_close(got_no, ref_no, label=f"aux_stress_no {(m, n, k)} it{it}")
+            _assert_close(buf, ref_r, label=f"aux_stress_res {(m, n, k)} it{it}")
+    torch.cuda.synchronize()
+    print(f"[PASS] Concurrent high-priority aux_stream stress ({len(stress_cases)} regimes x 6 iters)")
+
+
 def main() -> int:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required")
@@ -368,6 +509,9 @@ def main() -> int:
     test_inplace_strided_nd_and_empty()
     test_cuda_graph_capture_replay()
     test_fail_fast_contracts()
+    test_pdl_chained_b_producer()
+    test_non_divisible_dims()
+    test_concurrent_high_priority_stream_stress()
     print("ALL SKINNY BF16 GEMM TESTS PASSED!")
     return 0
 

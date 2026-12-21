@@ -54,9 +54,6 @@ inline bool is_dtype(const tvm::ffi::TensorView& t, uint8_t code, uint8_t bits) 
 }
 
 inline bool is_i32(const tvm::ffi::TensorView& t) { return is_dtype(t, kDLInt, 32); }
-#if LAOYAO_HISPARSE_OP == 0
-inline bool is_i16(const tvm::ffi::TensorView& t) { return is_dtype(t, kDLInt, 16); }
-
 inline uint32_t get_max_smem_optin_cached(int dev_id) {
   static std::atomic<uint32_t> cache[kMaxCachedDevices]{};
   if (dev_id >= 0 && static_cast<uint32_t>(dev_id) < kMaxCachedDevices) {
@@ -74,24 +71,25 @@ inline uint32_t get_max_smem_optin_cached(int dev_id) {
       cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_id));
   return static_cast<uint32_t>(max_smem);
 }
+
+#if LAOYAO_HISPARSE_OP == 0
+inline bool is_i16(const tvm::ffi::TensorView& t) { return is_dtype(t, kDLInt, 16); }
 #elif LAOYAO_HISPARSE_OP == 1
 inline bool is_i64(const tvm::ffi::TensorView& t) { return is_dtype(t, kDLInt, 64); }
 #endif
 
 template <auto KernelFn>
-inline void ensure_dynamic_smem(int dev_id, size_t smem_bytes) {
-  if (smem_bytes <= 48u * 1024u) return;
-  static std::atomic<size_t> configured[kMaxCachedDevices]{};
-  if (dev_id >= 0 && static_cast<uint32_t>(dev_id) < kMaxCachedDevices) {
-    if (smem_bytes <= configured[dev_id].load(std::memory_order_acquire)) return;
-    TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
-        KernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-    size_t prev = configured[dev_id].load(std::memory_order_relaxed);
-    while (smem_bytes > prev && !configured[dev_id].compare_exchange_weak(prev, smem_bytes)) {}
-  } else {
-    TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
-        KernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-  }
+inline void ensure_dynamic_smem(int dev_id) {
+  static std::atomic<uint8_t> configured[kMaxCachedDevices]{};
+  const bool cacheable = (dev_id >= 0 && static_cast<uint32_t>(dev_id) < kMaxCachedDevices);
+  if (cacheable && configured[dev_id].load(std::memory_order_acquire) != 0u) return;
+  cudaFuncAttributes attr{};
+  TVM_FFI_CHECK_CUDA_ERROR(cudaFuncGetAttributes(&attr, KernelFn));
+  const int max_optin = static_cast<int>(get_max_smem_optin_cached(dev_id));
+  const int max_dyn = max_optin - static_cast<int>(attr.sharedSizeBytes);
+  TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
+      KernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize, max_dyn));
+  if (cacheable) configured[dev_id].store(1u, std::memory_order_release);
 }
 
 // ===========================================================================
@@ -518,13 +516,13 @@ __global__ __launch_bounds__(kResThreads) void hisparse_resolve_residency_kernel
       if (inserted) {
         atomicMin(&s_hash_vals[h], row_pos_base + col);
       } else {
-        atomicAdd(&s_counters[1], p.max_union_rows + 1);
+        s_counters[2] = 1;
       }
     }
   }
   __syncthreads();
 
-  if (s_counters[1] > p.max_union_rows) {
+  if (s_counters[2] != 0 || s_counters[1] > p.max_union_rows || s_counters[1] >= table_size) {
     __trap();
   }
 
@@ -801,7 +799,7 @@ __global__ __launch_bounds__(kResThreads) void hisparse_resolve_residency_kernel
 
 template <int kBlockSize>
 inline void launch_resolve(const ResolveParams& p, size_t smem_bytes, int dev_id, cudaStream_t stream) {
-  ensure_dynamic_smem<hisparse_resolve_residency_kernel<kBlockSize>>(dev_id, smem_bytes);
+  ensure_dynamic_smem<hisparse_resolve_residency_kernel<kBlockSize>>(dev_id);
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(static_cast<unsigned int>(p.T), 1u, 1u);
   cfg.blockDim = dim3(kResThreads, 1u, 1u);
@@ -1224,7 +1222,7 @@ void RunHisparseInvalidateWrittenSlots(
     const int64_t ctas_per_sm = (smem_bytes <= 24u * 1024u) ? 8 : (smem_bytes <= 48u * 1024u ? 4 : 2);
     const int64_t target_x = std::max<int64_t>(1, (148 * ctas_per_sm) / static_cast<int64_t>(grid_y));
     const uint32_t grid_x = static_cast<uint32_t>(std::min<int64_t>(max_tiles, target_x));
-    ensure_dynamic_smem<hisparse_invalidate_hash_kernel>(dev_id, smem_bytes);
+    ensure_dynamic_smem<hisparse_invalidate_hash_kernel>(dev_id);
     cfg.gridDim = dim3(grid_x, grid_y, 1u);
     cfg.dynamicSmemBytes = smem_bytes;
     TVM_FFI_CHECK_CUDA_ERROR(cudaLaunchKernelEx(&cfg, hisparse_invalidate_hash_kernel, p));

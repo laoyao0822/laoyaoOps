@@ -383,7 +383,9 @@ template <int32_t kWarps = kNumWarps>
     if (lane == 0) smem_f32[0] = cur;
   }
   __syncthreads();
-  return smem_f32[0];
+  const float res = smem_f32[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ __forceinline__ uint64_t pack_val_idx(float val, int32_t idx) {

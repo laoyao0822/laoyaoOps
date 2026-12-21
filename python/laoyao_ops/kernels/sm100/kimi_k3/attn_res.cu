@@ -936,7 +936,7 @@ void attn_res_decode_coop_v4_kernel(FastParams p) {
   }
   cluster_arrive_relaxed();
 
-  // Preload static weights + immutable bank rows BEFORE PDL wait.
+  // Preload static weights BEFORE PDL wait.
   const uint4 cw_v = ld_global_nc_v4(p.cw + col);
   uint4 ow_v{};
   if constexpr (HAS_OUT_NORM) {
@@ -949,13 +949,13 @@ void attn_res_decode_coop_v4_kernel(FastParams p) {
   const int write_idx = STATIC_COMMON_PATH ? -1 : p.block_write_idx;
   bf16_t* const aux_ptr = STATIC_COMMON_PATH ? nullptr : p.aux_out;
 
+  pdl_wait();
+
   uint4 rows[N];
 #pragma unroll
   for (int r = 0; r < NVB; ++r) {
     rows[r] = ld_global_cs_v4(p.bank + bank_tok_off + static_cast<int64_t>(r) * p.bank_stride_r);
   }
-
-  pdl_wait();
 
   {
     uint4 pv = ld_global_cs_v4(p.prefix + row_off);
@@ -1212,7 +1212,7 @@ constexpr int kFirstUserBar = 8;
 
 __device__ __forceinline__ void mbarrier_arrive_cta(uint64_t& bar) {
   uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(&bar));
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];"
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];"
                ::"r"(addr)
                : "memory");
 }
@@ -1223,7 +1223,7 @@ __device__ __forceinline__ void mbarrier_wait_cta(uint64_t& bar, int phase) {
       "{\n\t"
       ".reg .pred p;\n\t"
       "L_WAIT_CTA_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra L_WAIT_CTA_%=;\n\t"
       "}"
       ::"r"(addr), "r"(phase)
@@ -1260,16 +1260,18 @@ __device__ __forceinline__ void cp_async_bulk(
 __device__ __forceinline__ void tmem_allocate(int num_cols, uint32_t* dst) {
   uint32_t const addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
   asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
-               ::"r"(addr), "r"(num_cols));
+               ::"r"(addr), "r"(num_cols)
+               : "memory");
 }
 
 __device__ __forceinline__ void tmem_free(uint32_t tmem_ptr, int num_cols) {
   asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;"
-               ::"r"(tmem_ptr), "r"(num_cols));
+               ::"r"(tmem_ptr), "r"(num_cols)
+               : "memory");
 }
 
 __device__ __forceinline__ void tmem_release_alloc_permit() {
-  asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+  asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
 }
 
 __device__ __forceinline__ void tmem_store_wait() {
@@ -1501,9 +1503,7 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
   }
   if (wid == 1) {
     tmem_allocate(Cfg::TMEM_COLS_ALLOC, &plan.tmem_base);
-    if constexpr (RELEASE_TMEM) {
-      tmem_release_alloc_permit();
-    }
+    tmem_release_alloc_permit();
   }
   __syncthreads();
 
@@ -2144,8 +2144,10 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
   __syncthreads();
   if (wid == 1) {
     tmem_free(plan.tmem_base, Cfg::TMEM_COLS_ALLOC);
+    if (lane == 0) {
+      pdl_launch_dependents();
+    }
   }
-  pdl_launch_dependents();
 #else
   (void)p;
 #endif

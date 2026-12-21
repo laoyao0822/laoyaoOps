@@ -1075,3 +1075,222 @@ def test_bf16_cold_512_adversarial_and_tail_branch2_parity(method: str) -> None:
         d_p, target_logits=tl_p, temperatures=t_p, top_p=p_p, seeds=s_p, pos=pos_p, uniform_rand=u_p, method=method
     )
     assert torch.equal(got_ap, ref_ap) and torch.equal(got_tp, ref_tp)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_dspark_prime_v_nondivisible_b_and_q1_to_8_parity(dtype: torch.dtype) -> None:
+    """Verify exact parity across prime V, non-divisible B, and Q=1..8 (k_max=0..7) for block & strict."""
+    torch.manual_seed(6606 if dtype == torch.bfloat16 else 7707)
+    dev = torch.device("cuda")
+
+    # Cover Q = 1..8 (k_max = 0..7) paired with non-divisible B and prime V (Single-CTA & Split-V)
+    configs = [
+        (1, 0, 1009),     # Q=1, B=1, prime V
+        (3, 1, 4099),     # Q=2, B=3, prime V
+        (5, 2, 16381),    # Q=3, B=5, prime V
+        (7, 3, 65537),    # Q=4, B=7, prime V
+        (9, 4, 1009),     # Q=5, B=9, prime V
+        (11, 5, 4099),    # Q=6, B=11, prime V
+        (13, 6, 16381),   # Q=7, B=13, prime V
+        (3, 7, 151937),   # Q=8, B=3, Split-V prime V
+    ]
+    for b, k_max, v in configs:
+        tl = torch.randn((b, k_max + 1, v), dtype=dtype, device=dev) * 2.0
+        dl = torch.randn((b, k_max, v), dtype=dtype, device=dev) * 2.0 if k_max > 0 else None
+        draft_ids = (
+            torch.randint(0, v, (b, k_max), dtype=torch.int32, device=dev)
+            if k_max > 0
+            else torch.empty((b, 0), dtype=torch.int32, device=dev)
+        )
+        if k_max > 0:
+            draft_ids[0] = tl[0, :k_max].argmax(dim=-1).to(torch.int32)
+        temps = torch.full((b,), 0.75, dtype=torch.float32, device=dev)
+        if b >= 3:
+            temps[0] = 0.0
+            temps[1] = 1.0
+        top_p = torch.full((b,), 0.92, dtype=torch.float32, device=dev)
+        top_k = torch.full((b,), min(32, v), dtype=torch.int32, device=dev)
+        seeds = torch.arange(10000, 10000 + b, dtype=torch.int64, device=dev)
+        pos = torch.arange(50, 50 + b, dtype=torch.int64, device=dev)
+
+        for method in ("block", "strict"):
+            got_tok, got_acc = dspark_rejection_sample(
+                draft_ids,
+                target_logits=tl,
+                draft_logits=dl,
+                temperatures=temps,
+                top_k=top_k,
+                top_p=top_p,
+                seeds=seeds,
+                pos=pos,
+                method=method,
+            )
+            ref_tok, ref_acc = dspark_rejection_sample_ref(
+                draft_ids,
+                target_logits=tl,
+                draft_logits=dl,
+                temperatures=temps,
+                top_k=top_k,
+                top_p=top_p,
+                seeds=seeds,
+                pos=pos,
+                method=method,
+            )
+            assert torch.equal(got_acc, ref_acc), f"acc mismatch {dtype} B={b} Q={k_max+1} V={v} {method}"
+            assert torch.equal(got_tok, ref_tok), f"tok mismatch {dtype} B={b} Q={k_max+1} V={v} {method}"
+
+        # Also verify gumbel_noised_argmax on prime V / non-divisible B (directly exercises block_max_f32!)
+        x_g = tl[:, 0, :].contiguous()
+        got_g = gumbel_noised_argmax(x_g, temps, seeds, pos)
+        ref_g, _ = dspark_rejection_sample_ref(
+            torch.empty((b, 0), dtype=torch.int32, device=dev),
+            target_logits=x_g.unsqueeze(1),
+            temperatures=temps,
+            seeds=seeds,
+            pos=pos,
+            method="strict",
+        )
+        assert torch.equal(got_g, ref_g[:, 0]), f"gumbel mismatch {dtype} B={b} V={v}"
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_dspark_extreme_logits_and_block_max_smem_war_stress(dtype: torch.dtype) -> None:
+    """Verify NaN / +/-Inf / all-equal extreme logits and repeated back-to-back block_max_f32 calls."""
+    dev = torch.device("cuda")
+    b, k_max, v = 9, 4, 65537
+
+    tl = torch.full((b, k_max + 1, v), -4.0, dtype=dtype, device=dev)
+    # Row 0: all NaN
+    tl[0].fill_(float("nan"))
+    # Row 1: all -Inf
+    tl[1].fill_(float("-inf"))
+    # Row 2: all +Inf
+    tl[2].fill_(float("inf"))
+    # Row 3: all equal finite (1.5)
+    tl[3].fill_(1.5)
+    # Row 4: all exact -0.0 / +0.0 mix
+    tl[4].fill_(0.0)
+    tl[4, :, 1::2] = -0.0
+    # Row 5: single +Inf amidst NaNs and -Inf
+    tl[5].fill_(float("nan"))
+    tl[5, :, 0::3] = float("-inf")
+    tl[5, :, 43211] = float("inf")
+    # Row 6: single finite amidst NaN / -Inf
+    tl[6].fill_(float("-inf"))
+    tl[6, :, 17] = float("nan")
+    tl[6, :, 54321] = -12.5
+    # Row 7: alternating -Inf / +Inf / NaN / finite
+    tl[7, :, 0::4] = float("nan")
+    tl[7, :, 1::4] = float("-inf")
+    tl[7, :, 2::4] = 3.0
+    tl[7, :, 3::4] = float("inf")
+    # Row 8: peaked normal distribution with NaN in first 512 seed slots (stresses block_max_f32!)
+    torch.manual_seed(8808)
+    tl[8] = torch.randn((k_max + 1, v), dtype=dtype, device=dev) * 2.5
+    tl[8, :, :512] = float("nan")
+    tl[8, :, 1000] = 12.0
+
+    draft_ids = torch.full((b, k_max), 1000, dtype=torch.int32, device=dev)
+    draft_ids[5] = 43211
+    draft_ids[6] = 54321
+    temps = torch.full((b,), 0.8, dtype=torch.float32, device=dev)
+    top_p = torch.full((b,), 0.9, dtype=torch.float32, device=dev)
+    seeds = torch.arange(20000, 20000 + b, dtype=torch.int64, device=dev)
+    pos = torch.arange(70, 70 + b, dtype=torch.int64, device=dev)
+    u_rand = torch.full((b, k_max), 0.4, dtype=torch.float32, device=dev)
+
+    for method in ("block", "strict"):
+        got_tok, got_acc = dspark_rejection_sample(
+            draft_ids,
+            target_logits=tl,
+            temperatures=temps,
+            top_p=top_p,
+            seeds=seeds,
+            pos=pos,
+            uniform_rand=u_rand,
+            method=method,
+        )
+        ref_tok, ref_acc = dspark_rejection_sample_ref(
+            draft_ids,
+            target_logits=tl,
+            temperatures=temps,
+            top_p=top_p,
+            seeds=seeds,
+            pos=pos,
+            uniform_rand=u_rand,
+            method=method,
+        )
+        assert torch.equal(got_acc, ref_acc), f"extreme acc mismatch {dtype} {method}"
+        assert torch.equal(got_tok, ref_tok), f"extreme tok mismatch {dtype} {method}"
+
+    # Repeat gumbel_noised_argmax 20x to stress SMEM WAR safety in block_max_f32
+    x_g = tl[:, 0, :].contiguous()
+    ref_g = gumbel_noised_argmax(x_g, temps, seeds, pos)
+    for it in range(20):
+        got_g = gumbel_noised_argmax(x_g, temps, seeds, pos)
+        assert torch.equal(got_g, ref_g), f"gumbel nondeterminism on iter {it} ({dtype})"
+
+
+def test_dspark_high_priority_aux_stream_stress() -> None:
+    """Concurrent stress on high-priority aux_stream (priority=-1) for gumbel & block rejection."""
+    torch.manual_seed(9909)
+    dev = torch.device("cuda")
+    aux_stream = torch.cuda.Stream(device=dev, priority=-1)
+
+    a = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    b_mat = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+
+    b, k_max, v = 13, 5, 65537
+    tl = torch.randn((b, k_max + 1, v), dtype=torch.bfloat16, device=dev) * 2.5
+    dl = torch.randn((b, k_max, v), dtype=torch.bfloat16, device=dev) * 2.5
+    draft_ids = tl[:, :k_max].argmax(dim=-1).to(torch.int32)
+    draft_ids[6:] = torch.randint(0, v, (b - 6, k_max), dtype=torch.int32, device=dev)
+    temps = torch.full((b,), 0.7, dtype=torch.float32, device=dev)
+    temps[0] = 0.0
+    top_p = torch.full((b,), 0.95, dtype=torch.float32, device=dev)
+    top_k = torch.full((b,), 64, dtype=torch.int32, device=dev)
+    seeds = torch.arange(30000, 30000 + b, dtype=torch.int64, device=dev)
+    pos = torch.arange(123, 123 + b, dtype=torch.int64, device=dev)
+
+    ref_tok, ref_acc = dspark_rejection_sample_ref(
+        draft_ids,
+        target_logits=tl,
+        draft_logits=dl,
+        temperatures=temps,
+        top_k=top_k,
+        top_p=top_p,
+        seeds=seeds,
+        pos=pos,
+        method="block",
+    )
+    x_g = tl[:, 0, :].contiguous()
+    ref_g = gumbel_noised_argmax(x_g, temps, seeds, pos)
+    torch.cuda.synchronize(dev)
+
+    results = []
+    g_results = []
+    for _ in range(8):
+        _ = a @ b_mat  # concurrent default-stream compute
+        with torch.cuda.stream(aux_stream):
+            g_results.append(gumbel_noised_argmax(x_g, temps, seeds, pos))
+            results.append(
+                dspark_rejection_sample(
+                    draft_ids,
+                    target_logits=tl,
+                    draft_logits=dl,
+                    temperatures=temps,
+                    top_k=top_k,
+                    top_p=top_p,
+                    seeds=seeds,
+                    pos=pos,
+                    method="block",
+                )
+            )
+    aux_stream.synchronize()
+    torch.cuda.synchronize(dev)
+
+    for it, (gt, ga) in enumerate(results):
+        assert torch.equal(ga, ref_acc), f"aux-stream acc mismatch iter={it}"
+        assert torch.equal(gt, ref_tok), f"aux-stream tok mismatch iter={it}"
+    for it, gg in enumerate(g_results):
+        assert torch.equal(gg, ref_g), f"aux-stream gumbel mismatch iter={it}"

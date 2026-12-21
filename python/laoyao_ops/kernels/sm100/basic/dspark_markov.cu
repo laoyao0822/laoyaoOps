@@ -154,7 +154,9 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];"
+  // 1-CTA (cta_group::1) CTA-local arrive: use .release.cta so ptxas does not emit
+  // MEMBAR.ALL.GPU + ERRBAR + CGAERRBAR (.release.cluster) on every V-tile.
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];"
                :: "r"(to_shared(bar)) : "memory");
 }
 
@@ -1556,6 +1558,8 @@ __global__ __launch_bounds__(kEpiThreads + 64u, kMinBlocks) void dspark_markov_1
   const uint32_t vt_end = vt_begin + base_v + (split_id < rem_v ? 1u : 0u);
   const uint32_t num_v_tiles = vt_end - vt_begin;
 
+  pdl_wait();
+
   if (wid == 0u) {
     tmem_alloc_1cta<kTotalTmemCols>(tmem_base_smem);
     tmem_relinquish_1cta();
@@ -1569,8 +1573,6 @@ __global__ __launch_bounds__(kEpiThreads + 64u, kMinBlocks) void dspark_markov_1
     }
     fence_barrier_init();
   }
-
-  pdl_wait();
 
   if (tid < kBM_B) {
     const uint32_t mg = m_base + tid;
@@ -1776,8 +1778,10 @@ __global__ __launch_bounds__(kEpiThreads + 64u, kMinBlocks) void dspark_markov_1
   }
 
   __syncthreads();
-  if (wid == 0u) tmem_dealloc_1cta<kTotalTmemCols>(tmem_base);
-  pdl_launch_dependents();
+  if (wid == 0u) {
+    tmem_dealloc_1cta<kTotalTmemCols>(tmem_base);
+    if ((tid & 31u) == 0u) pdl_launch_dependents();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1840,6 +1844,8 @@ __global__ __launch_bounds__(320, 2) void dspark_markov_1cta_64b_2occ_kernel(
   const uint32_t vt_end = vt_begin + base_v + (split_id < rem_v ? 1u : 0u);
   const uint32_t num_v_tiles = vt_end - vt_begin;
 
+  pdl_wait();
+
   if (wid == 0u) {
     tmem_alloc_1cta<kTotalTmemCols>(tmem_base_smem);
     tmem_relinquish_1cta();
@@ -1854,8 +1860,6 @@ __global__ __launch_bounds__(320, 2) void dspark_markov_1cta_64b_2occ_kernel(
     fence_barrier_init();
   }
   __syncthreads();
-
-  pdl_wait();
 
   const uint32_t tmem_base = *tmem_base_smem;
 
@@ -2036,8 +2040,10 @@ __global__ __launch_bounds__(320, 2) void dspark_markov_1cta_64b_2occ_kernel(
   }
 
   __syncthreads();
-  if (wid == 0u) tmem_dealloc_1cta<kTotalTmemCols>(tmem_base);
-  pdl_launch_dependents();
+  if (wid == 0u) {
+    tmem_dealloc_1cta<kTotalTmemCols>(tmem_base);
+    if ((tid & 31u) == 0u) pdl_launch_dependents();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2112,23 +2118,57 @@ inline uint32_t get_sm_count_cached(int dev_id) {
   return static_cast<uint32_t>(sm);
 }
 
-template <uint32_t kBit, typename KernelFn>
-inline void ensure_dynamic_smem(int dev_id, KernelFn kernel_fn, size_t smem_bytes) {
+inline void set_kernel_dynamic_smem(const void* kernel_fn, size_t smem_bytes) {
   if (smem_bytes <= 48u * 1024u) return;
-  const uint64_t bit = 1ull << kBit;
-  if (dev_id >= 0 && dev_id < static_cast<int>(kMaxCachedDevices)) {
-    if ((g_smem_configured_mask[dev_id].load(std::memory_order_acquire) & bit) != 0ull) return;
-    TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel_fn),
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(smem_bytes)));
-    g_smem_configured_mask[dev_id].fetch_or(bit, std::memory_order_release);
-  } else {
-    TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
-        reinterpret_cast<const void*>(kernel_fn),
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(smem_bytes)));
-  }
+  TVM_FFI_CHECK_CUDA_ERROR(cudaFuncSetAttribute(
+      kernel_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
+}
+
+template <uint32_t kBM_B, uint32_t kStages, uint32_t kEpiThreads, uint32_t kMinBlocks>
+inline void set_64v_resident_pair_smem() {
+  constexpr size_t kSmem = smem_1cta_64v<kBM_B, kStages, true>();
+  set_kernel_dynamic_smem(
+      reinterpret_cast<const void*>(
+          dspark_markov_1cta_64v_kernel<kBM_B, kStages, kEpiThreads, kMinBlocks, true, true>),
+      kSmem);
+  set_kernel_dynamic_smem(
+      reinterpret_cast<const void*>(
+          dspark_markov_1cta_64v_kernel<kBM_B, kStages, kEpiThreads, kMinBlocks, true, false>),
+      kSmem);
+}
+
+// Configure dynamic SMEM for ALL instantiated kernels (both kAllGreedy=true and kAllGreedy=false
+// siblings across all batch/rank buckets) once per device so CUDA Graph capture never hits an
+// unconfigured sibling or bucket.
+inline void ensure_dynamic_smem(int dev_id) {
+  const bool cacheable = (dev_id >= 0 && dev_id < static_cast<int>(kMaxCachedDevices));
+  if (cacheable && g_smem_configured_mask[dev_id].load(std::memory_order_acquire) != 0ull) return;
+
+  set_64v_resident_pair_smem<8u,  8u, 128u, 2u>();
+  set_64v_resident_pair_smem<16u, 8u, 128u, 2u>();
+  set_64v_resident_pair_smem<32u, 7u, 256u, 2u>();
+  set_64v_resident_pair_smem<64u, 8u, 512u, 1u>();
+
+  set_kernel_dynamic_smem(
+      reinterpret_cast<const void*>(dspark_markov_1cta_64v_kernel<8u, 8u, 128u, 2u, false, false>),
+      smem_1cta_64v<8u, 8u, false>());
+  set_kernel_dynamic_smem(
+      reinterpret_cast<const void*>(dspark_markov_1cta_64v_kernel<16u, 8u, 128u, 2u, false, false>),
+      smem_1cta_64v<16u, 8u, false>());
+  set_kernel_dynamic_smem(
+      reinterpret_cast<const void*>(dspark_markov_1cta_64v_kernel<32u, 6u, 256u, 2u, false, false>),
+      smem_1cta_64v<32u, 6u, false>());
+  set_kernel_dynamic_smem(
+      reinterpret_cast<const void*>(dspark_markov_1cta_64v_kernel<64u, 6u, 512u, 1u, false, false>),
+      smem_1cta_64v<64u, 6u, false>());
+
+  constexpr size_t kSmem2Occ = smem_1cta_64b_2occ<3u>();
+  set_kernel_dynamic_smem(
+      reinterpret_cast<const void*>(dspark_markov_1cta_64b_2occ_kernel<3u, true>), kSmem2Occ);
+  set_kernel_dynamic_smem(
+      reinterpret_cast<const void*>(dspark_markov_1cta_64b_2occ_kernel<3u, false>), kSmem2Occ);
+
+  if (cacheable) g_smem_configured_mask[dev_id].store(1ull, std::memory_order_release);
 }
 
 struct MarkovPlan {
@@ -2207,7 +2247,7 @@ inline void launch_gemv_b1_r512(const MarkovParams& p, cudaStream_t stream) {
 }
 
 template <uint32_t kBM_B, uint32_t kStages, uint32_t kEpiThreads, uint32_t kMinBlocks,
-          bool kResidentEmb, bool kAllGreedy, uint32_t kBit>
+          bool kResidentEmb, bool kAllGreedy>
 inline void launch_1cta_64v(
     int dev_id, const MarkovParams& p, const __nv_bfloat16* ws_emb, cudaStream_t stream) {
   const CUtensorMap tma_w2 = make_bf16_tma_2d(p.markov_w2, p.R, p.V, int64_t(p.R), 64u);
@@ -2217,7 +2257,7 @@ inline void launch_1cta_64v(
   }
   constexpr size_t kSmem = smem_1cta_64v<kBM_B, kStages, kResidentEmb>();
   auto kfn = dspark_markov_1cta_64v_kernel<kBM_B, kStages, kEpiThreads, kMinBlocks, kResidentEmb, kAllGreedy>;
-  ensure_dynamic_smem<kBit>(dev_id, kfn, kSmem);
+  ensure_dynamic_smem(dev_id);
 
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(p.splits, div_ceil_u32(p.B, kBM_B), 1u);
@@ -2233,14 +2273,14 @@ inline void launch_1cta_64v(
   launch_stage2(p, stream);
 }
 
-template <uint32_t kStages, bool kAllGreedy, uint32_t kBit>
+template <uint32_t kStages, bool kAllGreedy>
 inline void launch_1cta_64b_2occ(
     int dev_id, const MarkovParams& p, const __nv_bfloat16* ws_emb, cudaStream_t stream) {
   const CUtensorMap tma_w2 = make_bf16_tma_2d(p.markov_w2, p.R, p.V, int64_t(p.R), 128u);
   const CUtensorMap tma_emb = make_bf16_tma_2d(ws_emb, p.R, p.B, int64_t(p.R), 64u);
   constexpr size_t kSmem = smem_1cta_64b_2occ<kStages>();
   auto kfn = dspark_markov_1cta_64b_2occ_kernel<kStages, kAllGreedy>;
-  ensure_dynamic_smem<kBit>(dev_id, kfn, kSmem);
+  ensure_dynamic_smem(dev_id);
 
   cudaLaunchConfig_t cfg{};
   // M-inner grid: (m_tiles, splits) so all M-tiles of split_id run concurrently and share w2 in L2.
@@ -2417,30 +2457,30 @@ void RunDsparkMarkovSampleStep(
   if (B <= 64u) {
     if (!plan.needs_emb_ws) {
       if (B <= 8u) {
-        if (all_greedy) launch_1cta_64v<8u,  8u, 128u, 2u, true, true,  0u>(dev_id, p, ws_emb, stream);
-        else            launch_1cta_64v<8u,  8u, 128u, 2u, true, false, 1u>(dev_id, p, ws_emb, stream);
+        if (all_greedy) launch_1cta_64v<8u,  8u, 128u, 2u, true, true>(dev_id, p, ws_emb, stream);
+        else            launch_1cta_64v<8u,  8u, 128u, 2u, true, false>(dev_id, p, ws_emb, stream);
       } else if (B <= 16u) {
-        if (all_greedy) launch_1cta_64v<16u, 8u, 128u, 2u, true, true,  2u>(dev_id, p, ws_emb, stream);
-        else            launch_1cta_64v<16u, 8u, 128u, 2u, true, false, 3u>(dev_id, p, ws_emb, stream);
+        if (all_greedy) launch_1cta_64v<16u, 8u, 128u, 2u, true, true>(dev_id, p, ws_emb, stream);
+        else            launch_1cta_64v<16u, 8u, 128u, 2u, true, false>(dev_id, p, ws_emb, stream);
       } else if (B <= 32u) {
-        if (all_greedy) launch_1cta_64v<32u, 7u, 256u, 2u, true, true,  4u>(dev_id, p, ws_emb, stream);
-        else            launch_1cta_64v<32u, 7u, 256u, 2u, true, false, 5u>(dev_id, p, ws_emb, stream);
+        if (all_greedy) launch_1cta_64v<32u, 7u, 256u, 2u, true, true>(dev_id, p, ws_emb, stream);
+        else            launch_1cta_64v<32u, 7u, 256u, 2u, true, false>(dev_id, p, ws_emb, stream);
       } else {
-        if (all_greedy) launch_1cta_64v<64u, 8u, 512u, 1u, true, true,  6u>(dev_id, p, ws_emb, stream);
-        else            launch_1cta_64v<64u, 8u, 512u, 1u, true, false, 7u>(dev_id, p, ws_emb, stream);
+        if (all_greedy) launch_1cta_64v<64u, 8u, 512u, 1u, true, true>(dev_id, p, ws_emb, stream);
+        else            launch_1cta_64v<64u, 8u, 512u, 1u, true, false>(dev_id, p, ws_emb, stream);
       }
     } else {
-      if (B <= 8u)       launch_1cta_64v<8u,  8u, 128u, 2u, false, false, 8u>(dev_id, p, ws_emb, stream);
-      else if (B <= 16u) launch_1cta_64v<16u, 8u, 128u, 2u, false, false, 9u>(dev_id, p, ws_emb, stream);
-      else if (B <= 32u) launch_1cta_64v<32u, 6u, 256u, 2u, false, false, 10u>(dev_id, p, ws_emb, stream);
-      else               launch_1cta_64v<64u, 6u, 512u, 1u, false, false, 11u>(dev_id, p, ws_emb, stream);
+      if (B <= 8u)       launch_1cta_64v<8u,  8u, 128u, 2u, false, false>(dev_id, p, ws_emb, stream);
+      else if (B <= 16u) launch_1cta_64v<16u, 8u, 128u, 2u, false, false>(dev_id, p, ws_emb, stream);
+      else if (B <= 32u) launch_1cta_64v<32u, 6u, 256u, 2u, false, false>(dev_id, p, ws_emb, stream);
+      else               launch_1cta_64v<64u, 6u, 512u, 1u, false, false>(dev_id, p, ws_emb, stream);
     }
     return;
   }
 
   // Regime 3: B > 64 -> PDL gather_emb + 2-CTA/SM `cta_group::1` 64_B x 128_V (kStages=3, ping-pong s_epi)
-  if (all_greedy) launch_1cta_64b_2occ<3u, true,  12u>(dev_id, p, ws_emb, stream);
-  else            launch_1cta_64b_2occ<3u, false, 13u>(dev_id, p, ws_emb, stream);
+  if (all_greedy) launch_1cta_64b_2occ<3u, true>(dev_id, p, ws_emb, stream);
+  else            launch_1cta_64b_2occ<3u, false>(dev_id, p, ws_emb, stream);
 }
 
 }  // namespace

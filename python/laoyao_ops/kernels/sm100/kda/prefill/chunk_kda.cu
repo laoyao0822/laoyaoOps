@@ -413,11 +413,11 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;" ::"r"(to_shared(bar)), "r"(bytes) : "memory");
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;" ::"r"(to_shared(bar)), "r"(bytes) : "memory");
 }
 
 __device__ __forceinline__ void mbar_wait_parity(uint64_t* bar, uint32_t parity) {
@@ -425,7 +425,7 @@ __device__ __forceinline__ void mbar_wait_parity(uint64_t* bar, uint32_t parity)
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra WAIT_%=;\n\t"
       "}" ::"r"(to_shared(bar)),
       "r"(parity)
@@ -1265,8 +1265,6 @@ __global__ void __launch_bounds__(256, 2) kda_intra_inv_kernel(
   // Issue initial chunk's async TMA loads immediately + publish initial S.s_next_cm!
   if (work < total_work && warp == 0u && elect_one_lane()) {
     issue_tma_chunk(work);
-  } else if (work >= total_work && tid == 0u) {
-    pdl_trigger_secondary();
   }
   __syncthreads();
 
@@ -2269,10 +2267,6 @@ __global__ void __launch_bounds__(256, 2) kda_intra_inv_kernel(
     }
     __syncthreads();
 
-    if (next_work >= total_work && tid == 0u) {
-      pdl_trigger_secondary();
-    }
-
     // Step 3.5: Bank-conflict-free LDS.128 (544B-strided sAi) + 4x __hmul2 beta scale -> coalesced uint4 store
     {
       const uint32_t c8 = (tid & 7u) * 8u;
@@ -2300,11 +2294,14 @@ __global__ void __launch_bounds__(256, 2) kda_intra_inv_kernel(
       __syncthreads();
     }
   }
+  __syncthreads();
   if constexpr (kFuseFb) {
-    __syncthreads();
     if (warp == 0u) {
       tcgen05_dealloc(taddr, 64u);
     }
+  }
+  if (warp == 0u && elect_one_lane()) {
+    pdl_trigger_secondary();
   }
 #endif  // LAOYAO_SM100_SPECIFIC_ARCH
 }
@@ -2790,9 +2787,6 @@ __device__ __forceinline__ void run_state_segment_body(
 
           ++g_chunk;
         }
-      }
-      if constexpr (kMode == 1) {
-        pdl_trigger_secondary();
       }
     }
   }
@@ -3306,6 +3300,9 @@ __device__ __forceinline__ void run_state_segment_body(
   __syncthreads();
   if (warp == 0u) {
     tcgen05_dealloc(taddr, 512u);
+    if (elect_one_lane()) {
+      pdl_trigger_secondary();
+    }
   }
 }
 
@@ -3482,7 +3479,6 @@ __device__ __forceinline__ void run_ab_segment_body(
           tcgen05_commit_arrive(&S.mbar_mma_b2_done);
           tcgen05_commit_arrive(&S.mbar_tma_empty[st]);
         }
-        pdl_trigger_secondary();
       }
     } else if (warp == 1u) {
       if (elect_one_lane()) {
@@ -3739,15 +3735,14 @@ __device__ __forceinline__ void run_ab_segment_body(
         }
       }
     }
-  } else {
-    if (warp == 0u && elect_one_lane()) {
-      pdl_trigger_secondary();
-    }
   }
 
   __syncthreads();
   if (warp == 0u) {
     tcgen05_dealloc(taddr, 512u);
+    if (elect_one_lane()) {
+      pdl_trigger_secondary();
+    }
   }
 }
 #endif  // LAOYAO_SM100_SPECIFIC_ARCH
@@ -3947,9 +3942,6 @@ __global__ void __launch_bounds__(128, 2) kda_seg_scan_kernel(
         have_prev = true;
         __syncthreads();
       } else {
-        if (tid == 0u) {
-          pdl_trigger_secondary();
-        }
 #pragma unroll
         for (uint32_t v4 = 0u; v4 < 4u; ++v4) {
           cur_dst[v4 * 128u] = float4{
@@ -3961,15 +3953,14 @@ __global__ void __launch_bounds__(128, 2) kda_seg_scan_kernel(
         have_prev = false;
       }
     }
-  } else {
-    if (tid == 0u) {
-      pdl_trigger_secondary();
-    }
   }
 
   __syncthreads();
   if (warp == 0u) {
     tcgen05_dealloc(taddr, 32u);
+    if (elect_one_lane()) {
+      pdl_trigger_secondary();
+    }
   }
 #endif
 }

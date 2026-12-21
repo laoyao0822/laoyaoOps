@@ -237,12 +237,12 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];"
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];"
                :: "r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_cluster(uint32_t bar_cluster_addr) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
+  asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];"
                :: "r"(bar_cluster_addr) : "memory");
 }
 
@@ -257,11 +257,13 @@ __device__ __forceinline__ void mbar_expect_tx_cluster(uint32_t bar_addr, uint32
 }
 
 __device__ __forceinline__ void mbar_wait_sleep_cta(uint64_t* bar, uint32_t parity) {
+  // All mbarriers here synchronize SMEM/TMEM async proxies (no cross-CTA L1D global reads);
+  // .acquire.cta avoids per-K-tile CCTL.IVALL L1D invalidations on SM103.
   asm volatile(
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_SLEEP_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
       "@!p bra WAIT_SLEEP_%=;\n\t"
       "}"
       :: "r"(to_shared(bar)), "r"(parity) : "memory");
@@ -721,16 +723,16 @@ __device__ __forceinline__ uint32_t* large_flag_ptr(
 __device__ __forceinline__ void clear_stage_sentinel_strided(
     uint4* dst, uint32_t packs, uint32_t tid, uint32_t stride) {
   const uint4 sentinel = make_uint4(kSentinelU32, kSentinelU32, kSentinelU32, kSentinelU32);
+  const uint64_t stride64 = static_cast<uint64_t>(stride);
   if ((reinterpret_cast<uintptr_t>(dst) & 31u) == 0u) {
-    const uint32_t n_v8 = packs >> 1;
-    const uint32_t step = stride << 1;
-    uint32_t idx = tid << 1;
-    const uint32_t end = n_v8 << 1;
-    for (; idx + step * 3u < end; idx += step * 4u) {
+    const uint64_t end = static_cast<uint64_t>(packs & ~1u);
+    const uint64_t step = stride64 << 1;
+    uint64_t idx = static_cast<uint64_t>(tid) << 1;
+    for (; idx + step * 3ull < end; idx += step * 4ull) {
       st_l1na_ef_256b(dst + idx, sentinel, sentinel);
       st_l1na_ef_256b(dst + idx + step, sentinel, sentinel);
-      st_l1na_ef_256b(dst + idx + step * 2u, sentinel, sentinel);
-      st_l1na_ef_256b(dst + idx + step * 3u, sentinel, sentinel);
+      st_l1na_ef_256b(dst + idx + step * 2ull, sentinel, sentinel);
+      st_l1na_ef_256b(dst + idx + step * 3ull, sentinel, sentinel);
     }
     for (; idx < end; idx += step) {
       st_l1na_ef_256b(dst + idx, sentinel, sentinel);
@@ -739,14 +741,14 @@ __device__ __forceinline__ void clear_stage_sentinel_strided(
       st_cs_u32x4(dst + (packs - 1u), sentinel);
     }
   } else {
-    uint32_t idx = tid;
-    for (; idx + stride * 3u < packs; idx += stride * 4u) {
+    uint64_t idx = static_cast<uint64_t>(tid);
+    for (; idx + stride64 * 3ull < static_cast<uint64_t>(packs); idx += stride64 * 4ull) {
       st_cs_u32x4(dst + idx, sentinel);
-      st_cs_u32x4(dst + idx + stride, sentinel);
-      st_cs_u32x4(dst + idx + stride * 2u, sentinel);
-      st_cs_u32x4(dst + idx + stride * 3u, sentinel);
+      st_cs_u32x4(dst + idx + stride64, sentinel);
+      st_cs_u32x4(dst + idx + stride64 * 2ull, sentinel);
+      st_cs_u32x4(dst + idx + stride64 * 3ull, sentinel);
     }
-    for (; idx < packs; idx += stride) {
+    for (; idx < static_cast<uint64_t>(packs); idx += stride64) {
       st_cs_u32x4(dst + idx, sentinel);
     }
   }
@@ -759,6 +761,15 @@ __device__ __forceinline__ void wait_ge_s32_sys_sleep(
     nanosleep_ns(sleep_ns);
   }
   (void)ld_acq_sys_u32(ptr);
+}
+
+__device__ __forceinline__ void wait_ge_s32_gpu_sleep(
+    const uint32_t* ptr, uint32_t target, uint32_t sleep_ns = 32u) {
+  if (static_cast<int32_t>(ld_acq_gpu_u32(ptr) - target) >= 0) return;
+  while (static_cast<int32_t>(ld_relaxed_gpu_u32(ptr) - target) < 0) {
+    nanosleep_ns(sleep_ns);
+  }
+  (void)ld_acq_gpu_u32(ptr);
 }
 
 __device__ __forceinline__ void wait_ge_s32_sys_tight(const uint32_t* ptr, uint32_t target) {
@@ -2999,8 +3010,7 @@ __device__ __forceinline__ void p2p_enter_from_direct(
   if (threadIdx.x >= 1u && threadIdx.x < static_cast<uint32_t>(kWorldSize)) {
     const uint32_t src = ring_peer<kWorldSize>(p.rank, threadIdx.x);
     const uint32_t* eflag = large_flag_ptr(p.self_base + flag_off, 0u, 16u + src);
-    while (static_cast<int32_t>(ld_acq_sys_u32(eflag) - ep_base) < 0) {
-    }
+    wait_ge_s32_sys_sleep(eflag, ep_base, 32u);
   }
   __syncthreads();
   const uint32_t dirty2 = (p.num_stages >= 3u) ? ld_acq_gpu_u32(&p.epochs[4]) : 0u;
@@ -3018,8 +3028,7 @@ __device__ __forceinline__ void p2p_enter_from_direct(
         st_relaxed_gpu_u32(&p.local_ws[kWsP2pEnterCnt], 0u);
         st_release_gpu_u32(&p.local_ws[kWsP2pEnterPhase], ep_base);
       } else {
-        while (static_cast<int32_t>(ld_acq_gpu_u32(&p.local_ws[kWsP2pEnterPhase]) - ep_base) < 0) {
-        }
+        wait_ge_s32_gpu_sleep(&p.local_ws[kWsP2pEnterPhase], ep_base, 32u);
       }
     }
     __syncthreads();
@@ -3033,8 +3042,7 @@ __device__ __forceinline__ void p2p_enter_from_large(
     const uint32_t peer = ring_peer<kWorldSize>(p.rank, threadIdx.x);
     for (uint32_t c = blockIdx.x; c < kLargeCtas; c += gridDim.x) {
       const uint32_t* cflag = large_flag_ptr(p.self_base + flag_off, c, 8u + peer);
-      while (static_cast<int32_t>(ld_acq_sys_u32(cflag) - prev_ep) < 0) {
-      }
+      wait_ge_s32_sys_sleep(cflag, prev_ep, 32u);
     }
   }
   __syncthreads();
@@ -3044,8 +3052,7 @@ __device__ __forceinline__ void p2p_enter_from_large(
       st_relaxed_gpu_u32(&p.local_ws[kWsP2pEnterCnt], 0u);
       st_release_gpu_u32(&p.local_ws[kWsP2pEnterPhase], ep_base);
     } else {
-      while (static_cast<int32_t>(ld_acq_gpu_u32(&p.local_ws[kWsP2pEnterPhase]) - ep_base) < 0) {
-      }
+      wait_ge_s32_gpu_sleep(&p.local_ws[kWsP2pEnterPhase], ep_base, 32u);
     }
   }
   __syncthreads();
@@ -3157,8 +3164,7 @@ __global__ __launch_bounds__(kP2pThreads, 1) void mxfp8_gemm_rs_p2p_kernel(
         const uint32_t peer = ring_peer<kWorldSize>(p.rank, tid);
         const uint32_t* cflag = large_flag_ptr(p.self_base + flag_off, 1u + slot, 16u + peer);
         const uint32_t need = ep_c - p.num_slots;
-        while (static_cast<int32_t>(ld_acq_sys_u32(cflag) - need) < 0) {
-        }
+        wait_ge_s32_sys_sleep(cflag, need, 32u);
       }
       __syncthreads();
     }
@@ -3294,6 +3300,7 @@ __global__ __launch_bounds__(kP2pThreads, 1) void mxfp8_gemm_rs_p2p_kernel(
       if (done == gridDim.x) {
         st_relaxed_gpu_u32(&p.local_ws[kWsP2pSentBase + slot], 0u);
         fence_acq_rel_sys();
+        st_release_gpu_u32(large_flag_ptr(p.self_base + flag_off, 1u + slot, p.rank), ep_c);
 #pragma unroll
         for (uint32_t s = 1u; s < static_cast<uint32_t>(kWorldSize); ++s) {
           const uint32_t dst_r = ring_peer<kWorldSize>(p.rank, s);
@@ -3302,11 +3309,10 @@ __global__ __launch_bounds__(kP2pThreads, 1) void mxfp8_gemm_rs_p2p_kernel(
         }
       }
     }
-    if (tid >= 1u && tid < static_cast<uint32_t>(kWorldSize)) {
+    if (tid < static_cast<uint32_t>(kWorldSize)) {
       const uint32_t src = ring_peer<kWorldSize>(p.rank, tid);
       const uint32_t* dflag = large_flag_ptr(p.self_base + flag_off, 1u + slot, src);
-      while (static_cast<int32_t>(ld_acq_sys_u32(dflag) - ep_c) < 0) {
-      }
+      wait_ge_s32_sys_sleep(dflag, ep_c, 32u);
     }
     __syncthreads();
 
@@ -3918,7 +3924,8 @@ inline void dispatch_for_world(
     // Otherwise 1-SM 128x128 eliminates entry/exit cluster_sync() skew and odd-M padding.
     const uint32_t total_tiles_1sm = grid_m_1cta * grid_n128;
     const uint32_t eff_grid_est = (total_tiles_1sm < cta_cap) ? total_tiles_1sm : cta_cap;
-    const uint32_t cluster_headroom_cap = (get_sm_count_cached(dev_id) * 7u) / 8u;
+    const uint32_t sm_count = get_sm_count_cached(dev_id);
+    const uint32_t cluster_headroom_cap = (sm_count >= 16u) ? ((sm_count * 7u) / 8u) : sm_count;
     const bool use_2cta_direct =
         can_2cta && ((grid_m_1cta & 1u) == 0u) && (grid_m_1cta > 12u) &&
         (eff_grid_est <= cluster_headroom_cap);
@@ -4111,12 +4118,10 @@ void RunMxfp8GemmReduceScatter(
   const uint32_t safe_default_cap = (sm_count > 8u) ? (sm_count - 4u) : sm_count;
   const uint32_t headroom_cap = (sm_count >= 16u) ? ((sm_count * 7u) / 8u) : sm_count;
   const uint32_t cta_cap =
-      (max_ctas > 0)
-          ? ((static_cast<uint32_t>(max_ctas) < sm_count) ? static_cast<uint32_t>(max_ctas)
-                                                          : sm_count)
+      (max_ctas > 0 && static_cast<uint64_t>(max_ctas) < static_cast<uint64_t>(safe_default_cap))
+          ? static_cast<uint32_t>(max_ctas)
           : safe_default_cap;
-  const uint32_t chunked_cap =
-      (max_ctas > 0) ? cta_cap : ((cta_cap < headroom_cap) ? cta_cap : headroom_cap);
+  const uint32_t chunked_cap = (cta_cap < headroom_cap) ? cta_cap : headroom_cap;
 
   switch (world_size) {
     case 2:

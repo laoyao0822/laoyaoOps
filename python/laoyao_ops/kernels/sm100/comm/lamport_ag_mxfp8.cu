@@ -81,9 +81,27 @@ constexpr uint32_t kMcSlotNeed0Off = 16096u;
 constexpr uint32_t kMcSlotNeed1Off = 16128u;
 constexpr uint32_t kMcAsyncActiveOff = 16192u;
 // Disjoint 128B-isolated flags for Path A Direct Symmetric Output MC AllGather:
-constexpr uint32_t kMcAgBarrierOff = 16224u;
-constexpr uint32_t kMcAgLocalDoneOff = 16256u;
-constexpr uint32_t kMcAgExpectedOff = 16288u;
+// Slot 0 keeps legacy offsets [16224, 16256, 16288]; slots 1..7 occupy unused [128..799].
+constexpr uint32_t kMcAgNumBarrierSlots = 8u;
+constexpr uint32_t kMcAgBarrierOff0 = 16224u;
+constexpr uint32_t kMcAgLocalDoneOff0 = 16256u;
+constexpr uint32_t kMcAgExpectedOff0 = 16288u;
+constexpr uint32_t kMcAgExtraSlotBaseOff = 128u;
+constexpr uint32_t kMcAgExtraSlotStride = 96u;  // 3 x 128B-isolated uint32 flags per slot
+
+__device__ __forceinline__ void mc_ag_barrier_offs(
+    uint32_t slot, uint32_t& bar_off, uint32_t& done_off, uint32_t& exp_off) {
+  if (slot == 0u) {
+    bar_off = kMcAgBarrierOff0;
+    done_off = kMcAgLocalDoneOff0;
+    exp_off = kMcAgExpectedOff0;
+  } else {
+    const uint32_t base = kMcAgExtraSlotBaseOff + (slot - 1u) * kMcAgExtraSlotStride;
+    bar_off = base;
+    done_off = base + 32u;
+    exp_off = base + 64u;
+  }
+}
 
 constexpr uint32_t kMaxCachedDevices = 64u;
 std::atomic<int> g_sm_count_cache[kMaxCachedDevices];
@@ -194,6 +212,7 @@ struct Mxfp8AgParams {
   uint32_t local_idx_is_i64;          // 1 if local_idx_ptr points to int64_t
   uint32_t in_sf_aligned16;           // 1 if (G % 16 == 0) && ((in_sf & 15) == 0)
   uint32_t out_sf_aligned16;          // 1 if (G % 16 == 0) && ((out_sf & 15) == 0)
+  uint32_t barrier_slot;              // Path A Direct MC exit barrier slot in [0, 7]
   FastDivU32 div_q_packs;
   FastDivU32 div_q_pair_cols;
   FastDivU32 div_sf_row_packs;
@@ -256,6 +275,7 @@ __device__ __forceinline__ uint4 ld_g_u32x4(const uint4* ptr) {
   return v;
 }
 
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 1000)
 __device__ __forceinline__ uint4 ld_volatile_u32x4(const uint4* ptr) {
   uint4 v;
   asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -264,6 +284,7 @@ __device__ __forceinline__ uint4 ld_volatile_u32x4(const uint4* ptr) {
                : "memory");
   return v;
 }
+#endif
 
 __device__ __forceinline__ uint32_t ld_volatile_u32(const uint32_t* ptr) {
   uint32_t v;
@@ -704,6 +725,11 @@ __device__ __forceinline__ uint32_t large_enter_sync(
           dirty2,
           blockIdx.x * kBlockThreads + threadIdx.x,
           gridDim.x * kBlockThreads);
+      __syncthreads();
+      if (threadIdx.x == 0u) {
+        __threadfence_system();
+      }
+      __syncthreads();
     }
   } else {
     if (threadIdx.x >= 1u && threadIdx.x < static_cast<uint32_t>(kWorldSize)) {
@@ -1022,27 +1048,48 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
   uint4* const cur_local = local_base + cur_off;
 
   const uint32_t q_n = p.chunk_q_packs;
-  const uint32_t q_units = kAligned32 ? (q_n >> 1) : q_n;
+  // Always partition Q in collective-uniform 32B-pair units (K % 32 == 0 => q_n is always even),
+  // so CTA-to-pack ownership is 100% identical across ranks regardless of local 16B vs 32B ptr
+  // alignment (eliminates per-rank q_al32 divergence deadlock under partial SM residency).
+  const uint32_t q_units = q_n >> 1;
   const uint32_t sf_n = p.chunk_sf_packs;
   const uint32_t data_n = q_n + sf_n;
   const uint32_t total_units = q_units + sf_n;
   const uint32_t shard_n = p.shard_packs;
   const uint64_t stage_dst_base = cur_off + static_cast<uint64_t>(p.rank) * shard_n;
 
-  // Balanced Q / SF work partitioning:
-  // - Unthrottled (`total_units <= gstride`): 1 unit/thread across all active SMs (0 wrap-around).
-  // - Throttled (`total_units > gstride`, e.g. max_ctas=48/64): assign warp-aligned contiguous
-  //   per-CTA slices for BOTH Q and SF (SF on upper warp-aligned TIDs) so every CTA keeps 1024B
-  //   warp coalescing and SF runs across all active SMs without wrap-around tails on CTAs 0..k.
+  // Work partitioning:
+  // - kLocalIdx (`idx_mode == 2`): row-owned CTA partitioning — every active CTA owns a disjoint
+  //   range of whole rows `[r_lo, r_lo + r_cnt)`, strictly 1 thread writes each row's `idx` word
+  //   BEFORE Q/SF sends (preserving 3-stage Lamport single-writer invariant with zero cross-CTA
+  //   dependency under partial SM residency).
+  // - Contiguous / global scatter (`idx_mode in {0, 1}`): balanced Q/SF unthrottled or
+  //   warp-aligned per-CTA throttled partitioning.
   uint32_t q_u0 = gtid;
   uint32_t q_u1 = q_units;
   uint32_t q_step = gstride;
-  uint32_t sf_lo = 0u;
   uint32_t sf_u0 = sf_n;
   uint32_t sf_u1 = sf_n;
   uint32_t sf_step = gstride;
   uint32_t active_send_ctas = gridDim.x;
-  if (total_units <= gstride) {
+  uint32_t loc_r_lo = 0u;
+  uint32_t loc_r_cnt = 0u;
+  if constexpr (kLocalIdx) {
+    const uint32_t active_ctas = (p.chunk_rows < gridDim.x) ? p.chunk_rows : gridDim.x;
+    active_send_ctas = active_ctas;
+    if (blockIdx.x < active_ctas) {
+      const uint32_t rq = p.chunk_rows / active_ctas;
+      const uint32_t rrem = p.chunk_rows - rq * active_ctas;
+      loc_r_lo = blockIdx.x * rq + (blockIdx.x < rrem ? blockIdx.x : rrem);
+      loc_r_cnt = rq + (blockIdx.x < rrem ? 1u : 0u);
+    }
+    q_u0 = loc_r_lo * p.q_pair_cols + tid;
+    q_u1 = (loc_r_lo + loc_r_cnt) * p.q_pair_cols;
+    q_step = kThreads;
+    sf_u0 = loc_r_lo * p.sf_row_packs + tid;
+    sf_u1 = (loc_r_lo + loc_r_cnt) * p.sf_row_packs;
+    sf_step = kThreads;
+  } else if (total_units <= gstride) {
     if (gtid >= q_units) {
       sf_u0 = gtid - q_units;
     }
@@ -1056,7 +1103,7 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
     q_step = kThreads;
 
     const uint32_t sf_per = (((sf_n + gridDim.x - 1u) / gridDim.x) + 31u) & ~31u;
-    sf_lo = blockIdx.x * sf_per;
+    const uint32_t sf_lo = blockIdx.x * sf_per;
     sf_u1 = (sf_lo < sf_n) ? ((sf_lo + sf_per < sf_n) ? (sf_lo + sf_per) : sf_n) : sf_lo;
     const uint32_t sf_span = sf_u1 - sf_lo;
     const uint32_t sf_aligned = (sf_span + 31u) & ~31u;
@@ -1081,15 +1128,42 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
         kThreads);
   }
 
+  // 1-idx. Strictly single-writer local index broadcast (BEFORE Q/SF sends, zero redundant writes).
+  if constexpr (kLocalIdx) {
+    for (uint32_t dr = tid; dr < loc_r_cnt; dr += kThreads) {
+      const uint32_t r_rel = loc_r_lo + dr;
+      const uint32_t my_idx_u32 =
+          static_cast<uint32_t>(static_cast<const IdxT*>(p.local_idx_ptr)[p.row_off + r_rel]);
+      const uint64_t idx_u32_off = (stage_dst_base + data_n) * 4ull + r_rel;
+      if constexpr (kUseMulticast) {
+        st_multimem_relaxed_sys_u32(
+            reinterpret_cast<uint32_t*>(p.mc_base) + idx_u32_off, my_idx_u32);
+      } else {
+        for (int s = 1; s < kWorldSize; ++s) {
+          st_relaxed_sys_u32(
+              reinterpret_cast<uint32_t*>(
+                  select_peer_ptr<kWorldSize>(p, static_cast<uint32_t>(s))) +
+                  idx_u32_off,
+              my_idx_u32);
+        }
+      }
+    }
+  }
+
   // 1A. Send Q + Own-Shard Q (separate scope so Q & SF register live ranges never overlap!).
   {
     const uint4* const in_q_chunk = p.in_q + static_cast<uint64_t>(p.row_off) * p.q_packs;
     for (uint32_t u = q_u0; u < q_u1; u += q_step) {
+      const uint32_t p0 = u << 1;
+      uint4 a0, b0;
       if constexpr (kAligned32) {
-        const uint32_t p0 = u << 1;
-        uint4 a0, b0;
         ld_l2_u32x8(in_q_chunk + p0, a0, b0);
-        const uint4 sa0 = encode_pack(a0), sb0 = encode_pack(b0);
+      } else {
+        a0 = ld_g_u32x4(in_q_chunk + p0);
+        b0 = ld_g_u32x4(in_q_chunk + p0 + 1u);
+      }
+      const uint4 sa0 = encode_pack(a0), sb0 = encode_pack(b0);
+      if constexpr (kAligned32) {
         if constexpr (kUseMulticast) {
           st_rlx_sys_mc_u32x8(reinterpret_cast<uint4*>(p.mc_base) + stage_dst_base + p0, sa0, sb0);
         } else {
@@ -1100,87 +1174,48 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
                 sa0, sb0);
           }
         }
-        if constexpr (kHasScatter) {
-          const uint32_t r_rel = fast_div_u32(u, p.div_q_pair_cols);
-          const uint32_t pair_col = u - r_rel * p.q_pair_cols;
-          const uint32_t local_row = p.row_off + r_rel;
-          uint64_t my_dst_row;
-          if constexpr (kLocalIdx) {
-            const uint32_t my_idx_u32 =
-                static_cast<uint32_t>(static_cast<const IdxT*>(p.local_idx_ptr)[local_row]);
-            my_dst_row = static_cast<uint64_t>(my_idx_u32);
-            if (pair_col == 0u || u == q_u0) {
-              const uint64_t idx_u32_off = (stage_dst_base + data_n) * 4ull + r_rel;
-              if constexpr (kUseMulticast) {
-                st_multimem_relaxed_sys_u32(
-                    reinterpret_cast<uint32_t*>(p.mc_base) + idx_u32_off, my_idx_u32);
-              } else {
-                for (int s = 1; s < kWorldSize; ++s) {
-                  st_relaxed_sys_u32(
-                      reinterpret_cast<uint32_t*>(
-                          select_peer_ptr<kWorldSize>(p, static_cast<uint32_t>(s))) +
-                          idx_u32_off,
-                      my_idx_u32);
-                }
-              }
-            }
-          } else {
-            my_dst_row = static_cast<uint64_t>(static_cast<const IdxT*>(
-                p.dst_idx_ptr)[static_cast<uint64_t>(p.rank) * p.num_rows + local_row]);
-          }
-          st_cs_u32x8(p.out_q + my_dst_row * p.q_packs + (pair_col << 1), a0, b0);
-        } else {
-          st_cs_u32x8(
-              p.out_q + (static_cast<uint64_t>(p.rank) * p.num_rows + p.row_off) * p.q_packs + p0,
-              a0, b0);
-        }
       } else {
-        const uint4 local_v = ld_g_u32x4(in_q_chunk + u);
-        const uint4 send_v = encode_pack(local_v);
         if constexpr (kUseMulticast) {
-          st_multimem_relaxed_sys_u32x4(
-              reinterpret_cast<uint4*>(p.mc_base) + stage_dst_base + u, send_v);
+          uint4* const mc_p = reinterpret_cast<uint4*>(p.mc_base) + stage_dst_base + p0;
+          st_multimem_relaxed_sys_u32x4(mc_p, sa0);
+          st_multimem_relaxed_sys_u32x4(mc_p + 1u, sb0);
         } else {
           for (int s = 1; s < kWorldSize; ++s) {
-            st_relaxed_sys_u32x4(
+            uint4* const peer_p =
                 reinterpret_cast<uint4*>(select_peer_ptr<kWorldSize>(p, static_cast<uint32_t>(s))) +
-                    stage_dst_base + u,
-                send_v);
+                stage_dst_base + p0;
+            st_relaxed_sys_u32x4(peer_p, sa0);
+            st_relaxed_sys_u32x4(peer_p + 1u, sb0);
           }
         }
-        if constexpr (kHasScatter) {
-          const uint32_t r_rel = fast_div_u32(u, p.div_q_packs);
-          const uint32_t col_pack = u - r_rel * p.q_packs;
-          const uint32_t local_row = p.row_off + r_rel;
-          uint64_t my_dst_row;
-          if constexpr (kLocalIdx) {
-            const uint32_t my_idx_u32 =
-                static_cast<uint32_t>(static_cast<const IdxT*>(p.local_idx_ptr)[local_row]);
-            my_dst_row = static_cast<uint64_t>(my_idx_u32);
-            if (col_pack == 0u || u == q_u0) {
-              const uint64_t idx_u32_off = (stage_dst_base + data_n) * 4ull + r_rel;
-              if constexpr (kUseMulticast) {
-                st_multimem_relaxed_sys_u32(
-                    reinterpret_cast<uint32_t*>(p.mc_base) + idx_u32_off, my_idx_u32);
-              } else {
-                for (int s = 1; s < kWorldSize; ++s) {
-                  st_relaxed_sys_u32(
-                      reinterpret_cast<uint32_t*>(
-                          select_peer_ptr<kWorldSize>(p, static_cast<uint32_t>(s))) +
-                          idx_u32_off,
-                      my_idx_u32);
-                }
-              }
-            }
-          } else {
-            my_dst_row = static_cast<uint64_t>(static_cast<const IdxT*>(
-                p.dst_idx_ptr)[static_cast<uint64_t>(p.rank) * p.num_rows + local_row]);
-          }
-          st_cs_u32x4(p.out_q + my_dst_row * p.q_packs + col_pack, local_v);
+      }
+      if constexpr (kHasScatter) {
+        const uint32_t r_rel = fast_div_u32(u, p.div_q_pair_cols);
+        const uint32_t pair_col = u - r_rel * p.q_pair_cols;
+        const uint32_t local_row = p.row_off + r_rel;
+        uint64_t my_dst_row;
+        if constexpr (kLocalIdx) {
+          my_dst_row = static_cast<uint64_t>(
+              static_cast<uint32_t>(static_cast<const IdxT*>(p.local_idx_ptr)[local_row]));
         } else {
-          st_cs_u32x4(
-              p.out_q + (static_cast<uint64_t>(p.rank) * p.num_rows + p.row_off) * p.q_packs + u,
-              local_v);
+          my_dst_row = static_cast<uint64_t>(static_cast<const IdxT*>(
+              p.dst_idx_ptr)[static_cast<uint64_t>(p.rank) * p.num_rows + local_row]);
+        }
+        uint4* const out_p = p.out_q + my_dst_row * p.q_packs + (pair_col << 1);
+        if constexpr (kAligned32) {
+          st_cs_u32x8(out_p, a0, b0);
+        } else {
+          st_cs_u32x4(out_p, a0);
+          st_cs_u32x4(out_p + 1u, b0);
+        }
+      } else {
+        uint4* const out_p =
+            p.out_q + (static_cast<uint64_t>(p.rank) * p.num_rows + p.row_off) * p.q_packs + p0;
+        if constexpr (kAligned32) {
+          st_cs_u32x8(out_p, a0, b0);
+        } else {
+          st_cs_u32x4(out_p, a0);
+          st_cs_u32x4(out_p + 1u, b0);
         }
       }
     }
@@ -1192,7 +1227,10 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
     const bool out_sf_al16 = (p.out_sf_aligned16 != 0u);
     for (uint32_t sfi = sf_u0; sfi < sf_u1; sfi += sf_step) {
       uint32_t r_rel, col_pack;
-      if (p.swizzled != 0u) {
+      if constexpr (kLocalIdx) {
+        r_rel = fast_div_u32(sfi, p.div_sf_row_packs);
+        col_pack = sfi - r_rel * p.sf_row_packs;
+      } else if (p.swizzled != 0u) {
         col_pack = fast_div_u32(sfi, p.div_chunk_rows);
         r_rel = sfi - col_pack * p.chunk_rows;
       } else {
@@ -1217,25 +1255,8 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
       }
       uint64_t dst_row;
       if constexpr (kLocalIdx) {
-        const uint32_t my_idx_u32 =
-            static_cast<uint32_t>(static_cast<const IdxT*>(p.local_idx_ptr)[local_row]);
-        dst_row = static_cast<uint64_t>(my_idx_u32);
-        if (col_pack == 0u || sfi == sf_u0 ||
-            (p.swizzled != 0u && (sfi - sf_lo) < p.chunk_rows)) {
-          const uint64_t idx_u32_off = (stage_dst_base + data_n) * 4ull + r_rel;
-          if constexpr (kUseMulticast) {
-            st_multimem_relaxed_sys_u32(
-                reinterpret_cast<uint32_t*>(p.mc_base) + idx_u32_off, my_idx_u32);
-          } else {
-            for (int s = 1; s < kWorldSize; ++s) {
-              st_relaxed_sys_u32(
-                  reinterpret_cast<uint32_t*>(
-                      select_peer_ptr<kWorldSize>(p, static_cast<uint32_t>(s))) +
-                      idx_u32_off,
-                  my_idx_u32);
-            }
-          }
-        }
+        dst_row = static_cast<uint64_t>(
+            static_cast<uint32_t>(static_cast<const IdxT*>(p.local_idx_ptr)[local_row]));
       } else if constexpr (kHasScatter) {
         dst_row = static_cast<uint64_t>(static_cast<const IdxT*>(
             p.dst_idx_ptr)[static_cast<uint64_t>(p.rank) * p.num_rows + local_row]);
@@ -1263,44 +1284,33 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
         p.out_sf, p.m_total, p.padded_m, p.n_col_blocks, p.div_n_col_blocks, gtid, gstride);
   }
 
-  // For single-pass fused local scatter (`kLocalIdx`), cache this CTA's Q row span in SMEM.
+  // For row-owned fused local scatter (`kLocalIdx`), cache this CTA's row indices in SMEM.
   constexpr uint32_t kSmemIdxCols = kLocalIdx ? 16u : 1u;
   __shared__ uint32_t s_idx[kWorldSize][kSmemIdxCols];
   bool use_smem_idx = false;
   uint32_t cta_r0 = 0u;
   uint32_t n_cta_rows = 0u;
   if constexpr (kLocalIdx) {
-    if (total_units <= gstride) {
-      const uint32_t cta_u0 = blockIdx.x * kThreads;
-      const uint32_t cta_u1_raw = cta_u0 + kThreads - 1u;
-      const uint32_t cta_u1 = (cta_u1_raw < q_units) ? cta_u1_raw : (q_units - 1u);
-      if (cta_u0 < q_units && cta_u1_raw < q_units) {
-        const uint32_t r0 = kAligned32 ? fast_div_u32(cta_u0, p.div_q_pair_cols)
-                                       : fast_div_u32(cta_u0, p.div_q_packs);
-        const uint32_t r1 = kAligned32 ? fast_div_u32(cta_u1, p.div_q_pair_cols)
-                                       : fast_div_u32(cta_u1, p.div_q_packs);
-        n_cta_rows = r1 - r0 + 1u;
-        if (n_cta_rows <= kSmemIdxCols) {
-          use_smem_idx = true;
-          cta_r0 = r0;
-          if (tid < static_cast<uint32_t>(kWorldSize - 1) * kSmemIdxCols) {
-            const uint32_t s = 1u + (tid >> 4);
-            const uint32_t dr = tid & 15u;
-            if (dr < n_cta_rows) {
-              const uint32_t src =
-                  static_cast<uint32_t>(ring_peer<kWorldSize>(p.rank, static_cast<int>(s)));
-              const uint32_t* const src_idx_u32 = reinterpret_cast<const uint32_t*>(
-                  cur_local + static_cast<uint64_t>(src) * shard_n + data_n);
-              uint32_t dst_u32 = ld_volatile_u32(src_idx_u32 + r0 + dr);
-              while (dst_u32 == kSentinelU32) {
-                dst_u32 = ld_volatile_u32(src_idx_u32 + r0 + dr);
-              }
-              s_idx[src][dr] = dst_u32;
-            }
+    if (loc_r_cnt > 0u && loc_r_cnt <= kSmemIdxCols) {
+      use_smem_idx = true;
+      cta_r0 = loc_r_lo;
+      n_cta_rows = loc_r_cnt;
+      if (tid < static_cast<uint32_t>(kWorldSize - 1) * kSmemIdxCols) {
+        const uint32_t s = 1u + (tid >> 4);
+        const uint32_t dr = tid & 15u;
+        if (dr < loc_r_cnt) {
+          const uint32_t src =
+              static_cast<uint32_t>(ring_peer<kWorldSize>(p.rank, static_cast<int>(s)));
+          const uint32_t* const src_idx_u32 = reinterpret_cast<const uint32_t*>(
+              cur_local + static_cast<uint64_t>(src) * shard_n + data_n);
+          uint32_t dst_u32 = ld_volatile_u32(src_idx_u32 + loc_r_lo + dr);
+          while (dst_u32 == kSentinelU32) {
+            dst_u32 = ld_volatile_u32(src_idx_u32 + loc_r_lo + dr);
           }
-          __syncthreads();
+          s_idx[src][dr] = dst_u32;
         }
       }
+      __syncthreads();
     }
   }
 
@@ -1311,101 +1321,60 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
     const uint64_t out_rk_stride = static_cast<uint64_t>(p.num_rows) * p.q_packs;
     const uint64_t out_row_off = static_cast<uint64_t>(p.row_off) * p.q_packs;
     for (uint32_t u = q_u0; u < q_u1; u += q_step) {
-      if constexpr (kAligned32) {
-        const uint32_t p0 = u << 1;
-        uint32_t r_rel = 0u, col_pack = 0u;
-        if constexpr (kHasScatter) {
-          r_rel = fast_div_u32(u, p.div_q_pair_cols);
-          col_pack = (u - r_rel * p.q_pair_cols) << 1;
-        }
-        const uint32_t local_row = p.row_off + r_rel;
-        uint4* const cur_p0 = cur_local + p0;
-        uint4* const out_p0 = p.out_q + out_row_off + p0;
-        uint32_t pending = kInitPending;
-        while (pending != 0u) {
+      const uint32_t p0 = u << 1;
+      uint32_t r_rel = 0u, col_pack = 0u;
+      if constexpr (kHasScatter) {
+        r_rel = fast_div_u32(u, p.div_q_pair_cols);
+        col_pack = (u - r_rel * p.q_pair_cols) << 1;
+      }
+      const uint32_t local_row = p.row_off + r_rel;
+      uint4* const cur_p0 = cur_local + p0;
+      uint4* const out_p0 = p.out_q + out_row_off + p0;
+      uint32_t pending = kInitPending;
+      while (pending != 0u) {
 #pragma unroll
-          for (int s = 1; s < kWorldSize; ++s) {
-            const uint32_t bit = 1u << s;
-            if (pending & bit) {
-              const uint32_t src = static_cast<uint32_t>(ring_peer<kWorldSize>(p.rank, s));
-              uint4 ra, rb;
-              ld_rlx_sys_l1na_u32x8(cur_p0 + static_cast<uint64_t>(src) * shard_n, ra, rb);
-              if (!is_dirty_pair(ra, rb)) {
-                if constexpr (kLocalIdx) {
-                  uint32_t dst_u32;
-                  if (use_smem_idx) {
-                    dst_u32 = s_idx[src][r_rel - cta_r0];
-                  } else {
-                    const uint32_t* const src_idx_u32 = reinterpret_cast<const uint32_t*>(
-                        cur_local + static_cast<uint64_t>(src) * shard_n + data_n);
-                    dst_u32 = ld_volatile_u32(src_idx_u32 + r_rel);
-                    while (dst_u32 == kSentinelU32) {
-                      dst_u32 = ld_volatile_u32(src_idx_u32 + r_rel);
-                    }
-                  }
-                  st_cs_u32x8(
-                      p.out_q + static_cast<uint64_t>(dst_u32) * p.q_packs + col_pack,
-                      decode_pack(ra),
-                      decode_pack(rb));
-                } else if constexpr (kHasScatter) {
-                  const uint64_t dst_row = static_cast<uint64_t>(static_cast<const IdxT*>(
-                      p.dst_idx_ptr)[static_cast<uint64_t>(src) * p.num_rows + local_row]);
-                  st_cs_u32x8(
-                      p.out_q + dst_row * p.q_packs + col_pack, decode_pack(ra), decode_pack(rb));
-                } else {
-                  st_cs_u32x8(
-                      out_p0 + static_cast<uint64_t>(src) * out_rk_stride,
-                      decode_pack(ra),
-                      decode_pack(rb));
-                }
-                pending ^= bit;
-              }
+        for (int s = 1; s < kWorldSize; ++s) {
+          const uint32_t bit = 1u << s;
+          if (pending & bit) {
+            const uint32_t src = static_cast<uint32_t>(ring_peer<kWorldSize>(p.rank, s));
+            uint4 ra, rb;
+            const uint4* const sp = cur_p0 + static_cast<uint64_t>(src) * shard_n;
+            if constexpr (kAligned32) {
+              ld_rlx_sys_l1na_u32x8(sp, ra, rb);
+            } else {
+              ra = ld_rlx_sys_l1na_u32x4(sp);
+              rb = ld_rlx_sys_l1na_u32x4(sp + 1u);
             }
-          }
-        }
-      } else {
-        uint32_t r_rel = 0u, col_pack = 0u;
-        if constexpr (kHasScatter) {
-          r_rel = fast_div_u32(u, p.div_q_packs);
-          col_pack = u - r_rel * p.q_packs;
-        }
-        const uint32_t local_row = p.row_off + r_rel;
-        uint32_t pending = kInitPending;
-        while (pending != 0u) {
-#pragma unroll
-          for (int s = 1; s < kWorldSize; ++s) {
-            const uint32_t bit = 1u << s;
-            if (pending & bit) {
-              const uint32_t src = static_cast<uint32_t>(ring_peer<kWorldSize>(p.rank, s));
-              const uint4 raw_v =
-                  ld_volatile_u32x4(cur_local + static_cast<uint64_t>(src) * shard_n + u);
-              if (!is_dirty_pack(raw_v)) {
-                const uint4 v = decode_pack(raw_v);
-                if constexpr (kLocalIdx) {
-                  uint32_t dst_u32;
-                  if (use_smem_idx) {
-                    dst_u32 = s_idx[src][r_rel - cta_r0];
-                  } else {
-                    const uint32_t* const src_idx_u32 = reinterpret_cast<const uint32_t*>(
-                        cur_local + static_cast<uint64_t>(src) * shard_n + data_n);
-                    dst_u32 = ld_volatile_u32(src_idx_u32 + r_rel);
-                    while (dst_u32 == kSentinelU32) {
-                      dst_u32 = ld_volatile_u32(src_idx_u32 + r_rel);
-                    }
-                  }
-                  st_cs_u32x4(p.out_q + static_cast<uint64_t>(dst_u32) * p.q_packs + col_pack, v);
-                } else if constexpr (kHasScatter) {
-                  const uint64_t dst_row = static_cast<uint64_t>(static_cast<const IdxT*>(
-                      p.dst_idx_ptr)[static_cast<uint64_t>(src) * p.num_rows + local_row]);
-                  st_cs_u32x4(p.out_q + dst_row * p.q_packs + col_pack, v);
+            if (!is_dirty_pair(ra, rb)) {
+              const uint4 da = decode_pack(ra), db = decode_pack(rb);
+              uint4* dst_p;
+              if constexpr (kLocalIdx) {
+                uint32_t dst_u32;
+                if (use_smem_idx) {
+                  dst_u32 = s_idx[src][r_rel - cta_r0];
                 } else {
-                  st_cs_u32x4(
-                      p.out_q +
-                          (static_cast<uint64_t>(src) * p.num_rows + p.row_off) * p.q_packs + u,
-                      v);
+                  const uint32_t* const src_idx_u32 = reinterpret_cast<const uint32_t*>(
+                      cur_local + static_cast<uint64_t>(src) * shard_n + data_n);
+                  dst_u32 = ld_volatile_u32(src_idx_u32 + r_rel);
+                  while (dst_u32 == kSentinelU32) {
+                    dst_u32 = ld_volatile_u32(src_idx_u32 + r_rel);
+                  }
                 }
-                pending ^= bit;
+                dst_p = p.out_q + static_cast<uint64_t>(dst_u32) * p.q_packs + col_pack;
+              } else if constexpr (kHasScatter) {
+                const uint64_t dst_row = static_cast<uint64_t>(static_cast<const IdxT*>(
+                    p.dst_idx_ptr)[static_cast<uint64_t>(src) * p.num_rows + local_row]);
+                dst_p = p.out_q + dst_row * p.q_packs + col_pack;
+              } else {
+                dst_p = out_p0 + static_cast<uint64_t>(src) * out_rk_stride;
               }
+              if constexpr (kAligned32) {
+                st_cs_u32x8(dst_p, da, db);
+              } else {
+                st_cs_u32x4(dst_p, da);
+                st_cs_u32x4(dst_p + 1u, db);
+              }
+              pending ^= bit;
             }
           }
         }
@@ -1418,7 +1387,10 @@ lamport_ag_mxfp8_direct_kernel(Mxfp8AgParams p) {
     const bool out_sf_al16 = (p.out_sf_aligned16 != 0u);
     for (uint32_t sfi = sf_u0; sfi < sf_u1; sfi += sf_step) {
       uint32_t r_rel, col_pack;
-      if (p.swizzled != 0u) {
+      if constexpr (kLocalIdx) {
+        r_rel = fast_div_u32(sfi, p.div_sf_row_packs);
+        col_pack = sfi - r_rel * p.sf_row_packs;
+      } else if (p.swizzled != 0u) {
         col_pack = fast_div_u32(sfi, p.div_chunk_rows);
         r_rel = sfi - col_pack * p.chunk_rows;
       } else {
@@ -2302,21 +2274,23 @@ lamport_ag_mxfp8_direct_mc_kernel(Mxfp8AgParams p) {
   __syncthreads();
   if (tid == 0u) {
     asm volatile("fence.acq_rel.sys;" ::: "memory");
+    uint32_t bar_off, done_off, exp_off;
+    mc_ag_barrier_offs(p.barrier_slot, bar_off, done_off, exp_off);
     uint32_t* const f_uc = reinterpret_cast<uint32_t*>(p.peer_ptrs[0] + mc_flag_off);
     uint32_t old_done;
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                  : "=r"(old_done)
-                 : "l"(f_uc + kMcAgLocalDoneOff)
+                 : "l"(f_uc + done_off)
                  : "memory");
     if (old_done + 1u == gridDim.x) {
-      st_relaxed_gpu_u32(f_uc + kMcAgLocalDoneOff, 0u);
+      st_relaxed_gpu_u32(f_uc + done_off, 0u);
       const uint32_t target =
-          ld_relaxed_gpu_u32(f_uc + kMcAgExpectedOff) + static_cast<uint32_t>(kWorldSize);
-      st_relaxed_gpu_u32(f_uc + kMcAgExpectedOff, target);
+          ld_relaxed_gpu_u32(f_uc + exp_off) + static_cast<uint32_t>(kWorldSize);
+      st_relaxed_gpu_u32(f_uc + exp_off, target);
       uint32_t* const bar_mc =
-          reinterpret_cast<uint32_t*>(p.mc_base + mc_flag_off) + kMcAgBarrierOff;
+          reinterpret_cast<uint32_t*>(p.mc_base + mc_flag_off) + bar_off;
       multimem_red_rel_sys_add1(bar_mc);
-      const uint32_t* const bar_uc = f_uc + kMcAgBarrierOff;
+      const uint32_t* const bar_uc = f_uc + bar_off;
       if (static_cast<int32_t>(ld_acq_u32(bar_uc) - target) < 0) {
         while (static_cast<int32_t>(ld_rlx_sys_u32(bar_uc) - target) < 0) {
           nanosleep_ns(32u);
@@ -3176,43 +3150,53 @@ inline void launch_direct_impl(const Mxfp8AgParams& p, uint32_t blocks, cudaStre
 
 template <int kWorldSize, int kIdxMode, typename IdxT>
 void launch_direct_t(const Mxfp8AgParams& p, uint32_t eff_max, cudaStream_t stream) {
+  // Determine (gridDim.x, kThreads) strictly from collective-uniform shape arguments (never from
+  // local pointer alignment `in_q | out_q`), handling 16B vs 32B vectorization purely locally.
   const bool q_al32 =
       ((p.stage_packs & 1ull) == 0ull) && ((p.shard_packs & 1u) == 0u) &&
       (((reinterpret_cast<uintptr_t>(p.in_q) | reinterpret_cast<uintptr_t>(p.out_q)) & 31u) == 0u);
-  auto calc_blocks = [&](uint32_t units, uint32_t threads) -> uint32_t {
-    const uint32_t data_blocks = (units + threads - 1u) / threads;
+  const uint32_t q_units = p.chunk_q_packs >> 1;
+  const uint32_t total_units = q_units + p.chunk_sf_packs;
+  auto calc_blocks = [&](uint32_t threads) -> uint32_t {
     const uint32_t min_clear =
         min_direct_clear_blocks(p.stage_packs, threads, kMinDirectClearCtas);
+    const uint32_t data_blocks =
+        (kIdxMode == 2) ? p.chunk_rows : ((total_units + threads - 1u) / threads);
     const uint32_t natural = (data_blocks > min_clear) ? data_blocks : min_clear;
     return (natural < eff_max) ? natural : eff_max;
   };
-  if (q_al32) {
-    const uint32_t q_units = p.chunk_q_packs >> 1;
-    const uint32_t total_units = q_units + p.chunk_sf_packs;
-    if constexpr (kIdxMode == 0) {
-      if (total_units <= eff_max * kDirectThreads) {
-        launch_direct_impl<kWorldSize, kIdxMode, true, kDirectThreads, IdxT>(
-            p, calc_blocks(total_units, kDirectThreads), stream);
-      } else if (total_units <= eff_max * kDirectMedThreads) {
-        launch_direct_impl<kWorldSize, kIdxMode, true, kDirectMedThreads, IdxT>(
-            p, calc_blocks(total_units, kDirectMedThreads), stream);
-      } else {
-        launch_direct_impl<kWorldSize, kIdxMode, true, kDirectBigThreads, IdxT>(
-            p, calc_blocks(total_units, kDirectBigThreads), stream);
-      }
+  auto dispatch_al = [&](auto threads_tag) {
+    constexpr uint32_t kT = decltype(threads_tag)::value;
+    const uint32_t blocks = calc_blocks(kT);
+    if (q_al32) {
+      launch_direct_impl<kWorldSize, kIdxMode, true, kT, IdxT>(p, blocks, stream);
     } else {
-      if (total_units <= eff_max * kDirectThreads) {
-        launch_direct_impl<kWorldSize, kIdxMode, true, kDirectThreads, IdxT>(
-            p, calc_blocks(total_units, kDirectThreads), stream);
-      } else {
-        launch_direct_impl<kWorldSize, kIdxMode, true, kDirectMedThreads, IdxT>(
-            p, calc_blocks(total_units, kDirectMedThreads), stream);
-      }
+      launch_direct_impl<kWorldSize, kIdxMode, false, kT, IdxT>(p, blocks, stream);
+    }
+  };
+  if constexpr (kIdxMode == 0) {
+    if (total_units <= eff_max * kDirectThreads) {
+      dispatch_al(std::integral_constant<uint32_t, kDirectThreads>{});
+    } else if (total_units <= eff_max * kDirectMedThreads) {
+      dispatch_al(std::integral_constant<uint32_t, kDirectMedThreads>{});
+    } else {
+      dispatch_al(std::integral_constant<uint32_t, kDirectBigThreads>{});
+    }
+  } else if constexpr (kIdxMode == 2) {
+    const uint32_t active_ctas = (p.chunk_rows < eff_max) ? p.chunk_rows : eff_max;
+    const uint32_t max_rows_per_cta = (p.chunk_rows + active_ctas - 1u) / active_ctas;
+    const uint32_t max_q_per_cta = max_rows_per_cta * p.q_pair_cols;
+    if (max_q_per_cta <= kDirectThreads) {
+      dispatch_al(std::integral_constant<uint32_t, kDirectThreads>{});
+    } else {
+      dispatch_al(std::integral_constant<uint32_t, kDirectMedThreads>{});
     }
   } else {
-    const uint32_t total_units = p.chunk_q_packs + p.chunk_sf_packs;
-    launch_direct_impl<kWorldSize, kIdxMode, false, kDirectThreads, IdxT>(
-        p, calc_blocks(total_units, kDirectThreads), stream);
+    if (total_units <= eff_max * kDirectThreads) {
+      dispatch_al(std::integral_constant<uint32_t, kDirectThreads>{});
+    } else {
+      dispatch_al(std::integral_constant<uint32_t, kDirectMedThreads>{});
+    }
   }
 }
 
@@ -3226,16 +3210,20 @@ void launch_direct_mc_t(const Mxfp8AgParams& p, uint32_t grid_ctas, cudaStream_t
 }
 
 template <int kWorldSize, typename IdxT>
-void launch_mc_t(const Mxfp8AgParams& p, uint32_t grid_ctas, cudaStream_t stream) {
-  static bool smem_configured = false;
-  if (!smem_configured) {
+void launch_mc_t(const Mxfp8AgParams& p, uint32_t grid_ctas, int dev_id, cudaStream_t stream) {
+  static std::atomic<uint64_t> smem_configured_mask{0ull};
+  const uint64_t dev_bit =
+      (dev_id >= 0 && dev_id < 64) ? (1ull << static_cast<uint32_t>(dev_id)) : 0ull;
+  if (dev_bit == 0ull || (smem_configured_mask.load(std::memory_order_acquire) & dev_bit) == 0ull) {
     cudaError_t attr_err = cudaFuncSetAttribute(
         lamport_ag_mxfp8_mc_kernel<kWorldSize, IdxT>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(kMcSmemBytes));
     TVM_FFI_ICHECK(attr_err == cudaSuccess)
         << "lamport_ag_mxfp8_mc smem config failed: " << cudaGetErrorString(attr_err);
-    smem_configured = true;
+    if (dev_bit != 0ull) {
+      smem_configured_mask.fetch_or(dev_bit, std::memory_order_release);
+    }
   }
   cudaLaunchAttribute attr{};
   cudaLaunchConfig_t cfg = make_pdl_launch_cfg(grid_ctas, kMcThreads, stream, &attr);
@@ -3246,16 +3234,20 @@ void launch_mc_t(const Mxfp8AgParams& p, uint32_t grid_ctas, cudaStream_t stream
 }
 
 template <int kWorldSize, typename IdxT>
-void launch_ring_t(const Mxfp8AgParams& p, uint32_t grid_ctas, cudaStream_t stream) {
-  static bool smem_configured = false;
-  if (!smem_configured) {
+void launch_ring_t(const Mxfp8AgParams& p, uint32_t grid_ctas, int dev_id, cudaStream_t stream) {
+  static std::atomic<uint64_t> smem_configured_mask{0ull};
+  const uint64_t dev_bit =
+      (dev_id >= 0 && dev_id < 64) ? (1ull << static_cast<uint32_t>(dev_id)) : 0ull;
+  if (dev_bit == 0ull || (smem_configured_mask.load(std::memory_order_acquire) & dev_bit) == 0ull) {
     cudaError_t attr_err = cudaFuncSetAttribute(
         lamport_ag_mxfp8_ring_kernel<kWorldSize, IdxT>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(kRingSmemBytes));
     TVM_FFI_ICHECK(attr_err == cudaSuccess)
         << "lamport_ag_mxfp8_ring smem config failed: " << cudaGetErrorString(attr_err);
-    smem_configured = true;
+    if (dev_bit != 0ull) {
+      smem_configured_mask.fetch_or(dev_bit, std::memory_order_release);
+    }
   }
   cudaLaunchAttribute attr{};
   cudaLaunchConfig_t cfg = make_pdl_launch_cfg(grid_ctas, kRingThreads, stream, &attr);
@@ -3353,24 +3345,24 @@ inline void dispatch_direct_mc(
 
 template <typename IdxT>
 inline void dispatch_mc(
-    const Mxfp8AgParams& p, int64_t world_size, uint32_t grid_ctas, cudaStream_t stream) {
+    const Mxfp8AgParams& p, int64_t world_size, uint32_t grid_ctas, int dev_id, cudaStream_t stream) {
   switch (world_size) {
-    case 2: launch_mc_t<2, IdxT>(p, grid_ctas, stream); break;
-    case 4: launch_mc_t<4, IdxT>(p, grid_ctas, stream); break;
-    case 6: launch_mc_t<6, IdxT>(p, grid_ctas, stream); break;
-    case 8: launch_mc_t<8, IdxT>(p, grid_ctas, stream); break;
+    case 2: launch_mc_t<2, IdxT>(p, grid_ctas, dev_id, stream); break;
+    case 4: launch_mc_t<4, IdxT>(p, grid_ctas, dev_id, stream); break;
+    case 6: launch_mc_t<6, IdxT>(p, grid_ctas, dev_id, stream); break;
+    case 8: launch_mc_t<8, IdxT>(p, grid_ctas, dev_id, stream); break;
     default: TVM_FFI_THROW(ValueError) << "unsupported world_size=" << world_size;
   }
 }
 
 template <typename IdxT>
 inline void dispatch_ring(
-    const Mxfp8AgParams& p, int64_t world_size, uint32_t grid_ctas, cudaStream_t stream) {
+    const Mxfp8AgParams& p, int64_t world_size, uint32_t grid_ctas, int dev_id, cudaStream_t stream) {
   switch (world_size) {
-    case 2: launch_ring_t<2, IdxT>(p, grid_ctas, stream); break;
-    case 4: launch_ring_t<4, IdxT>(p, grid_ctas, stream); break;
-    case 6: launch_ring_t<6, IdxT>(p, grid_ctas, stream); break;
-    case 8: launch_ring_t<8, IdxT>(p, grid_ctas, stream); break;
+    case 2: launch_ring_t<2, IdxT>(p, grid_ctas, dev_id, stream); break;
+    case 4: launch_ring_t<4, IdxT>(p, grid_ctas, dev_id, stream); break;
+    case 6: launch_ring_t<6, IdxT>(p, grid_ctas, dev_id, stream); break;
+    case 8: launch_ring_t<8, IdxT>(p, grid_ctas, dev_id, stream); break;
     default: TVM_FFI_THROW(ValueError) << "unsupported world_size=" << world_size;
   }
 }
@@ -3393,7 +3385,8 @@ void RunLamportAllGatherMxfp8(
     int64_t out_q_mc_ptr,
     int64_t out_sf_mc_ptr,
     int64_t num_stages,
-    int64_t max_ctas) {
+    int64_t max_ctas,
+    int64_t barrier_slot) {
   TVM_FFI_ICHECK(x_q.device().device_type == kDLCUDA && x_sf.device().device_type == kDLCUDA &&
                  out_q.device().device_type == kDLCUDA && out_sf.device().device_type == kDLCUDA);
   const int dev_id = x_q.device().device_id;
@@ -3415,6 +3408,9 @@ void RunLamportAllGatherMxfp8(
       << "lamport_all_gather_mxfp8: num_stages must be 2 or 3, got " << num_stages;
   TVM_FFI_ICHECK(max_ctas >= 0)
       << "lamport_all_gather_mxfp8: max_ctas must be >= 0, got " << max_ctas;
+  TVM_FFI_ICHECK(barrier_slot >= 0 && barrier_slot < static_cast<int64_t>(kMcAgNumBarrierSlots))
+      << "lamport_all_gather_mxfp8: barrier_slot must be in [0, " << (kMcAgNumBarrierSlots - 1u)
+      << "], got " << barrier_slot;
   const uint32_t max_ctas_u32 =
       (max_ctas <= 0)
           ? 0u
@@ -3525,6 +3521,7 @@ void RunLamportAllGatherMxfp8(
   base.zero_pad_rows = (swizzled != 0 && padded_m64 > M64) ? 1u : 0u;
   base.in_sf_aligned16 = ((G64 % 16) == 0 && (xsf_addr & 15u) == 0u) ? 1u : 0u;
   base.out_sf_aligned16 = ((G64 % 16) == 0 && (outsf_addr & 15u) == 0u) ? 1u : 0u;
+  base.barrier_slot = static_cast<uint32_t>(barrier_slot);
   base.div_q_packs = make_fast_div_u32(base.q_packs);
   base.div_q_pair_cols = make_fast_div_u32(base.q_pair_cols);
   base.div_sf_row_packs = make_fast_div_u32(base.sf_row_packs);
@@ -3534,8 +3531,12 @@ void RunLamportAllGatherMxfp8(
   cudaStream_t stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, dev_id));
   const uint32_t sm_count = get_sm_count_cached(dev_id);
   const uint32_t default_direct_cap =
-      (sm_count > 4u && (sm_count - 4u) < kDirectMaxCtas) ? (sm_count - 4u) : kDirectMaxCtas;
-  const uint32_t direct_eff_max = (max_ctas_u32 > 0u) ? max_ctas_u32 : default_direct_cap;
+      (sm_count > 4u)
+          ? (((sm_count - 4u) < kDirectMaxCtas) ? (sm_count - 4u) : kDirectMaxCtas)
+          : sm_count;
+  const uint32_t direct_eff_max =
+      (max_ctas_u32 > 0u) ? ((max_ctas_u32 < sm_count) ? max_ctas_u32 : sm_count)
+                          : default_direct_cap;
 
   // Path A: 1-pass Direct Symmetric Output Hardware Multicast (`out_q_mc_ptr != 0`).
   if (use_direct_mc) {
@@ -3577,8 +3578,12 @@ void RunLamportAllGatherMxfp8(
   //   - mc_base == 0: 2-Lane Pipelined TMA Ring (planar [Q, SF] per slot)
   if (static_cast<uint64_t>(stage_bytes) >= kLargeMinStageBytes &&
       total_packed_bytes > static_cast<uint64_t>(stage_bytes)) {
-    const uint32_t large_ctas =
-        (max_ctas_u32 > 0u && max_ctas_u32 < kLargeCtas) ? max_ctas_u32 : kLargeCtas;
+    const uint32_t large_cap = (kLargeCtas < sm_count) ? kLargeCtas : sm_count;
+    uint32_t large_ctas =
+        (max_ctas_u32 > 0u && max_ctas_u32 < large_cap) ? max_ctas_u32 : large_cap;
+    if (large_ctas > base.num_rows) {
+      large_ctas = base.num_rows;
+    }
     const uint64_t cta_cap_packs =
         ((2ull * base.stage_packs) / static_cast<uint64_t>(kLargeCtas)) & ~31ull;
     const uint64_t cta_cap_bytes = cta_cap_packs * 16ull;
@@ -3632,13 +3637,13 @@ void RunLamportAllGatherMxfp8(
         mp.slot_stride_bytes = slot_stride;
 
         if (idx_mode == 0) {
-          dispatch_mc<void>(mp, world_size, large_ctas, stream);
+          dispatch_mc<void>(mp, world_size, large_ctas, dev_id, stream);
           return;
         }
         if (idx_mode == 1) {
           mp.dst_idx_ptr = dst_idx.data_ptr();
-          if (idx_is_i64) dispatch_mc<int64_t>(mp, world_size, large_ctas, stream);
-          else dispatch_mc<int32_t>(mp, world_size, large_ctas, stream);
+          if (idx_is_i64) dispatch_mc<int64_t>(mp, world_size, large_ctas, dev_id, stream);
+          else dispatch_mc<int32_t>(mp, world_size, large_ctas, dev_id, stream);
           return;
         }
         if (fuse_local_idx) {
@@ -3646,7 +3651,7 @@ void RunLamportAllGatherMxfp8(
           mp.local_idx_is_i64 = idx_is_i64 ? 1u : 0u;
           mp.mc_idx_region_bytes = idx_region_bytes;
           mp.mc_idx_rank_stride_bytes = static_cast<uint32_t>(idx_rank_stride);
-          dispatch_mc<int32_t>(mp, world_size, large_ctas, stream);
+          dispatch_mc<int32_t>(mp, world_size, large_ctas, dev_id, stream);
           return;
         }
         if (idx_is_i64) {
@@ -3661,7 +3666,7 @@ void RunLamportAllGatherMxfp8(
               stream);
         }
         mp.dst_idx_ptr = idx_ws.data_ptr();
-        dispatch_mc<int32_t>(mp, world_size, large_ctas, stream);
+        dispatch_mc<int32_t>(mp, world_size, large_ctas, dev_id, stream);
         return;
       }
     } else {
@@ -3695,13 +3700,13 @@ void RunLamportAllGatherMxfp8(
         rp.slot_stride_bytes = slot_stride;
 
         if (idx_mode == 0) {
-          dispatch_ring<void>(rp, world_size, large_ctas, stream);
+          dispatch_ring<void>(rp, world_size, large_ctas, dev_id, stream);
           return;
         }
         if (idx_mode == 1) {
           rp.dst_idx_ptr = dst_idx.data_ptr();
-          if (idx_is_i64) dispatch_ring<int64_t>(rp, world_size, large_ctas, stream);
-          else dispatch_ring<int32_t>(rp, world_size, large_ctas, stream);
+          if (idx_is_i64) dispatch_ring<int64_t>(rp, world_size, large_ctas, dev_id, stream);
+          else dispatch_ring<int32_t>(rp, world_size, large_ctas, dev_id, stream);
           return;
         }
         const uint64_t cta_idx_cap_u32 =
@@ -3710,7 +3715,7 @@ void RunLamportAllGatherMxfp8(
           rp.dst_idx_ptr = idx_ws.data_ptr();
           rp.local_idx_ptr = dst_idx.data_ptr();
           rp.local_idx_is_i64 = idx_is_i64 ? 1u : 0u;
-          dispatch_ring<int32_t>(rp, world_size, large_ctas, stream);
+          dispatch_ring<int32_t>(rp, world_size, large_ctas, dev_id, stream);
           return;
         }
         if (idx_is_i64) {
@@ -3725,7 +3730,7 @@ void RunLamportAllGatherMxfp8(
               stream);
         }
         rp.dst_idx_ptr = idx_ws.data_ptr();
-        dispatch_ring<int32_t>(rp, world_size, large_ctas, stream);
+        dispatch_ring<int32_t>(rp, world_size, large_ctas, dev_id, stream);
         return;
       }
     }

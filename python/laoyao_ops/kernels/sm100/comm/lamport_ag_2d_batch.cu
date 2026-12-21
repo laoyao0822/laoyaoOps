@@ -517,12 +517,12 @@ void RunLamportAllGather2dBatch(
     seg.dst_mc = reinterpret_cast<uint4*>(dst_mc_addr);
     seg.rows = rows;
     seg.row_packs = row_packs;
-    seg.dst_gap_packs = dst_stride_packs - row_packs;
     if (rows == 1ull) {
-      TVM_FFI_ICHECK_EQ(seg.dst_gap_packs, 0ull);
+      seg.dst_gap_packs = 0ull;
       seg.total_units = row_packs;
       seg.use_v8 = 0u;
     } else {
+      seg.dst_gap_packs = dst_stride_packs - row_packs;
       const bool can_v8 =
           ((row_packs & 1ull) == 0ull) && ((dst_stride_packs & 1ull) == 0ull) &&
           (((src_addr | dst_mc_addr) & 31ull) == 0ull);

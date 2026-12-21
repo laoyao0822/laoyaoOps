@@ -745,6 +745,66 @@ def test_contracts_and_aot_specs() -> None:
     print("[PASS] test_contracts_and_aot_specs")
 
 
+def test_prime_varlen_and_aux_stream_contention() -> None:
+    """Prime/non-divisible shapes, extreme mixed varlen, and high-priority aux_stream SM-contention stress."""
+    torch.manual_seed(2031)
+    dev = torch.device("cuda")
+    varlen = [0, 1, 3, 17, 63, 64, 65, 127, 255, 256, 257, 1023, 2049]
+    b = len(varlen)
+    ctx_t = torch.tensor(varlen, dtype=torch.int32, device=dev)
+    max_seqlen_k = 2053
+
+    for fmt in (KVCacheFormat.MXFP4, KVCacheFormat.FP8_E4M3):
+        # Fast path (H=32, bs=64) + General path (prime H in {1, 3, 7, 13, 31, 33})
+        for h, q_len, bs in ((32, 3, 64), (32, 7, 64), (1, 2, 64), (3, 3, 48), (13, 2, 32), (33, 2, 16)):
+            kv, bt, _ = _make_kv_cache_and_table(varlen, fmt=fmt, block_size=bs, dev=dev)
+            w = torch.randn((b, q_len, h), dtype=torch.float32, device=dev) * 0.5
+            if fmt == KVCacheFormat.MXFP4:
+                q_t, q_sc = _make_mxfp4_q(b, q_len, h, dev)
+            else:
+                q_t, q_sc = _make_fp8_q(b, q_len, h, dev), None
+            got = dsa_indexer_mqa_logits_paged(
+                q_t, kv, w, ctx_t, bt, q_scales=q_sc, kv_format=fmt, max_seqlen_k=max_seqlen_k,
+            )
+            ref = dsa_indexer_mqa_logits_paged_ref(
+                q_t, kv, w, ctx_t, bt, q_scales=q_sc, kv_format=fmt, max_seqlen_k=max_seqlen_k,
+            )
+            _assert_logits_close(
+                got, ref, valid_lens=_compute_valid_lens(varlen, q_len, causal_verify=True),
+                clean_logits=True, out_dtype=torch.float32,
+                label=f"prime_varlen {fmt.value} H={h} Q={q_len} bs={bs}",
+            )
+
+    # High-priority aux_stream (priority=-1) concurrent SM-contention hang stress
+    aux_stream = torch.cuda.Stream(device=dev, priority=-1)
+    main_stream = torch.cuda.current_stream(dev)
+    ma = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    mb = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    stress_items = []
+    for fmt in (KVCacheFormat.MXFP4, KVCacheFormat.FP8_E4M3):
+        kv, bt, _ = _make_kv_cache_and_table(varlen, fmt=fmt, block_size=64, dev=dev)
+        w32 = torch.randn((b, 6, 32), dtype=torch.float32, device=dev) * 0.5
+        w13 = torch.randn((b, 2, 13), dtype=torch.float32, device=dev) * 0.5
+        if fmt == KVCacheFormat.MXFP4:
+            q32, qs32 = _make_mxfp4_q(b, 6, 32, dev)
+            q13, qs13 = _make_mxfp4_q(b, 2, 13, dev)
+        else:
+            q32, qs32 = _make_fp8_q(b, 6, 32, dev), None
+            q13, qs13 = _make_fp8_q(b, 2, 13, dev), None
+        stress_items.append((fmt, kv, bt, q32, qs32, w32, q13, qs13, w13))
+
+    for _ in range(15):
+        with torch.cuda.stream(aux_stream):
+            _ = torch.mm(ma, mb)
+            _ = torch.mm(ma, mb)
+        with torch.cuda.stream(main_stream):
+            for fmt, kv, bt, q32, qs32, w32, q13, qs13, w13 in stress_items:
+                dsa_indexer_mqa_logits_paged(q32, kv, w32, ctx_t, bt, q_scales=qs32, kv_format=fmt, max_seqlen_k=max_seqlen_k)
+                dsa_indexer_mqa_logits_paged(q13, kv, w13, ctx_t, bt, q_scales=qs13, kv_format=fmt, max_seqlen_k=max_seqlen_k)
+    torch.cuda.synchronize(dev)
+    print("[PASS] test_prime_varlen_and_aux_stream_contention")
+
+
 def main() -> None:
     test_contracts_and_aot_specs()
     test_decode_and_verify_q_matrix()
@@ -752,6 +812,7 @@ def main() -> None:
     test_masking_modes_and_short_bypass()
     test_general_shapes_and_large_batch()
     test_cuda_graph_capture_and_replay()
+    test_prime_varlen_and_aux_stream_contention()
     print("\nALL dsa_indexer_mqa_logits_paged TESTS PASSED!")
 
 

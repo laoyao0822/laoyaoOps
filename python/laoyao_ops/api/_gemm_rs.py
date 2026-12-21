@@ -40,12 +40,15 @@ def _get_local_state(comm_buf: LamportCommBuffer) -> torch.Tensor:
     state = _STATE_CACHE.get(key)
     if state is not None:
         return state
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "gemm_reduce_scatter: local state for comm_buf is not initialized; "
-            "run one eager warmup call with this LamportCommBuffer before CUDA Graph capture"
-        )
-    state = torch.zeros((_LOCAL_STATE_WORDS,), dtype=torch.int32, device=comm_buf.device)
+    dev = comm_buf.device
+    with torch.cuda.device(dev):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "gemm_reduce_scatter: local state for comm_buf is not initialized; "
+                "run one eager warmup call with this LamportCommBuffer before CUDA Graph capture"
+            )
+        state = torch.zeros((_LOCAL_STATE_WORDS,), dtype=torch.int32, device=dev)
+        torch.cuda.current_stream(dev).synchronize()
     _STATE_CACHE[key] = state
     weakref.finalize(comm_buf, _STATE_CACHE.pop, key, None)
     return state
@@ -145,9 +148,12 @@ def gemm_reduce_scatter(
                 f"{op_name}: out must be shape {out_shape}, got {tuple(out_buf.shape)}"
             )
 
+    stage_even = ((comm_buf.stage_bytes // 16) & 1) == 0
     min_row_slice = ((n * 2 + 255) // 256) * 256
     min_req_bytes = (
-        world_size * n * 2 if comm_buf.mc_base != 0 else (world_size - 1) * min_row_slice
+        world_size * n * 2
+        if (comm_buf.mc_base != 0 and stage_even)
+        else (world_size - 1) * min_row_slice
     )
     if p > 0 and 2 * comm_buf.stage_bytes < min_req_bytes:
         raise ValueError(

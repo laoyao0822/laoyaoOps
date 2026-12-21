@@ -149,9 +149,12 @@ def mxfp8_gemm_reduce_scatter(
     if num_stages == 2 and comm_buf.mc_base == 0:
         raise ValueError(f"{op_name}: num_stages=2 (MC-only buffer) requires mc_base != 0")
 
+    stage_even = ((comm_buf.stage_bytes // 16) & 1) == 0
     min_row_slice = ((n * 2 + 255) // 256) * 256
     min_req_bytes = (
-        world_size * n * 2 if comm_buf.mc_base != 0 else (world_size - 1) * min_row_slice
+        world_size * n * 2
+        if (comm_buf.mc_base != 0 and stage_even)
+        else (world_size - 1) * min_row_slice
     )
     if p > 0 and 2 * comm_buf.stage_bytes < min_req_bytes:
         raise ValueError(

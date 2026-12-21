@@ -1685,7 +1685,7 @@ __device__ __forceinline__ Fp32TailResult build_pass2_fp32_linear_impl(
     uint32_t warp_b[kNumWarps],
     df64 warp_df64[kNumWarps]) {
   constexpr int32_t kFlushIters8 = 14;   // 14 * 256 = 3584 elems/warp (< UINT32_MAX / 1.15e6)
-  constexpr int32_t kFlushIters4 = 28;   // 28 * 128 = 3584 elems/warp
+  constexpr int32_t kFlushIters1 = 112;  // 112 * 32 = 3584 elems/warp
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t lane = tid & 31;
   const int32_t wid = tid >> 5;
@@ -1785,17 +1785,23 @@ __device__ __forceinline__ Fp32TailResult build_pass2_fp32_linear_impl(
   };
 
   const uint32_t* p = static_cast<const uint32_t*>(row_ptr);
+  const int32_t len = v_end - v_start;
   const uintptr_t base_addr = reinterpret_cast<uintptr_t>(p + v_start);
+  const int32_t pro = static_cast<int32_t>(((32u - (base_addr & 31u)) & 31u) >> 2);
   int32_t vec_end = v_start;
-  if ((base_addr & 31u) == 0u && (v_end - v_start) >= 8) {
-    const int32_t n_vec = (v_end - v_start) / 8;
-    vec_end = v_start + n_vec * 8;
+  if (len >= pro + 8) {
+    if (pro > 0 && tid < pro) {
+      accum_raw_n(p[v_start + tid], 1u);
+    }
+    const int32_t v_vec_start = v_start + pro;
+    const int32_t n_vec = (v_end - v_vec_start) / 8;
+    vec_end = v_vec_start + n_vec * 8;
     const int32_t full_warp_limit = n_vec & ~31;
     const int32_t n_iters = (n_vec + kBlockThreads - 1) / kBlockThreads;
     for (int32_t iter = 0; iter < n_iters; ++iter) {
       const int32_t vi = iter * kBlockThreads + tid;
       if (vi < n_vec) {
-        const u32x8 vec = load_u32x8_l2(p + v_start + vi * 8);
+        const u32x8 vec = load_u32x8_l2(p + v_vec_start + vi * 8);
         bool skip = false;
         if (vi < full_warp_limit) {
           uint32_t r0 = 0u;
@@ -1826,28 +1832,19 @@ __device__ __forceinline__ Fp32TailResult build_pass2_fp32_linear_impl(
         flush_warp_bins();
       }
     }
-  } else if ((base_addr & 15u) == 0u && (v_end - v_start) >= 4) {
-    const int32_t n_vec = (v_end - v_start) / 4;
-    vec_end = v_start + n_vec * 4;
-    const int32_t n_iters = (n_vec + kBlockThreads - 1) / kBlockThreads;
-    for (int32_t iter = 0; iter < n_iters; ++iter) {
-      const int32_t vi = iter * kBlockThreads + tid;
-      if (vi < n_vec) {
-        const uint4 vec = load_u32x4_l2(p + v_start + vi * 4);
-        if (!use_lo_skip || (vec4_f32_max_f32(vec) >= lo_bound_f32)) {
-          accum_raw_n(vec.x, 1u);
-          accum_raw_n(vec.y, 1u);
-          accum_raw_n(vec.z, 1u);
-          accum_raw_n(vec.w, 1u);
-        }
+  }
+  const int32_t tail_len = v_end - vec_end;
+  if (tail_len > 0) {
+    const int32_t n_tail_iters = (tail_len + kBlockThreads - 1) / kBlockThreads;
+    for (int32_t iter = 0; iter < n_tail_iters; ++iter) {
+      const int32_t i = vec_end + iter * kBlockThreads + tid;
+      if (i < v_end) {
+        accum_raw_n(p[i], 1u);
       }
-      if ((iter + 1) % kFlushIters4 == 0 && (iter + 1) < n_iters) {
+      if ((iter + 1) % kFlushIters1 == 0 && (iter + 1) < n_tail_iters) {
         flush_warp_bins();
       }
     }
-  }
-  for (int32_t i = vec_end + tid; i < v_end; i += kBlockThreads) {
-    accum_raw_n(p[i], 1u);
   }
 
   // Final reduction of warp-private uint32 bins into flushed_cnt[256] & flushed_q[256].

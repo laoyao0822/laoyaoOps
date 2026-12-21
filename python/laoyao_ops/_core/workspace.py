@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import torch
 
+_get_current_device = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device)
 _get_raw_stream = getattr(
     torch._C, "_cuda_getCurrentRawStream", lambda idx: torch.cuda.current_stream(idx).cuda_stream
 )
 _is_capturing = getattr(
     torch._C, "_cuda_isCurrentStreamCapturing", torch.cuda.is_current_stream_capturing
 )
+
+
+def _is_capturing_on(dev_idx: int) -> bool:
+    if dev_idx == _get_current_device():
+        return _is_capturing()
+    with torch.cuda.device(dev_idx):
+        return _is_capturing()
 
 # Key: (name, dev_idx, stream_ptr) -> [buf, was_zero_init, last_len, last_view]
 _WORKSPACES: dict[tuple[str, int, int], list[object]] = {}
@@ -26,14 +34,14 @@ def get_dummy_tensor(
     """Return a cached read-only dummy tensor with zero steady-state overhead (CUDA Graph safe)."""
     dev_idx = device.index
     if dev_idx is None:
-        dev_idx = torch.cuda.current_device()
+        dev_idx = _get_current_device()
         device = torch.device("cuda", dev_idx)
     key = (dev_idx, dtype, shape)
     t = _DUMMY_TENSORS.get(key)
     if t is not None:
         return t
     t = torch.empty(shape, dtype=dtype, device=device)
-    if not _is_capturing():
+    if not _is_capturing_on(dev_idx):
         _DUMMY_TENSORS[key] = t
     return t
 
@@ -56,7 +64,7 @@ def get_workspace(
     dev = device if isinstance(device, torch.device) else torch.device(device)
     dev_idx = dev.index
     if dev_idx is None:
-        dev_idx = torch.cuda.current_device()
+        dev_idx = _get_current_device()
     aligned = (num_bytes + 255) & ~255
     if aligned < 256:
         aligned = 256
@@ -65,7 +73,7 @@ def get_workspace(
     # memory pool and bypass the grow-only stream cache. Otherwise a captured graph
     # could bake in a cached buffer pointer that is later freed when a larger call
     # grows `_WORKSPACES[key]` or `clear_workspaces()` is called (use-after-free).
-    if _is_capturing():
+    if _is_capturing_on(dev_idx):
         alloc_fn = torch.zeros if zero_init else torch.empty
         buf = alloc_fn((aligned,), dtype=torch.uint8, device=dev)
         return buf if aligned == num_bytes else buf[:num_bytes]
@@ -104,14 +112,14 @@ def get_typed_workspace(
     dev = device if isinstance(device, torch.device) else torch.device(device)
     dev_idx = dev.index
     if dev_idx is None:
-        dev_idx = torch.cuda.current_device()
+        dev_idx = _get_current_device()
     itemsize = dtype.itemsize
     num_bytes = num_elems * itemsize
     aligned = (num_bytes + 255) & ~255
     if aligned < 256:
         aligned = 256
 
-    if _is_capturing():
+    if _is_capturing_on(dev_idx):
         alloc_fn = torch.zeros if zero_init else torch.empty
         typed = alloc_fn((aligned,), dtype=torch.uint8, device=dev).view(dtype)
         return typed if typed.numel() == num_elems else typed[:num_elems]

@@ -960,6 +960,113 @@ def run_benchmark() -> None:
                     )
 
 
+def test_attn_res_mxfp8_pdl_chain_and_tmem_stress() -> None:
+    """Test non-divisible T, CUDA-Graph PDL bank chain, and high-priority aux_stream TMEM contention for MXFP8."""
+    torch.manual_seed(960)
+    dev = torch.device("cuda")
+    cw = torch.randn((7168,), dtype=torch.bfloat16, device=dev) * 0.25
+    ow = 0.8 + 0.4 * torch.rand((7168,), dtype=torch.bfloat16, device=dev)
+
+    # 1. Non-divisible T across Decode & Prefill
+    for t in (1, 3, 7, 13, 31, 63, 65, 127, 193, 257):
+        phase = ExecPhase.DECODE if t <= 31 else ExecPhase.PREFILL
+        for nvb in (0, 1, 4, 8):
+            p = torch.randn((t, 7168), dtype=torch.bfloat16, device=dev)
+            d = torch.randn((t, 7168), dtype=torch.bfloat16, device=dev)
+            b = torch.randn((t, 8, 7168), dtype=torch.bfloat16, device=dev)
+            p_ref, b_ref = p.clone(), b.clone()
+            gq, gs = attn_residual_mxfp8_quant(p, b, cw, ow, nvb=nvb, delta=d, phase=phase)
+            rq, rs, _ = _attn_res_mxfp8_ref(p_ref, b_ref, cw, ow, nvb=nvb, delta=d)
+            _check_quant_parity(gq, gs, rq, rs, swizzled=True, label=f"ar_mxfp8 non-div T={t} nvb={nvb}")
+
+    # 2. CUDA-Graph PDL chain: kda_fused_decode writing bank[:, 0, :] -> attn_residual_mxfp8_quant MODE 1
+    t_ar, h_ar = 16, 56
+    d_proj, dim3 = h_ar * 128, 3 * h_ar * 128
+    qkv_d = torch.randn((t_ar, dim3), dtype=torch.bfloat16, device=dev) * 0.4
+    rg_d = torch.randn((t_ar, d_proj), dtype=torch.bfloat16, device=dev) * 0.3
+    og_d = torch.randn((t_ar, h_ar, 128), dtype=torch.bfloat16, device=dev) * 0.4
+    rb_d = torch.randn((t_ar, h_ar), dtype=torch.bfloat16, device=dev) * 0.5
+    wc_d = torch.randn((dim3, 4), dtype=torch.float32, device=dev) * 0.25
+    al_d = torch.randn((h_ar,), dtype=torch.float32, device=dev) * 0.4 - 1.0
+    db_d = torch.randn((h_ar, 128), dtype=torch.float32, device=dev) * 0.2
+    nw_d = torch.ones((128,), dtype=torch.float32, device=dev)
+    oidx_d = torch.arange(1, t_ar + 1, dtype=torch.int32, device=dev)
+    pref0 = torch.randn((t_ar, 7168), dtype=torch.bfloat16, device=dev)
+    delt_ar = torch.randn((t_ar, 7168), dtype=torch.bfloat16, device=dev)
+    bank0 = torch.full((t_ar, 8, 7168), 5.0, dtype=torch.bfloat16, device=dev)
+    cs_d0 = torch.randn((t_ar + 4, 4, dim3), dtype=torch.bfloat16, device=dev) * 0.3
+    ss_d0 = torch.randn((t_ar + 4, h_ar, 128, 128), dtype=torch.float32, device=dev) * 0.1
+
+    bank_s = bank0.clone()
+    ops.kda_fused_decode(
+        qkv_d, rb_d, og_d, wc_d, al_d, db_d, nw_d, cs_d0.clone(), ss_d0.clone(), oidx_d,
+        raw_g=rg_d, out=bank_s[:, 0, :].view(t_ar, h_ar, 128),
+    )
+    torch.cuda.synchronize()
+    oq_sync, os_sync = attn_residual_mxfp8_quant(pref0.clone(), bank_s, cw, ow, nvb=4, delta=delt_ar, phase=ExecPhase.DECODE)
+    torch.cuda.synchronize()
+
+    s = torch.cuda.Stream(device=dev)
+    cs_dw, ss_dw, bank_w, pref_w = cs_d0.clone(), ss_d0.clone(), bank0.clone(), pref0.clone()
+    oq_w, os_w = torch.empty_like(oq_sync), torch.empty_like(os_sync)
+    with torch.cuda.stream(s):
+        ops.kda_fused_decode(
+            qkv_d, rb_d, og_d, wc_d, al_d, db_d, nw_d, cs_dw, ss_dw, oidx_d,
+            raw_g=rg_d, out=bank_w[:, 0, :].view(t_ar, h_ar, 128),
+        )
+        attn_residual_mxfp8_quant(
+            pref_w, bank_w, cw, ow, nvb=4, delta=delt_ar, phase=ExecPhase.DECODE, out_q=oq_w, out_scale=os_w,
+        )
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        ops.kda_fused_decode(
+            qkv_d, rb_d, og_d, wc_d, al_d, db_d, nw_d, cs_dw, ss_dw, oidx_d,
+            raw_g=rg_d, out=bank_w[:, 0, :].view(t_ar, h_ar, 128),
+        )
+        attn_residual_mxfp8_quant(
+            pref_w, bank_w, cw, ow, nvb=4, delta=delt_ar, phase=ExecPhase.DECODE, out_q=oq_w, out_scale=os_w,
+        )
+    for _ in range(25):
+        cs_dw.copy_(cs_d0)
+        ss_dw.copy_(ss_d0)
+        bank_w.copy_(bank0)
+        pref_w.copy_(pref0)
+        torch.cuda.synchronize()
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(oq_w.view(torch.uint8), oq_sync.view(torch.uint8)), "PDL chain FusedDecode->AttnResMXFP8 q mismatch"
+        assert torch.equal(os_w, os_sync), "PDL chain FusedDecode->AttnResMXFP8 scale mismatch"
+
+    # 3. High-priority aux_stream (priority=-1) concurrent TMEM SM-contention stress test
+    lo_stream = torch.cuda.Stream(device=dev, priority=0)
+    hi_stream = torch.cuda.Stream(device=dev, priority=-1)
+    p_hi0 = torch.randn((192, 7168), dtype=torch.bfloat16, device=dev)
+    d_hi = torch.randn((192, 7168), dtype=torch.bfloat16, device=dev)
+    b_hi = torch.randn((192, 8, 7168), dtype=torch.bfloat16, device=dev)
+    rq_hi, rs_hi, _ = _attn_res_mxfp8_ref(p_hi0.clone(), b_hi.clone(), cw, ow, nvb=4, delta=d_hi)
+    for nvb in (1, 2, 4, 8):
+        p_lo0 = torch.randn((512, 7168), dtype=torch.bfloat16, device=dev)
+        d_lo = torch.randn((512, 7168), dtype=torch.bfloat16, device=dev)
+        b_lo = torch.randn((512, 8, 7168), dtype=torch.bfloat16, device=dev)
+        rq_lo, rs_lo, _ = _attn_res_mxfp8_ref(p_lo0.clone(), b_lo.clone(), cw, ow, nvb=nvb, delta=d_lo)
+        oq_lo, os_lo = torch.empty_like(rq_lo), torch.empty_like(rs_lo)
+        oq_hi, os_hi = torch.empty_like(rq_hi), torch.empty_like(rs_hi)
+        for _ in range(10):
+            p_lo = p_lo0.clone()
+            p_hi = p_hi0.clone()
+            torch.cuda.synchronize()
+            with torch.cuda.stream(lo_stream):
+                attn_residual_mxfp8_quant(p_lo, b_lo, cw, ow, nvb=nvb, delta=d_lo, phase=ExecPhase.PREFILL, out_q=oq_lo, out_scale=os_lo)
+            with torch.cuda.stream(hi_stream):
+                attn_residual_mxfp8_quant(p_hi, b_hi, cw, ow, nvb=4, delta=d_hi, phase=ExecPhase.PREFILL, out_q=oq_hi, out_scale=os_hi)
+            torch.cuda.synchronize()
+        _check_quant_parity(oq_lo, os_lo, rq_lo, rs_lo, swizzled=True, label=f"TMEM stress mxfp8 lo nvb={nvb}")
+        _check_quant_parity(oq_hi, os_hi, rq_hi, rs_hi, swizzled=True, label=f"TMEM stress mxfp8 hi nvb={nvb}")
+
+    print("[PASS] test_attn_res_mxfp8_pdl_chain_and_tmem_stress")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Test & benchmark attn_residual_mxfp8_quant")
     parser.add_argument("--bench", action="store_true", help="Run B300 CUDA Graph benchmark")
@@ -977,6 +1084,7 @@ def main() -> int:
         test_e2e_scaled_mm_mxfp8()
         test_fail_fast_and_cuda_graph()
         test_dual_residual_delta2()
+        test_attn_res_mxfp8_pdl_chain_and_tmem_stress()
         print("ALL attn_residual_mxfp8_quant TESTS PASSED!")
 
     if args.sweep_phase:

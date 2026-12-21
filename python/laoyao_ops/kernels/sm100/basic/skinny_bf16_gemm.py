@@ -83,7 +83,7 @@ def _select_large_tile(m: int, n: int, sm_count: int) -> tuple[int, int]:
 
     for bn in (64, 96, 128, 192, 256):
         consider(0, bn)
-    if m > 128:
+    if m > 128 and sm_count >= 2:
         for bn in (64, 96, 128, 192, 256):
             consider(1, bn)
     return best

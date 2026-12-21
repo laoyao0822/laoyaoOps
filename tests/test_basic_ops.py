@@ -267,20 +267,43 @@ def test_attn_residual() -> None:
         if wp and t > 0:
             assert torch.equal(bank[:, nvb, :], prefix), "write_prefix mismatch"
 
-    # Regression: zero/subnormal inputs & extreme negative logits (< -1e38) must NOT produce NaN
+    # Regression: zero/subnormal inputs & extreme negative logits (< -1e38) must match exact FP32 ref
     for phase in (ExecPhase.DECODE, ExecPhase.PREFILL):
         z_p = torch.zeros((2, 7168), dtype=torch.bfloat16, device="cuda")
         z_b = torch.zeros((2, 4, 7168), dtype=torch.bfloat16, device="cuda")
         cw = torch.ones((7168,), dtype=torch.bfloat16, device="cuda")
         ow = torch.ones((7168,), dtype=torch.bfloat16, device="cuda")
         out_z = ops.attn_residual(z_p, z_b, cw, ow, nvb=2, phase=phase)
-        assert torch.isfinite(out_z).all() and (out_z == 0).all(), f"zero-input NaN ({phase})"
+        ref_z = attn_residual_ref(z_p, z_b.clone(), cw, ow, nvb=2)
+        assert torch.isfinite(out_z).all() and torch.equal(out_z, ref_z), (
+            f"zero-input mismatch ({phase})"
+        )
 
         ext_p = torch.ones((2, 7168), dtype=torch.bfloat16, device="cuda")
         ext_b = torch.ones((2, 4, 7168), dtype=torch.bfloat16, device="cuda")
         ext_cw = torch.full((7168,), -2.5e34, dtype=torch.bfloat16, device="cuda")
         out_ext = ops.attn_residual(ext_p, ext_b, ext_cw, ow, nvb=2, phase=phase)
+        ref_ext = attn_residual_ref(ext_p, ext_b.clone(), ext_cw, ow, nvb=2)
         assert torch.isfinite(out_ext).all(), f"extreme negative logit (< -1e38) produced NaN ({phase})"
+        _assert_close(
+            out_ext, ref_ext, atol=2.5e-2, rtol=2.5e-2, label=f"attn_res extreme_logit ({phase})"
+        )
+
+        # Non-uniform branch magnitudes with extreme negative logits (verifies softmax max-shift parity)
+        ext_p2 = torch.full((2, 7168), 0.5, dtype=torch.bfloat16, device="cuda")
+        ext_b2 = torch.ones((2, 4, 7168), dtype=torch.bfloat16, device="cuda")
+        ext_b2[:, 0, :] = -1.0
+        ext_b2[:, 1, :] = 2.0
+        out_ext2 = ops.attn_residual(ext_p2, ext_b2, ext_cw, ow, nvb=2, phase=phase)
+        ref_ext2 = attn_residual_ref(ext_p2, ext_b2.clone(), ext_cw, ow, nvb=2)
+        assert torch.isfinite(out_ext2).all(), f"non-uniform extreme logit NaN ({phase})"
+        _assert_close(
+            out_ext2,
+            ref_ext2,
+            atol=2.5e-2,
+            rtol=2.5e-2,
+            label=f"attn_res extreme_logit_nonunif ({phase})",
+        )
 
     # Fail-fast contracts
     p1 = torch.randn((1, 7168), dtype=torch.bfloat16, device="cuda")

@@ -168,11 +168,11 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t count) {
 }
 
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
-  asm volatile("mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
+  asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(to_shared(bar)) : "memory");
 }
 
 __device__ __forceinline__ void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
                ::"r"(to_shared(bar)), "r"(bytes) : "memory");
 }
 
@@ -181,7 +181,7 @@ __device__ __forceinline__ void mbar_wait_parity(uint64_t* bar, uint32_t parity)
       "{\n\t"
       ".reg .pred p;\n\t"
       "WAIT_MB_%=:\n\t"
-      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra WAIT_MB_%=;\n\t"
       "}"
       ::"r"(to_shared(bar)), "r"(parity) : "memory");
@@ -282,7 +282,8 @@ __device__ __forceinline__ void tcgen05_ld_32x32b_x64(uint32_t taddr, uint32_t* 
         "=r"(r[40]), "=r"(r[41]), "=r"(r[42]), "=r"(r[43]), "=r"(r[44]), "=r"(r[45]), "=r"(r[46]), "=r"(r[47]),
         "=r"(r[48]), "=r"(r[49]), "=r"(r[50]), "=r"(r[51]), "=r"(r[52]), "=r"(r[53]), "=r"(r[54]), "=r"(r[55]),
         "=r"(r[56]), "=r"(r[57]), "=r"(r[58]), "=r"(r[59]), "=r"(r[60]), "=r"(r[61]), "=r"(r[62]), "=r"(r[63])
-      : "r"(taddr));
+      : "r"(taddr)
+      : "memory");
 }
 
 __device__ __forceinline__ void tcgen05_st_32x32b_x32(uint32_t taddr, const uint32_t* r) {
@@ -1168,8 +1169,10 @@ __global__ __launch_bounds__(kNumThreads, 1) void dense_mla_fp8q_fp8kv_kernel(
   __syncthreads();
   if (warp == 0u) {
     tcgen05_dealloc(tmem_base, kTmemCols);
+    if (lane == 0u) {
+      pdl_launch_dependents();
+    }
   }
-  pdl_launch_dependents();
 #else
   (void)kv_tmap;
   (void)p;
@@ -1731,8 +1734,12 @@ __global__ __launch_bounds__(kNumThreads, 1) void dense_mla_bf16q_fp8kv_kernel(D
   }
 
   __syncthreads();
-  if (warp == 0u) tcgen05_dealloc(tmem_base, kTmemCols);
-  pdl_launch_dependents();
+  if (warp == 0u) {
+    tcgen05_dealloc(tmem_base, kTmemCols);
+    if (lane == 0u) {
+      pdl_launch_dependents();
+    }
+  }
 #else
   (void)p;
 #endif
@@ -2288,8 +2295,12 @@ __global__ __launch_bounds__(kNumThreads, 1) void dense_mla_bf16kv_kernel(
   }
 
   __syncthreads();
-  if (warp == 0u) tcgen05_dealloc(tmem_base, kTmemCols);
-  pdl_launch_dependents();
+  if (warp == 0u) {
+    tcgen05_dealloc(tmem_base, kTmemCols);
+    if (lane == 0u) {
+      pdl_launch_dependents();
+    }
+  }
 #else
   (void)kv_tmap;
   (void)p;
@@ -2340,6 +2351,7 @@ __global__ __launch_bounds__(64, 4) void dense_mla_split_reduce_kernel(DenseMlaP
       p.out_lse[int64_t(b) * p.lse_req_stride + int64_t(qi) * p.lse_tok_stride +
                 int64_t(hi) * p.lse_head_stride] = -INFINITY;
     }
+    pdl_launch_dependents();
     return;
   }
 
@@ -2387,6 +2399,7 @@ __global__ __launch_bounds__(64, 4) void dense_mla_split_reduce_kernel(DenseMlaP
     p.out_lse[int64_t(b) * p.lse_req_stride + int64_t(qi) * p.lse_tok_stride +
               int64_t(hi) * p.lse_head_stride] = max_lse + logf(denom);
   }
+  pdl_launch_dependents();
 #else
   (void)p;
 #endif

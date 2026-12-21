@@ -59,15 +59,25 @@ _CONV_STATE_DTYPE_KEYS: dict[torch.dtype, StaticKey] = {
 _STATE_COPY_KEY: StaticKey = canonicalize_key(mode="multi_layer")
 
 _FN_CACHE: dict[tuple[str, StaticKey, Optional[int]], Any] = register_kernel_cache({})
-_UNIFORM_QSL_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
+_get_raw_stream = getattr(
+    torch._C, "_cuda_getCurrentRawStream", lambda idx: torch.cuda.current_stream(idx).cuda_stream
+)
+_UNIFORM_QSL_CACHE: dict[tuple[int, int, int, int], torch.Tensor] = {}
 _is_capturing = getattr(torch._C, "_cuda_isCurrentStreamCapturing", torch.cuda.is_current_stream_capturing)
+
+
+def _is_capturing_on(dev_idx: int) -> bool:
+    if torch.cuda.current_device() == dev_idx:
+        return bool(_is_capturing())
+    with torch.cuda.device(dev_idx):
+        return bool(_is_capturing())
 
 
 def _get_uniform_qsl(dev: torch.device, b_size: int, q_uniform: int) -> torch.Tensor:
     dev_idx = dev.index
     if dev_idx is None:
         dev_idx = torch.cuda.current_device()
-    key = (dev_idx, b_size, q_uniform)
+    key = (dev_idx, _get_raw_stream(dev_idx), b_size, q_uniform)
     qsl = _UNIFORM_QSL_CACHE.get(key)
     if qsl is not None:
         return qsl
@@ -75,7 +85,7 @@ def _get_uniform_qsl(dev: torch.device, b_size: int, q_uniform: int) -> torch.Te
         qsl = torch.zeros((b_size + 1,), dtype=torch.int32, device=dev)
     else:
         qsl = torch.arange(0, b_size * q_uniform + 1, q_uniform, dtype=torch.int32, device=dev)
-    if not _is_capturing() and len(_UNIFORM_QSL_CACHE) < 128:
+    if not _is_capturing_on(dev_idx) and len(_UNIFORM_QSL_CACHE) < 128:
         _UNIFORM_QSL_CACHE[key] = qsl
     return qsl
 

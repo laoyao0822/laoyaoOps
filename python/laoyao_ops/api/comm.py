@@ -45,6 +45,7 @@ _MAX_STAGE_PACKS = 0xFFFFFFFF
 _LARGE_FLAG_BYTES = 96 * 24 * 128  # 96 CTAs x 24 128B-isolated uint32 flags (288 KiB)
 _MC_GEMM_RS_FLAG_BYTES = 16384 * 4  # 16,384 int32 flags (64 KiB) for NVSwitch multimem GEMM-RS
 _NUM_EPOCH_WORDS = 7               # [cur_stage, cta_done, dirty0..2, large_epoch, last_was_large]
+_NUM_MC_BARRIER_SLOTS = 8          # Direct MC AG isolated exit barrier slots [0..7]
 
 _AG_KEY: StaticKey = canonicalize_key()
 _RS_DTYPE_KEYS: dict[torch.dtype, StaticKey] = {
@@ -74,6 +75,19 @@ def _validate_max_ctas(op_name: str, max_ctas: Optional[int]) -> int:
     if isinstance(max_ctas, bool) or not isinstance(max_ctas, int) or max_ctas < 1:
         raise ValueError(f"{op_name}: max_ctas must be a positive int, got {max_ctas!r}")
     return max_ctas
+
+
+def _validate_barrier_slot(op_name: str, barrier_slot: int) -> int:
+    if (
+        isinstance(barrier_slot, bool)
+        or not isinstance(barrier_slot, int)
+        or not (0 <= barrier_slot < _NUM_MC_BARRIER_SLOTS)
+    ):
+        raise ValueError(
+            f"{op_name}: barrier_slot must be an int in [0, {_NUM_MC_BARRIER_SLOTS - 1}], "
+            f"got {barrier_slot!r}"
+        )
+    return barrier_slot
 
 
 def _validate_dst_row_indices(
@@ -284,13 +298,13 @@ def create_lamport_comm_buffer(
     if num_stages == 3:
         raw_symm[pad : pad + total_bytes].view(torch.int32).fill_(_SENTINEL_I32)
     raw_symm[pad + total_bytes : pad + total_bytes + flag_bytes].zero_()
+    epochs = torch.zeros((_NUM_EPOCH_WORDS,), dtype=torch.int32, device=dev)
+    if num_stages == 2:
+        epochs[6] = 1  # last_was_large=1: first gemm_reduce_scatter hits zero-barrier fast path
     torch.cuda.synchronize(dev)
     dist.barrier(group=group)
 
     peer_ptrs_cpu = torch.tensor(aligned_ptrs, dtype=torch.int64, device="cpu")
-    epochs = torch.zeros((_NUM_EPOCH_WORDS,), dtype=torch.int32, device=dev)
-    if num_stages == 2:
-        epochs[6] = 1  # last_was_large=1: first gemm_reduce_scatter hits zero-barrier fast path
 
     return LamportCommBuffer(
         rank=rank,
@@ -314,6 +328,7 @@ def lamport_all_gather(
     dst_row_indices: Optional[torch.Tensor] = None,
     out_mc_ptr: Optional[int] = None,
     max_ctas: Optional[int] = None,
+    barrier_slot: int = 0,
 ) -> torch.Tensor:
     """Lock-free MNNVL Lamport AllGather along dim 0 (`[M, ...] -> [W * M, ...]`).
 
@@ -342,10 +357,14 @@ def lamport_all_gather(
         max_ctas: Optional positive int capping launched CTAs (e.g. `24` or `32` to reserve
             SMs for a concurrent compute stream; must match across all ranks in `comm_buf`).
             `None` uses the regime default.
+        barrier_slot: Isolated NVSwitch exit barrier slot in `[0, 7]` for Direct MC AG
+            (`out_mc_ptr` set), enabling concurrent multi-stream Direct MC collectives on the
+            same `comm_buf` without barrier cross-talk (default `0`).
     """
     op_name = "lamport_all_gather"
     dev, world_size = _validate_comm_input(op_name, x, comm_buf)
     max_ctas_i = _validate_max_ctas(op_name, max_ctas)
+    barrier_slot_i = _validate_barrier_slot(op_name, barrier_slot)
     if comm_buf.num_stages not in (2, 3):
         raise ValueError(f"{op_name}: unsupported comm_buf.num_stages={comm_buf.num_stages}")
     if out_mc_ptr is not None:
@@ -417,6 +436,7 @@ def lamport_all_gather(
         0 if out_mc_ptr is None else out_mc_ptr,
         comm_buf.num_stages,
         max_ctas_i,
+        barrier_slot_i,
     )
     return out_buf
 
@@ -426,14 +446,17 @@ def lamport_reduce_scatter(
     comm_buf: LamportCommBuffer,
     *,
     out: Optional[torch.Tensor] = None,
+    max_ctas: Optional[int] = None,
 ) -> torch.Tensor:
     """Lock-free 3-stage MNNVL Lamport ReduceScatter(SUM) along dim 0 (`[W * M, ...] -> [M, ...]`).
 
     Accumulates across ranks in FP32 and converts back to `x.dtype`; automatically chunks
-    payloads larger than `comm_buf.stage_bytes` with zero temporary copies.
+    payloads larger than `comm_buf.stage_bytes` with zero temporary copies. Optional `max_ctas`
+    caps launched CTAs on both Direct and Large paths (must match across all ranks).
     """
     op_name = "lamport_reduce_scatter"
     dev, world_size = _validate_comm_input(op_name, x, comm_buf)
+    max_ctas_i = _validate_max_ctas(op_name, max_ctas)
     if comm_buf.num_stages != 3:
         raise ValueError(
             f"{op_name}: requires comm_buf.num_stages == 3 (got num_stages={comm_buf.num_stages})"
@@ -463,5 +486,6 @@ def lamport_reduce_scatter(
         comm_buf.rank,
         world_size,
         comm_buf.stage_bytes,
+        max_ctas_i,
     )
     return out_buf

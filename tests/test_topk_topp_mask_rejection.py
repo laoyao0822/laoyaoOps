@@ -1004,3 +1004,108 @@ def test_cuda_graph_capture_and_replay_zero_cutlass() -> None:
         assert torch.equal(out_acc, ref_acc) and torch.equal(out_tok, ref_tok)
 
     assert "cutlass" not in sys.modules, "Runtime sampling path must not import cutlass!"
+
+
+def test_fp32_prime_v_and_unaligned_bin_mass_overflow_regression() -> None:
+    """Regression for uint32 bin-mass overflow on unaligned / prime V FP32 rows (Single-CTA & Split-V)."""
+    torch.manual_seed(1313)
+    dev = torch.device("cuda")
+
+    # 1. Exact Single-CTA overflow reproducer: B=128, V=65537, top_p=0.9948.
+    #    Row 1 has addr % 32 == 4; rows 0..7 cover every 4B alignment residue mod 32.
+    b, v = 128, 65537
+    logits = torch.randn((b, v), dtype=torch.float32, device=dev) * 0.5
+    for r in range(8):
+        logits[r, 0] = 0.0
+        logits[r, 1:65001] = -0.07
+        logits[r, 65001:65536] = -0.5
+        logits[r, 65536] = -20.0
+    top_p = torch.full((b,), 0.9948, dtype=torch.float32, device=dev)
+
+    got = top_k_top_p_mask_logits(logits, top_p=top_p)
+    ref = top_k_top_p_mask_logits_ref(logits, top_p=top_p)
+    _assert_masked_logits_exact(got, ref, "fp32 prime V=65537 B=128 top_p=0.9948")
+    for r in range(8):
+        assert int((~torch.isneginf(got[r])).sum().item()) == 65536, f"row {r} unexpected survivor count"
+
+    # Also combined top_k + top_p and in-place on prime V=65537
+    top_k = torch.full((b,), 65536, dtype=torch.int32, device=dev)
+    temps = torch.full((b,), 1.0, dtype=torch.float32, device=dev)
+    got_kp = top_k_top_p_mask_logits(logits, top_k=top_k, top_p=top_p, temperatures=temps)
+    ref_kp = top_k_top_p_mask_logits_ref(logits, top_k=top_k, top_p=top_p, temperatures=temps)
+    _assert_masked_logits_exact(got_kp, ref_kp, "fp32 prime V=65537 combined")
+
+    logits_ip = logits.clone()
+    top_k_top_p_mask_logits(logits_ip, top_p=top_p, out=logits_ip)
+    _assert_masked_logits_exact(logits_ip, ref, "fp32 prime V=65537 inplace")
+
+    # 2. Split-V prime V=151937 (N < 128 -> Split-V path with unaligned rows and multi-flush mass)
+    b_sv, v_sv = 8, 151937
+    x_sv = torch.randn((b_sv, v_sv), dtype=torch.float32, device=dev) * 0.5
+    for r in (0, 1, 2, 3):
+        x_sv[r, 0] = 0.0
+        x_sv[r, 1:150001] = -0.07
+        x_sv[r, 150001:151936] = -0.5
+        x_sv[r, 151936] = -20.0
+    p_sv = torch.tensor([0.9948, 0.9948, 0.9948, 0.9948, 0.95, 0.9, 0.85, 0.5], dtype=torch.float32, device=dev)
+    t_sv = torch.tensor([1.0, 1.0, 0.7, 1.3, 0.7, 1.0, 0.8, 1.0], dtype=torch.float32, device=dev)
+    k_sv = torch.tensor([0, 151936, 0, 100000, 50, 0, 200, 16], dtype=torch.int32, device=dev)
+    got_sv = top_k_top_p_mask_logits(x_sv, top_p=p_sv, temperatures=t_sv)
+    ref_sv = top_k_top_p_mask_logits_ref(x_sv, top_p=p_sv, temperatures=t_sv)
+    _assert_masked_logits_exact(got_sv, ref_sv, "fp32 split-v prime V=151937 topp")
+    got_sv_kp = top_k_top_p_mask_logits(x_sv, top_k=k_sv, top_p=p_sv, temperatures=t_sv)
+    ref_sv_kp = top_k_top_p_mask_logits_ref(x_sv, top_k=k_sv, top_p=p_sv, temperatures=t_sv)
+    _assert_masked_logits_exact(got_sv_kp, ref_sv_kp, "fp32 split-v prime V=151937 combined")
+
+    # 3. Unaligned slices logits[:, offset:offset+V] across offsets 1, 3, 5, 7 (even V=65536 & prime V=65537)
+    for v_sl in (65536, 65537):
+        backing = torch.randn((8, v_sl + 16), dtype=torch.float32, device=dev) * 0.5
+        for off in (1, 3, 5, 7):
+            sub = backing[:, off : off + v_sl]
+            sub[0, 0] = 0.0
+            sub[0, 1:65001] = -0.07
+            sub[0, 65001 : v_sl - 1] = -0.5
+            sub[0, v_sl - 1] = -20.0
+            p_sl = torch.full((8,), 0.9948, dtype=torch.float32, device=dev)
+            got_sl = top_k_top_p_mask_logits(sub, top_p=p_sl)
+            ref_sl = top_k_top_p_mask_logits_ref(sub, top_p=p_sl)
+            _assert_masked_logits_exact(got_sl, ref_sl, f"fp32 unaligned slice V={v_sl} off={off}")
+
+
+def test_topk_topp_mask_logits_high_priority_aux_stream_stress() -> None:
+    """Concurrent stress on high-priority aux_stream (priority=-1) alongside default-stream load."""
+    torch.manual_seed(1414)
+    dev = torch.device("cuda")
+    aux_stream = torch.cuda.Stream(device=dev, priority=-1)
+
+    a = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+    b = torch.randn((2048, 2048), dtype=torch.bfloat16, device=dev)
+
+    cases = [
+        (torch.float32, (16, 65537), 0.9948, 1.0, None),
+        (torch.float32, (8, 151937), 0.95, 0.7, 64),
+        (torch.bfloat16, (16, 65537), 0.95, 0.7, 32),
+    ]
+    for dt, shape, p_val, t_val, k_val in cases:
+        x = torch.randn(shape, dtype=dt, device=dev) * 0.5
+        if dt == torch.float32:
+            x[1, 0] = 0.0
+            x[1, 1:65001] = -0.07
+            x[1, 65001 : shape[1] - 1] = -0.5
+            x[1, shape[1] - 1] = -20.0
+        p = torch.full((shape[0],), p_val, dtype=torch.float32, device=dev)
+        t = torch.full((shape[0],), t_val, dtype=torch.float32, device=dev)
+        k = torch.full((shape[0],), k_val, dtype=torch.int32, device=dev) if k_val is not None else None
+        ref = top_k_top_p_mask_logits_ref(x, top_k=k, top_p=p, temperatures=t)
+        torch.cuda.synchronize(dev)
+
+        outs = []
+        for _ in range(6):
+            _ = a @ b  # background compute on default stream
+            with torch.cuda.stream(aux_stream):
+                outs.append(top_k_top_p_mask_logits(x, top_k=k, top_p=p, temperatures=t))
+        aux_stream.synchronize()
+        torch.cuda.synchronize(dev)
+
+        for idx, got in enumerate(outs):
+            _assert_masked_logits_exact(got, ref, f"aux-stream {dt} {shape} iter={idx}")
