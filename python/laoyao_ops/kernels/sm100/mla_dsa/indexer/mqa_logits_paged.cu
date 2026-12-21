@@ -1663,6 +1663,7 @@ __global__ void __launch_bounds__(fast_threads<kQ>(), fast_ctas_per_sm<kQ>()) ds
       prefetch_tensormap(&tmap_q);
     }
   }
+  pdl_wait_primary();
   if (warp == kMmaWarp) {
     __syncwarp();
     tmem_alloc(&smem.tmem_base, kTmemCols);
@@ -1672,8 +1673,6 @@ __global__ void __launch_bounds__(fast_threads<kQ>(), fast_ctas_per_sm<kQ>()) ds
   __syncthreads();
   tc_fence_after();
   const uint32_t tmem = smem.tmem_base;
-
-  pdl_wait_primary();
 
   // Persistent pipeline counters carried cleanly across macro-batches (arbitrary B >= 0).
   uint32_t kv_stage = 0u;
@@ -2449,6 +2448,7 @@ __global__ void __launch_bounds__(kGenThreads, 1) dsa_mqa_paged_general_kernel(c
     mbar_init(&smem.mma_done, 1u);
     fence_barrier_init();
   }
+  pdl_wait_primary();
   if (warp == 0u) {
     __syncwarp();
     tmem_alloc(&smem.tmem_base, kGenTmemCols);
@@ -2460,8 +2460,6 @@ __global__ void __launch_bounds__(kGenThreads, 1) dsa_mqa_paged_general_kernel(c
   const uint32_t tmem = smem.tmem_base;
   const uint64_t a_desc = kIsFp4 ? make_sw64_desc(to_shared(smem.sA)) : make_sw128_desc(to_shared(smem.sA));
   const uint64_t b_desc = kIsFp4 ? make_sw64_desc(to_shared(smem.sB)) : make_sw128_desc(to_shared(smem.sB));
-
-  pdl_wait_primary();
 
   uint32_t mma_phase = 0u;
 

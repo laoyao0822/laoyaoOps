@@ -271,7 +271,7 @@ __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
 }
 
 __device__ __forceinline__ void mbar_arrive_cluster(uint32_t bar_cluster_addr) {
-  asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];"
+  asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                :: "r"(bar_cluster_addr) : "memory");
 }
 
@@ -292,6 +292,17 @@ __device__ __forceinline__ void mbar_wait_cta(uint64_t* bar, uint32_t parity) {
       "WAIT_CTA_%=:\n\t"
       "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
       "@!p bra WAIT_CTA_%=;\n\t"
+      "}"
+      :: "r"(to_shared(bar)), "r"(parity) : "memory");
+}
+
+__device__ __forceinline__ void mbar_wait_cluster(uint64_t* bar, uint32_t parity) {
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "WAIT_CL_%=:\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n\t"
+      "@!p bra WAIT_CL_%=;\n\t"
       "}"
       :: "r"(to_shared(bar)), "r"(parity) : "memory");
 }
@@ -2212,10 +2223,7 @@ void router_bf16_1cta_w_kernel(
   const uint32_t base_k = total_k_tiles / p.split_k;
   const uint32_t rem_k = total_k_tiles % p.split_k;
 
-  if (wid == 0u) {
-    tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-    tmem_relinquish_1cta();
-  } else if (wid == 1u) {
+  if (wid == 1u) {
     if (elect_one()) {
       prefetch_tma_desc(&tma_w_hi);
       if constexpr (kTerms == 2u) prefetch_tma_desc(&tma_w_lo);
@@ -2233,6 +2241,11 @@ void router_bf16_1cta_w_kernel(
     }
     fence_barrier_init();
   }
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+    tmem_relinquish_1cta();
+  }
   __syncthreads();
 
   const uint32_t tmem_base = *tmem_base_smem;
@@ -2240,7 +2253,6 @@ void router_bf16_1cta_w_kernel(
   if (wid == 4u) {
     if (elect_one()) {
       uint32_t s = 0u, empty_p = 1u, total_issued = 0u, tile_idx = 0u;
-      bool pdl_waited = false;
 
       for (uint32_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += num_workers, ++tile_idx) {
         if (tile_idx > 0u) {
@@ -2267,21 +2279,12 @@ void router_bf16_1cta_w_kernel(
             if constexpr (kTerms == 2u) {
               tma_1cta(sst + kWBytes, &tma_w_lo, k_coord, n_row, &full_mbar[s]);
             }
-          }
-          if (!pdl_waited) {
-            pdl_wait();
-            pdl_waited = true;
-          }
-#pragma unroll
-          for (uint32_t sub = 0u; sub < kKps; ++sub) {
-            const int32_t k_coord = static_cast<int32_t>(((tile_begin + iter) * kKps + sub) * kBK);
-            tma_1cta(st + sub * kSubStride + kTerms * kWBytes, &tma_x, k_coord, m_row, &full_mbar[s]);
+            tma_1cta(sst + kTerms * kWBytes, &tma_x, k_coord, m_row, &full_mbar[s]);
           }
           ++total_issued;
           if (++s == kStages) { s = 0u; empty_p ^= 1u; }
         }
       }
-      if (!pdl_waited) pdl_wait();
     }
   } else if (wid == 5u) {
     if (elect_one()) {
@@ -2467,10 +2470,7 @@ void router_bf16_2cta_w_kernel(
   const uint32_t base_k = total_k_tiles / p.split_k;
   const uint32_t rem_k = total_k_tiles % p.split_k;
 
-  if (wid == 0u) {
-    tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-    tmem_relinquish_2cta();
-  } else if (wid == 1u) {
+  if (wid == 1u) {
     if (elect_one()) {
       prefetch_tma_desc(&tma_w_hi);
       if constexpr (kTerms == 2u) prefetch_tma_desc(&tma_w_lo);
@@ -2488,6 +2488,11 @@ void router_bf16_2cta_w_kernel(
     }
     fence_barrier_init();
   }
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+    tmem_relinquish_2cta();
+  }
   cluster_sync();
 
   const uint32_t tmem_base = *tmem_base_smem;
@@ -2495,7 +2500,6 @@ void router_bf16_2cta_w_kernel(
   if (wid == 4u) {
     if (elect_one()) {
       uint32_t s = 0u, empty_p = 1u, total_issued = 0u, tile_idx = 0u;
-      bool pdl_waited = false;
 
       for (uint32_t ptid = cluster_id; ptid < total_pair_tiles; ptid += num_clusters, ++tile_idx) {
         if (tile_idx > 0u) {
@@ -2511,7 +2515,7 @@ void router_bf16_2cta_w_kernel(
         const uint32_t num_k = base_k + (sk < rem_k ? 1u : 0u);
 
         for (uint32_t iter = 0u; iter < num_k; ++iter) {
-          if (total_issued >= kStages) mbar_wait_cta(&empty_mbar[s], empty_p);
+          if (total_issued >= kStages) mbar_wait_cluster(&empty_mbar[s], empty_p);
           uint8_t* st = pipe_base + s * kStageStride;
           const uint32_t full0 = mapa_rank0(&full_mbar[s]);
           mbar_expect_tx_cluster(full0, kStageStride);
@@ -2523,35 +2527,26 @@ void router_bf16_2cta_w_kernel(
             if constexpr (kTerms == 2u) {
               tma_2cta(sst + kWBytes, &tma_w_lo, k_coord, w_row, full0);
             }
-          }
-          if (!pdl_waited) {
-            pdl_wait();
-            pdl_waited = true;
-          }
-#pragma unroll
-          for (uint32_t sub = 0u; sub < kKps; ++sub) {
-            const int32_t k_coord = static_cast<int32_t>(((tile_begin + iter) * kKps + sub) * kBK);
-            tma_2cta(st + sub * kSubStride + kTerms * kWBytes, &tma_x, k_coord, x_row, full0);
+            tma_2cta(sst + kTerms * kWBytes, &tma_x, k_coord, x_row, full0);
           }
           ++total_issued;
           if (++s == kStages) { s = 0u; empty_p ^= 1u; }
         }
       }
-      if (!pdl_waited) pdl_wait();
     }
   } else if (wid == 5u) {
     if (elect_one() && rank == 0u) {
       uint32_t s = 0u, full_p = 0u, tile_idx = 0u;
 
       for (uint32_t ptid = cluster_id; ptid < total_pair_tiles; ptid += num_clusters, ++tile_idx) {
-        if (tile_idx > 0u) mbar_wait_cta(tmem_free_mbar, (tile_idx - 1u) & 1u);
+        if (tile_idx > 0u) mbar_wait_cluster(tmem_free_mbar, (tile_idx - 1u) & 1u);
         const uint32_t m_tile = ptid / pairs_per_m;
         const uint32_t rem = ptid - m_tile * pairs_per_m;
         const uint32_t sk = rem / num_n_pairs;
         const uint32_t num_k = base_k + (sk < rem_k ? 1u : 0u);
 
         for (uint32_t iter = 0u; iter < num_k; ++iter) {
-          mbar_wait_cta(&full_mbar[s], full_p);
+          mbar_wait_cluster(&full_mbar[s], full_p);
           const uint32_t base_st = to_shared(pipe_base + s * kStageStride);
 #pragma unroll
           for (uint32_t sub = 0u; sub < kKps; ++sub) {
@@ -2585,7 +2580,7 @@ void router_bf16_2cta_w_kernel(
 
     for (uint32_t ptid = cluster_id; ptid < total_pair_tiles; ptid += num_clusters, ++tile_idx) {
       if (wid < 4u) {
-        mbar_wait_cta(mma_done_mbar, tile_idx & 1u);
+        mbar_wait_cluster(mma_done_mbar, tile_idx & 1u);
         tc_fence_after();
 
         const uint32_t m_tile = ptid / pairs_per_m;
@@ -2765,10 +2760,7 @@ void router_fp32_bf16x3_1cta_kernel(
   const uint32_t base_k = total_k_tiles / p.split_k;
   const uint32_t rem_k = total_k_tiles % p.split_k;
 
-  if (wid == 0u) {
-    tmem_alloc_1cta<512u>(tmem_base_smem);
-    tmem_relinquish_1cta();
-  } else if (wid == 1u) {
+  if (wid == 1u) {
     if (elect_one()) {
       prefetch_tma_desc(&tma_w);
       prefetch_tma_desc(&tma_x);
@@ -2791,6 +2783,11 @@ void router_fp32_bf16x3_1cta_kernel(
     }
     fence_barrier_init();
   }
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_1cta<512u>(tmem_base_smem);
+    tmem_relinquish_1cta();
+  }
   __syncthreads();
 
   const uint32_t tmem_base = *tmem_base_smem;
@@ -2800,7 +2797,6 @@ void router_fp32_bf16x3_1cta_kernel(
     if (wid == 13u) {
       if (elect_one()) {
         uint32_t s = 0u, empty_p = 1u, total_issued = 0u, tile_idx = 0u;
-        bool pdl_waited = false;
 
         for (uint32_t tile_id = blockIdx.x; tile_id < total_tiles; tile_id += num_workers, ++tile_idx) {
           if (tile_idx > 0u) {
@@ -2825,17 +2821,12 @@ void router_fp32_bf16x3_1cta_kernel(
             mbar_expect_tx_cta(&sw_full_mbar[s], kWBytes);
             tma_1cta(st, &tma_w, k_coord, n_row, &sw_full_mbar[s]);
             tma_1cta(st + kWHalfBytes, &tma_w, k_coord + 32, n_row, &sw_full_mbar[s]);
-            if (!pdl_waited) {
-              pdl_wait();
-              pdl_waited = true;
-            }
             mbar_expect_tx_cta(&sx_full_mbar[s], kXBytes);
             tma_1cta(st + kWBytes, &tma_x, k_coord, m_row, &sx_full_mbar[s]);
             ++total_issued;
             if (++s == kTmaStages) { s = 0u; empty_p ^= 1u; }
           }
         }
-        if (!pdl_waited) pdl_wait();
       }
     } else if (wid == 12u) {
       if (elect_one()) {

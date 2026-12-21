@@ -1205,6 +1205,7 @@ __global__ void __launch_bounds__(256, 2) kda_intra_inv_kernel(
       prefetch_tensormap(&tmap_fb_w);
     }
   }
+  pdl_wait_primary();
   if constexpr (kFuseFb) {
     if (warp == 0u) {
       tcgen05_alloc(&S.s_taddr, 64u);
@@ -1215,7 +1216,6 @@ __global__ void __launch_bounds__(256, 2) kda_intra_inv_kernel(
   __syncthreads();
 
   const uint32_t taddr = kFuseFb ? S.s_taddr : 0u;
-  pdl_wait_primary();
 
   const uint32_t nc_tot = meta_hdr[0];
   const uint32_t total_work = nc_tot * H;
@@ -2629,6 +2629,7 @@ __device__ __forceinline__ void run_state_segment_body(
     prefetch_tensormap(tmap_ab);
     prefetch_tensormap(tmap_v);
   }
+  pdl_wait_primary();
   if (warp == 0u) {
     tcgen05_alloc(&S.s_taddr, 512u);
     tcgen05_relinquish();
@@ -2637,7 +2638,6 @@ __device__ __forceinline__ void run_state_segment_body(
   __syncthreads();
 
   const uint32_t taddr = S.s_taddr;
-  pdl_wait_primary();
 
   // Compute tile iteration bounds based on kMode
   uint32_t tile_start, tile_end, tile_step;
@@ -3354,6 +3354,7 @@ __device__ __forceinline__ void run_ab_segment_body(
     prefetch_tensormap(tmap_ab);
     prefetch_tensormap(tmap_v);
   }
+  pdl_wait_primary();
   if (warp == 0u) {
     tcgen05_alloc(&S.s_taddr, 512u);
     tcgen05_relinquish();
@@ -3362,7 +3363,6 @@ __device__ __forceinline__ void run_ab_segment_body(
   __syncthreads();
 
   const uint32_t taddr = S.s_taddr;
-  pdl_wait_primary();
 
   const uint32_t bh = blockIdx.x / p.slots_per_bh;
   const int32_t seg_p = static_cast<int32_t>(blockIdx.x % p.slots_per_bh);
@@ -3807,6 +3807,7 @@ __global__ void __launch_bounds__(128, 2) kda_seg_scan_kernel(
     mbar_init(&S.mbar_mma, 1u);
     prefetch_tensormap(&tmap_seg_a);
   }
+  pdl_wait_primary();
   if (warp == 0u) {
     tcgen05_alloc(&S.s_taddr, 32u);
     tcgen05_relinquish();
@@ -3815,7 +3816,6 @@ __global__ void __launch_bounds__(128, 2) kda_seg_scan_kernel(
   __syncthreads();
 
   const uint32_t taddr = S.s_taddr;
-  pdl_wait_primary();
 
   const uint32_t v_blk = blockIdx.x & 7u;
   const uint32_t bh = blockIdx.x >> 3;

@@ -1540,6 +1540,7 @@ __global__ void __launch_bounds__(fast_threads<kQ>(), fast_ctas_per_sm<kQ>()) fu
   if constexpr (kHasDualProd) {
     if (warp == kProdScWarp && elect_one()) prefetch_tensormap(&tmap_q);
   }
+  pdl_wait_primary();
   if (warp == kMmaWarp) {
     __syncwarp();
     tmem_alloc(&smem.tmem_base, kTmemCols);
@@ -1549,8 +1550,6 @@ __global__ void __launch_bounds__(fast_threads<kQ>(), fast_ctas_per_sm<kQ>()) fu
   __syncthreads();
   tc_fence_after();
   const uint32_t tmem = smem.tmem_base;
-
-  pdl_wait_primary();
 
   uint32_t kv_stage = 0u;
   uint32_t kv_phase = 0u;
@@ -3587,6 +3586,7 @@ __global__ void __launch_bounds__(kGenThreads, 1) fused_mqa_topk_paged_general_k
   const uint32_t lane = tid & 31u;
   const uint32_t lmask = get_lanemask_lt();
 
+  pdl_wait_primary();
   if (warp == 0u) {
     if (lane == 0u) {
       mbar_init(&smem.mma_done, 1u);
@@ -3602,8 +3602,6 @@ __global__ void __launch_bounds__(kGenThreads, 1) fused_mqa_topk_paged_general_k
   const uint32_t tmem = smem.tmem_base;
   const uint64_t a_desc = kIsFp4 ? make_sw64_desc(to_shared(smem.sA)) : make_sw128_desc(to_shared(smem.sA));
   const uint64_t b_desc = kIsFp4 ? make_sw64_desc(to_shared(smem.sB)) : make_sw128_desc(to_shared(smem.sB));
-
-  pdl_wait_primary();
 
   uint32_t mma_phase = 0u;
   const uint32_t total_rows = p.B * p.Q_total;

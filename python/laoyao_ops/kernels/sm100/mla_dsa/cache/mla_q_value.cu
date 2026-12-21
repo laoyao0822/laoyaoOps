@@ -1155,6 +1155,7 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_64v_kernel(
   }
   const uint32_t num_tiles = tile_end - tile_begin;
 
+  pdl_wait();
   if (wid == 0u) {
     tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
     tmem_relinquish_1cta();
@@ -1174,7 +1175,6 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_64v_kernel(
 
   if (wid == 4u) {
     if (elect_one()) {
-      pdl_wait();
       uint32_t stage = 0u;
       uint32_t empty_parity = 1u;
       const bool evict_w = (!kSplitK) && (gridDim.x == 1u);
@@ -1240,7 +1240,6 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_64v_kernel(
             : nullptr;
     if constexpr (!kSplitK) {
       if (gate_h_pre != nullptr) {
-        pdl_wait();
         const uint32_t row_w_p = tid >> 3;
         const uint32_t v_col_p = (tid & 7u) * 8u;
         if (v_col_p < v_valid_pre) {
@@ -1571,6 +1570,7 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
   const uint32_t h = blockIdx.z;
   const uint32_t num_tiles = div_ceil_u32(p.K, kBK);
 
+  pdl_wait();
   if (wid == 0u) {
     tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
     tmem_relinquish_1cta();
@@ -1593,7 +1593,6 @@ __global__ __launch_bounds__(192, 2) void mla_value_gate_tc_128t_kernel(
 
   if (wid == 4u) {
     if (elect_one()) {
-      pdl_wait();
       uint32_t stage = 0u;
       uint32_t empty_parity = 1u;
       const bool evict_lat = (gridDim.y == 1u);

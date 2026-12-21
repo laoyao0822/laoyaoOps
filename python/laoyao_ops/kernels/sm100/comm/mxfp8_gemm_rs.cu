@@ -242,12 +242,12 @@ __device__ __forceinline__ void mbar_arrive_cta(uint64_t* bar) {
 }
 
 __device__ __forceinline__ void mbar_arrive_cluster(uint32_t bar_cluster_addr) {
-  asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];"
+  asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                :: "r"(bar_cluster_addr) : "memory");
 }
 
 __device__ __forceinline__ void mbar_expect_tx_cta(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cta.b64 _, [%0], %1;"
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;"
                :: "r"(to_shared(bar)), "r"(bytes) : "memory");
 }
 
@@ -257,16 +257,34 @@ __device__ __forceinline__ void mbar_expect_tx_cluster(uint32_t bar_addr, uint32
 }
 
 __device__ __forceinline__ void mbar_wait_sleep_cta(uint64_t* bar, uint32_t parity) {
-  // All mbarriers here synchronize SMEM/TMEM async proxies (no cross-CTA L1D global reads);
-  // .acquire.cta avoids per-K-tile CCTL.IVALL L1D invalidations on SM103.
   asm volatile(
       "{\n\t"
       ".reg .pred p;\n\t"
-      "WAIT_SLEEP_%=:\n\t"
+      "WAIT_SLEEP_CTA_%=:\n\t"
       "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
-      "@!p bra WAIT_SLEEP_%=;\n\t"
+      "@!p bra WAIT_SLEEP_CTA_%=;\n\t"
       "}"
       :: "r"(to_shared(bar)), "r"(parity) : "memory");
+}
+
+__device__ __forceinline__ void mbar_wait_sleep_cluster(uint64_t* bar, uint32_t parity) {
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p;\n\t"
+      "WAIT_SLEEP_CL_%=:\n\t"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1, 10000000;\n\t"
+      "@!p bra WAIT_SLEEP_CL_%=;\n\t"
+      "}"
+      :: "r"(to_shared(bar)), "r"(parity) : "memory");
+}
+
+template <bool kCluster>
+__device__ __forceinline__ void mbar_wait_sleep(uint64_t* bar, uint32_t parity) {
+  if constexpr (kCluster) {
+    mbar_wait_sleep_cluster(bar, parity);
+  } else {
+    mbar_wait_sleep_cta(bar, parity);
+  }
 }
 
 __device__ __forceinline__ void fence_barrier_init() {
@@ -279,10 +297,6 @@ __device__ __forceinline__ void bar_sync_epilogue() {
 
 __device__ __forceinline__ void bar_sync_comm() {
   asm volatile("bar.sync 2, 128;" ::: "memory");
-}
-
-__device__ __forceinline__ void bar_sync_tmem_alloc() {
-  asm volatile("bar.sync 3, 160;" ::: "memory");
 }
 
 __device__ __forceinline__ void bar_sync_epi_comm() {
@@ -1095,6 +1109,11 @@ __global__ __launch_bounds__(kSmallThreads, 1) void mxfp8_gemm_rs_direct_small12
     prefetch_tensormap(&tma_sfb);
     prefetch_tensormap(&tma_sfa);
   }
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+    tmem_relinquish_1cta();
+  }
   __syncthreads();
 
   const uint32_t num_k_tiles = div_ceil_u32(p.K, kBK);
@@ -1103,12 +1122,13 @@ __global__ __launch_bounds__(kSmallThreads, 1) void mxfp8_gemm_rs_direct_small12
   const uint32_t tile_peer_packs = p.P * 16u;
   const uint32_t tile_total_packs = static_cast<uint32_t>(kWorldSize) * tile_peer_packs;
 
+  DirectStageCtx ctx{};
+  TwoSlotLamportCtx tctx{};
   uint32_t st = 0u;
   uint32_t ph = 0u;
   uint32_t tile_iter = 0u;
 
   if (wid == 4u) {
-    pdl_wait();
     if (elect_one()) {
       for (uint32_t bid_n = blockIdx.x; bid_n < grid_n; bid_n += gridDim.x, ++tile_iter) {
         if (tile_iter > 0u) {
@@ -1135,7 +1155,6 @@ __global__ __launch_bounds__(kSmallThreads, 1) void mxfp8_gemm_rs_direct_small12
       }
     }
   } else if (wid == 5u) {
-    bar_sync_tmem_alloc();
     if (elect_one()) {
       const uint32_t tmem_base = *tmem_base_smem;
       const uint32_t pbase = to_shared(pipe_base);
@@ -1170,17 +1189,8 @@ __global__ __launch_bounds__(kSmallThreads, 1) void mxfp8_gemm_rs_direct_small12
       }
     }
   } else {
-    // Allocate TMEM first so MMA unblocks at t=0, hiding Direct entry checks behind Tile-0 GEMM.
-    if (wid == 0u) {
-      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-      tmem_relinquish_1cta();
-    }
-    bar_sync_tmem_alloc();
     const uint32_t tmem_base = *tmem_base_smem;
 
-    pdl_wait();
-    DirectStageCtx ctx{};
-    TwoSlotLamportCtx tctx{};
     uint64_t cur_off = 0ull;
     uint4* cur_local = nullptr;
     if constexpr (kTwoSlot) {
@@ -1312,13 +1322,13 @@ __global__ __launch_bounds__(kSmallThreads, 1) void mxfp8_gemm_rs_direct_small12
         }
       }
     }
+  }
 
-    bar_sync_epilogue();
-    if constexpr (kTwoSlot) {
-      finish_twoslot_lamport<kWorldSize>(p, tctx);
-    } else {
-      finish_direct_stage(p, ctx, 0u);
-    }
+  __syncthreads();
+  if constexpr (kTwoSlot) {
+    finish_twoslot_lamport<kWorldSize>(p, tctx);
+  } else {
+    finish_direct_stage(p, ctx, 0u);
   }
 }
 
@@ -1666,15 +1676,7 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
   const uint32_t num_ctas = gridDim.x;
   const uint32_t c_rank = (kCtaGroup == 2u) ? cluster_rank() : 0u;
 
-  if (wid == 0u) {
-    if constexpr (kCtaGroup == 2u) {
-      tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-      tmem_relinquish_2cta();
-    } else {
-      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-      tmem_relinquish_1cta();
-    }
-  } else if (wid == 1u && elect_one()) {
+  if (wid == 1u && elect_one()) {
 #pragma unroll
     for (uint32_t s = 0u; s < kStages; ++s) {
       mbar_init(&full_mbar[s], kCtaGroup);
@@ -1691,6 +1693,16 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
     prefetch_tensormap(&tma_b);
     prefetch_tensormap(&tma_sfa);
     prefetch_tensormap(&tma_sfb);
+  }
+  pdl_wait();
+  if (wid == 0u) {
+    if constexpr (kCtaGroup == 2u) {
+      tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_2cta();
+    } else {
+      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_1cta();
+    }
   }
   if constexpr (kCtaGroup == 2u) {
     cluster_sync();
@@ -1716,7 +1728,6 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
   TwoSlotLamportCtx tctx{};
 
   if (wid == 11u) {
-    pdl_wait();
     if (elect_one()) {
       const uint32_t full0_base = (kCtaGroup == 2u) ? mapa_rank0(full_mbar) : 0u;
       uint32_t st = 0u;
@@ -1732,7 +1743,7 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
         const int32_t sfb_r = static_cast<int32_t>(bid_n);
 #pragma unroll 1
         for (uint32_t kt = 0u; kt < num_k_tiles; ++kt) {
-          mbar_wait_sleep_cta(&empty_mbar[st], ph ^ 1u);
+          mbar_wait_sleep<kCtaGroup == 2u>(&empty_mbar[st], ph ^ 1u);
           uint8_t* const sa = pipe_base + st * kStageStride;
           const int32_t kc = static_cast<int32_t>(kt * kBK);
           const int32_t sf_c0 = static_cast<int32_t>(kt * 64u);
@@ -1777,12 +1788,12 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
       uint32_t t_emp_ph = 1u;
 
       for (uint32_t bid = raw_bid; bid < total_tiles; bid += num_ctas) {
-        mbar_wait_sleep_cta(&tmem_empty_mbar[t_st], t_emp_ph);
+        mbar_wait_sleep<kCtaGroup == 2u>(&tmem_empty_mbar[t_st], t_emp_ph);
         tc_fence_after();
         const uint32_t tmem_d = tmem_base + t_st * kBN;
 #pragma unroll 1
         for (uint32_t kt = 0u; kt < num_k_tiles; ++kt) {
-          mbar_wait_sleep_cta(&full_mbar[st], ph);
+          mbar_wait_sleep<kCtaGroup == 2u>(&full_mbar[st], ph);
           const uint32_t st_off = st * (kStageStride >> 4);
           const uint32_t da_lo = base_a + st_off;
           const uint32_t db_lo = base_b + st_off;
@@ -1820,7 +1831,6 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
       }
     }
   } else {
-    pdl_wait();
     uint64_t cur_off = 0ull;
     uint4* cur_local = nullptr;
     if constexpr (kTwoSlot) {
@@ -1849,7 +1859,7 @@ __global__ __launch_bounds__(kDirectPersistThreads, 1) void mxfp8_gemm_rs_direct
       for (uint32_t bid = raw_bid; bid < total_tiles; bid += num_ctas) {
         const uint32_t eff_bid_m =
             (bid_m + bid_m_rot >= grid_m) ? (bid_m + bid_m_rot - grid_m) : (bid_m + bid_m_rot);
-        if (elect_one()) mbar_wait_sleep_cta(&tmem_full_mbar[t_st], t_ph);
+        if (elect_one()) mbar_wait_sleep<kCtaGroup == 2u>(&tmem_full_mbar[t_st], t_ph);
         __syncwarp();
         tc_fence_after();
         drain_tmem_tile_128_lamport_smem<kWorldSize, kCtaGroup>(
@@ -2090,15 +2100,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
   const uint32_t num_ctas = gridDim.x;
   const uint32_t c_rank = (kCtaGroup == 2u) ? cluster_rank() : 0u;
 
-  if (wid == 0u) {
-    if constexpr (kCtaGroup == 2u) {
-      tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-      tmem_relinquish_2cta();
-    } else {
-      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-      tmem_relinquish_1cta();
-    }
-  } else if (wid == 1u && elect_one()) {
+  if (wid == 1u && elect_one()) {
 #pragma unroll
     for (uint32_t s = 0u; s < kStages; ++s) {
       mbar_init(&full_mbar[s], kCtaGroup);
@@ -2116,6 +2118,16 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
     prefetch_tensormap(&tma_sfa);
     prefetch_tensormap(&tma_sfb);
   }
+  pdl_wait();
+  if (wid == 0u) {
+    if constexpr (kCtaGroup == 2u) {
+      tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_2cta();
+    } else {
+      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_1cta();
+    }
+  }
   if constexpr (kCtaGroup == 2u) {
     cluster_sync();
   } else {
@@ -2128,7 +2140,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
   DirectStageCtx ctx{};
 
   if (wid == 9u) {
-    pdl_wait();
     if (elect_one()) {
       const uint32_t full0_base = (kCtaGroup == 2u) ? mapa_rank0(full_mbar) : 0u;
       uint32_t st = 0u;
@@ -2165,7 +2176,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
           const int32_t sfb_r = static_cast<int32_t>(bid_n);
 #pragma unroll 1
           for (uint32_t kt = 0u; kt < num_k_tiles; ++kt) {
-            mbar_wait_sleep_cta(&empty_mbar[st], ph ^ 1u);
+            mbar_wait_sleep<kCtaGroup == 2u>(&empty_mbar[st], ph ^ 1u);
             uint8_t* const sa = pipe_base + st * kStageStride;
             const int32_t kc = static_cast<int32_t>(kt * kBK);
             const int32_t sf_c0 = static_cast<int32_t>(kt * 64u);
@@ -2220,12 +2231,12 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
         const uint32_t eff_bid =
             (raw_bid + rot >= num_ctas) ? (raw_bid + rot - num_ctas) : (raw_bid + rot);
         for (uint32_t bid = eff_bid; bid < total_tiles; bid += num_ctas) {
-          mbar_wait_sleep_cta(&tmem_empty_mbar[t_st], t_emp_ph);
+          mbar_wait_sleep<kCtaGroup == 2u>(&tmem_empty_mbar[t_st], t_emp_ph);
           tc_fence_after();
           const uint32_t tmem_d = tmem_base + t_st * kBN;
 #pragma unroll 1
           for (uint32_t kt = 0u; kt < num_k_tiles; ++kt) {
-            mbar_wait_sleep_cta(&full_mbar[st], ph);
+            mbar_wait_sleep<kCtaGroup == 2u>(&full_mbar[st], ph);
             const uint32_t st_off = st * (kStageStride >> 4);
             const uint32_t da_lo = base_a + st_off;
             const uint32_t db_lo = base_b + st_off;
@@ -2264,7 +2275,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
       }
     }
   } else {
-    pdl_wait();
     ctx = enter_direct_stage<256u>(p);
 
     const uint32_t n_packs = p.N >> 3;
@@ -2327,7 +2337,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
           const uint32_t gm_row0 = (gtile << 7) + wid * 32u;
           const uint64_t peer_base = select_peer_by_rank<kWorldSize>(p, owner_rank);
 
-          if (elect_one()) mbar_wait_sleep_cta(&tmem_full_mbar[t_st], t_ph);
+          if (elect_one()) mbar_wait_sleep<kCtaGroup == 2u>(&tmem_full_mbar[t_st], t_ph);
           __syncwarp();
           tc_fence_after();
           drain_tmem_tile_128_lamport_chunked<kCtaGroup>(
@@ -2577,15 +2587,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
   const uint32_t num_ctas = gridDim.x;
   const uint32_t c_rank = (kCtaGroup == 2u) ? cluster_rank() : 0u;
 
-  if (wid == 0u) {
-    if constexpr (kCtaGroup == 2u) {
-      tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-      tmem_relinquish_2cta();
-    } else {
-      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-      tmem_relinquish_1cta();
-    }
-  } else if (wid == 1u && elect_one()) {
+  if (wid == 1u && elect_one()) {
 #pragma unroll
     for (uint32_t s = 0u; s < kStages; ++s) {
       mbar_init(&full_mbar[s], kCtaGroup);
@@ -2603,6 +2605,16 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
     prefetch_tensormap(&tma_sfa);
     prefetch_tensormap(&tma_sfb);
   }
+  pdl_wait();
+  if (wid == 0u) {
+    if constexpr (kCtaGroup == 2u) {
+      tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_2cta();
+    } else {
+      tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+      tmem_relinquish_1cta();
+    }
+  }
   if constexpr (kCtaGroup == 2u) {
     cluster_sync();
   } else {
@@ -2619,7 +2631,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
   uint32_t base_rdy1 = 0u;
 
   if (wid == 9u) {
-    pdl_wait();
     if (elect_one()) {
       const uint32_t full0_base = (kCtaGroup == 2u) ? mapa_rank0(full_mbar) : 0u;
       uint32_t st = 0u;
@@ -2651,7 +2662,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
           const int32_t sfb_r = static_cast<int32_t>(bid_n);
 #pragma unroll 1
           for (uint32_t kt = 0u; kt < num_k_tiles; ++kt) {
-            mbar_wait_sleep_cta(&empty_mbar[st], ph ^ 1u);
+            mbar_wait_sleep<kCtaGroup == 2u>(&empty_mbar[st], ph ^ 1u);
             uint8_t* const sa = pipe_base + st * kStageStride;
             const int32_t kc = static_cast<int32_t>(kt * kBK);
             const int32_t sf_c0 = static_cast<int32_t>(kt * 64u);
@@ -2706,12 +2717,12 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
         const uint32_t eff_bid =
             (raw_bid + rot >= num_ctas) ? (raw_bid + rot - num_ctas) : (raw_bid + rot);
         for (uint32_t bid = eff_bid; bid < total_tiles; bid += num_ctas) {
-          mbar_wait_sleep_cta(&tmem_empty_mbar[t_st], t_emp_ph);
+          mbar_wait_sleep<kCtaGroup == 2u>(&tmem_empty_mbar[t_st], t_emp_ph);
           tc_fence_after();
           const uint32_t tmem_d = tmem_base + t_st * kBN;
 #pragma unroll 1
           for (uint32_t kt = 0u; kt < num_k_tiles; ++kt) {
-            mbar_wait_sleep_cta(&full_mbar[st], ph);
+            mbar_wait_sleep<kCtaGroup == 2u>(&full_mbar[st], ph);
             const uint32_t st_off = st * (kStageStride >> 4);
             const uint32_t da_lo = base_a + st_off;
             const uint32_t db_lo = base_b + st_off;
@@ -2750,7 +2761,6 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
       }
     }
   } else {
-    pdl_wait();
     mc_enter_two_stage<kWorldSize, 256u>(p);
 
     const uint64_t mc_flag_off = p.flag_base_bytes + kLargeFlagBytes;
@@ -2824,7 +2834,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_mc_chunked_k
           uint4* const partial_owner_u4 =
               partial_uc + static_cast<uint64_t>(owner_rank * rows_c) * n_packs;
 
-          if (elect_one()) mbar_wait_sleep_cta(&tmem_full_mbar[t_st], t_ph);
+          if (elect_one()) mbar_wait_sleep<kCtaGroup == 2u>(&tmem_full_mbar[t_st], t_ph);
           __syncwarp();
           tc_fence_after();
           drain_tmem_tile_128_sharp_chunked<kCtaGroup>(
@@ -3104,10 +3114,6 @@ __global__ __launch_bounds__(kP2pThreads, 1) void mxfp8_gemm_rs_p2p_kernel(
   const uint32_t wid = tid >> 5;
   const uint64_t flag_off = p.flag_base_bytes;
 
-  if (wid == 0u) {
-    tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-    tmem_relinquish_1cta();
-  }
   if (tid < kStages) {
     mbar_init(&full_mbar[tid], 1u);
     mbar_init(&empty_mbar[tid], 1u);
@@ -3122,9 +3128,13 @@ __global__ __launch_bounds__(kP2pThreads, 1) void mxfp8_gemm_rs_p2p_kernel(
     prefetch_tensormap(&tma_sfa);
     prefetch_tensormap(&tma_sfb);
   }
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+    tmem_relinquish_1cta();
+  }
   __syncthreads();
 
-  pdl_wait();
   drain_mc_async_slots<kP2pThreads>(p);
   const uint32_t prev_ep = ld_acq_gpu_u32(&p.epochs[5]);
   const uint32_t last_was_large = ld_acq_gpu_u32(&p.epochs[6]);

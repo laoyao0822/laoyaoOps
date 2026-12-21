@@ -1216,6 +1216,7 @@ __global__ __launch_bounds__(192, kMinBlocks) void bf16_gemm_1cta_64n_kernel(
   }
   const uint32_t num_tiles = tile_end - tile_begin;
 
+  pdl_wait();
   if (wid == 0u) {
     tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
     tmem_relinquish_1cta();
@@ -1240,7 +1241,6 @@ __global__ __launch_bounds__(192, kMinBlocks) void bf16_gemm_1cta_64n_kernel(
         tma_1cta(sb, &tma_b, kc, static_cast<int32_t>(n_base), &full_mbar[s]);
         tma_1cta(sb + kBBytes, &tma_a, kc, static_cast<int32_t>(m_base), &full_mbar[s]);
       };
-      pdl_wait();
       const uint32_t warm_end = min_u32(num_tiles, kStages);
 #pragma unroll 4
       for (uint32_t it = 0u; it < warm_end; ++it) {
@@ -1542,6 +1542,7 @@ __global__ __launch_bounds__(192, 1) void bf16_gemm_1cta_128m_kernel(
   }
   const uint32_t num_tiles = tile_end - tile_begin;
 
+  pdl_wait();
   if (wid == 0u) {
     tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
     tmem_relinquish_1cta();
@@ -1558,7 +1559,6 @@ __global__ __launch_bounds__(192, 1) void bf16_gemm_1cta_128m_kernel(
 
   if (wid == 4u) {
     if (elect_one()) {
-      pdl_wait();
       const uint32_t warm_end = min_u32(num_tiles, kStages);
 #pragma unroll 4
       for (uint32_t it = 0u; it < warm_end; ++it) {
@@ -1702,6 +1702,7 @@ __global__ __launch_bounds__(192, 1) void bf16_gemm_2cta_256m_kernel(
   }
   const uint32_t num_tiles = tile_end - tile_begin;
 
+  pdl_wait();
   if (wid == 0u) {
     tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
     tmem_relinquish_2cta();
@@ -1728,7 +1729,6 @@ __global__ __launch_bounds__(192, 1) void bf16_gemm_2cta_256m_kernel(
           mbar_expect_tx_cluster(full0, kStageStride);
         }
       };
-      pdl_wait();
       const uint32_t warm_end = min_u32(num_tiles, kStages);
 #pragma unroll 4
       for (uint32_t it = 0u; it < warm_end; ++it) {

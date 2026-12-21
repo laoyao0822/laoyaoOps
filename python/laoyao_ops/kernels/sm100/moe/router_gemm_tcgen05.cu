@@ -499,7 +499,6 @@ __device__ __forceinline__ void emit_w_as_m_1cta_epilogue(
       }
     }
   }
-  pdl_launch_dependents();
 }
 
 // Coalesced 128-row x 64-col FP32 epilogue for X-as-M row-major TMEM (`tid -> M-row`).
@@ -665,7 +664,6 @@ __device__ __forceinline__ void emit_x_as_m_epilogue(
     uint32_t sk,
     uint32_t num_tiles,
     const RouterGemmParams& p) {
-  if constexpr (!kSplitK) pdl_launch_dependents();
   const uint32_t wid = threadIdx.x >> 5;
   const uint32_t tmem_row_base = tmem_base + ((wid * 32u) << 16);
 
@@ -712,8 +710,6 @@ __device__ __forceinline__ void emit_x_as_m_epilogue(
     }
     emit_tile32_fp32_coalesced<kSplitK>(s_epi, r, m_base, n_base + kRem, sk, p);
   }
-
-  if constexpr (kSplitK) pdl_launch_dependents();
 }
 
 // ---------------------------------------------------------------------------
@@ -800,10 +796,7 @@ void router_fp32_bf16x3_1cta_kernel(
   }
   const uint32_t num_tiles = tile_end - tile_begin;
 
-  if (wid == 0u) {
-    tmem_alloc_1cta<512u>(tmem_base_smem);
-    tmem_relinquish_1cta();
-  } else if (wid == 1u) {
+  if (wid == 1u) {
     if (elect_one()) {
       prefetch_tma_desc(&tma_w);
       prefetch_tma_desc(&tma_x);
@@ -824,6 +817,11 @@ void router_fp32_bf16x3_1cta_kernel(
     }
     fence_barrier_init();
   }
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_1cta<512u>(tmem_base_smem);
+    tmem_relinquish_1cta();
+  }
   __syncthreads();
 
   const uint32_t tmem_base = *tmem_base_smem;
@@ -834,22 +832,7 @@ void router_fp32_bf16x3_1cta_kernel(
       if (elect_one()) {
         uint32_t s = 0u;
         uint32_t empty_p = 1u;
-        // Pre-PDL Tile-0 W TMA prefetch: overlaps FP32 W load + 3xBF16 prep with previous kernel!
-        if (num_tiles > 0u) {
-          const int32_t k0 = static_cast<int32_t>(tile_begin * kBK);
-          mbar_expect_tx_cta(&sw_full_mbar[0], kWBytes);
-          tma_1cta(pipe_base, &tma_w, k0, static_cast<int32_t>(n_base), &sw_full_mbar[0]);
-          tma_1cta(
-              pipe_base + kWHalfBytes, &tma_w, k0 + 32, static_cast<int32_t>(n_base),
-              &sw_full_mbar[0]);
-          pdl_wait();
-          mbar_expect_tx_cta(&sx_full_mbar[0], kXBytes);
-          tma_1cta(pipe_base + kWBytes, &tma_x, k0, static_cast<int32_t>(m_base), &sx_full_mbar[0]);
-          s = 1u;
-        } else {
-          pdl_wait();
-        }
-        for (uint32_t iter = 1u; iter < num_tiles; ++iter) {
+        for (uint32_t iter = 0u; iter < num_tiles; ++iter) {
           if (iter >= kTmaStages) {
             mbar_wait_cta(&sw_empty_mbar[s], empty_p);
             mbar_wait_cta(&sx_empty_mbar[s], empty_p);
@@ -1061,12 +1044,14 @@ void router_fp32_bf16x3_1cta_kernel(
           }
         }
       }
-      pdl_launch_dependents();
     }
   }
 
   __syncthreads();
-  if (wid == 0u) tmem_dealloc_1cta<512u>(tmem_base);
+  if (wid == 0u) {
+    tmem_dealloc_1cta<512u>(tmem_base);
+    if (lane == 0u) pdl_launch_dependents();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1141,10 +1126,6 @@ __global__ __launch_bounds__(192, 1) void router_bf16_1cta_w_kernel(
   }
   const uint32_t num_tiles = tile_end - tile_begin;
 
-  if (wid == 0u) {
-    tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
-    tmem_relinquish_1cta();
-  }
   if (tid == 0u) {
 #pragma unroll
     for (uint32_t s = 0u; s < kStages; ++s) {
@@ -1154,6 +1135,11 @@ __global__ __launch_bounds__(192, 1) void router_bf16_1cta_w_kernel(
     mbar_init(mma_done_mbar, 1u);
     fence_barrier_init();
   }
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_1cta<kTmemCols>(tmem_base_smem);
+    tmem_relinquish_1cta();
+  }
   __syncthreads();
 
   const uint32_t tmem_base = *tmem_base_smem;
@@ -1162,20 +1148,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_1cta_w_kernel(
     if (elect_one()) {
       uint32_t s = 0u;
       uint32_t empty_p = 1u;
-      if (num_tiles > 0u) {
-        const int32_t k0 = static_cast<int32_t>(tile_begin * kBK);
-        mbar_expect_tx_cta(&full_mbar[0], kStageStride);
-        tma_1cta(pipe_base, &tma_w_hi, k0, static_cast<int32_t>(n_base), &full_mbar[0]);
-        if constexpr (kTerms == 2u) {
-          tma_1cta(pipe_base + kWBytes, &tma_w_lo, k0, static_cast<int32_t>(n_base), &full_mbar[0]);
-        }
-        pdl_wait();
-        tma_1cta(pipe_base + kTerms * kWBytes, &tma_x, k0, static_cast<int32_t>(m_base), &full_mbar[0]);
-        s = 1u;
-      } else {
-        pdl_wait();
-      }
-      for (uint32_t iter = 1u; iter < num_tiles; ++iter) {
+      for (uint32_t iter = 0u; iter < num_tiles; ++iter) {
         if (iter >= kStages) mbar_wait_cta(&empty_mbar[s], empty_p);
         uint8_t* st = pipe_base + s * kStageStride;
         const int32_t k_coord = static_cast<int32_t>((tile_begin + iter) * kBK);
@@ -1222,7 +1195,10 @@ __global__ __launch_bounds__(192, 1) void router_bf16_1cta_w_kernel(
   }
 
   __syncthreads();
-  if (wid == 0u) tmem_dealloc_1cta<kTmemCols>(tmem_base);
+  if (wid == 0u) {
+    tmem_dealloc_1cta<kTmemCols>(tmem_base);
+    if (tid == 0u) pdl_launch_dependents();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,10 +1270,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_w_kernel(
   }
   const uint32_t num_tiles = tile_end - tile_begin;
 
-  if (wid == 0u) {
-    tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-    tmem_relinquish_2cta();
-  } else if (wid == 1u) {
+  if (wid == 1u) {
     if (elect_one()) {
       prefetch_tma_desc(&tma_w_hi);
       if constexpr (kTerms == 2u) prefetch_tma_desc(&tma_w_lo);
@@ -1312,6 +1285,11 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_w_kernel(
     }
     fence_barrier_init();
   }
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+    tmem_relinquish_2cta();
+  }
   cluster_sync();
 
   const uint32_t tmem_base = *tmem_base_smem;
@@ -1322,21 +1300,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_w_kernel(
       uint32_t empty_p = 1u;
       const int32_t w_row = static_cast<int32_t>(n_base_cta);
       const int32_t x_row = static_cast<int32_t>(m_base_pair + rank * kCtaX);
-      if (num_tiles > 0u) {
-        const int32_t k0 = static_cast<int32_t>(tile_begin * kBK);
-        const uint32_t full0 = mapa_rank0(&full_mbar[0]);
-        mbar_expect_tx_cluster(full0, kStageStride);
-        tma_2cta(pipe_base, &tma_w_hi, k0, w_row, full0);
-        if constexpr (kTerms == 2u) {
-          tma_2cta(pipe_base + kWBytes, &tma_w_lo, k0, w_row, full0);
-        }
-        pdl_wait();
-        tma_2cta(pipe_base + kTerms * kWBytes, &tma_x, k0, x_row, full0);
-        s = 1u;
-      } else {
-        pdl_wait();
-      }
-      for (uint32_t iter = 1u; iter < num_tiles; ++iter) {
+      for (uint32_t iter = 0u; iter < num_tiles; ++iter) {
         if (iter >= kStages) mbar_wait_cta(&empty_mbar[s], empty_p);
         uint8_t* st = pipe_base + s * kStageStride;
         const int32_t k_coord = static_cast<int32_t>((tile_begin + iter) * kBK);
@@ -1420,11 +1384,13 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_w_kernel(
         }
       }
     }
-    pdl_launch_dependents();
   }
 
   cluster_sync();
-  if (wid == 0u) tmem_dealloc_2cta<kTmemCols>(tmem_base);
+  if (wid == 0u) {
+    tmem_dealloc_2cta<kTmemCols>(tmem_base);
+    if (lane == 0u) pdl_launch_dependents();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1492,10 +1458,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_256m_kernel(
   }
   const uint32_t num_tiles = tile_end - tile_begin;
 
-  if (wid == 0u) {
-    tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-    tmem_relinquish_2cta();
-  } else if (wid == 1u) {
+  if (wid == 1u) {
     if (elect_one()) {
       prefetch_tma_desc(&tma_w_hi);
       if constexpr (kTerms == 2u) prefetch_tma_desc(&tma_w_lo);
@@ -1510,6 +1473,11 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_256m_kernel(
     }
     fence_barrier_init();
   }
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+    tmem_relinquish_2cta();
+  }
   cluster_sync();
 
   const uint32_t tmem_base = *tmem_base_smem;
@@ -1520,21 +1488,7 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_256m_kernel(
       uint32_t empty_p = 1u;
       const int32_t x_row = static_cast<int32_t>(m_base);
       const int32_t w_row = static_cast<int32_t>(n_base + rank * kCtaW);
-      if (num_tiles > 0u) {
-        const int32_t k0 = static_cast<int32_t>(tile_begin * kBK);
-        const uint32_t full0 = mapa_rank0(&full_mbar[0]);
-        mbar_expect_tx_cluster(full0, kStageStride);
-        tma_2cta(pipe_base + kXBytes, &tma_w_hi, k0, w_row, full0);
-        if constexpr (kTerms == 2u) {
-          tma_2cta(pipe_base + kXBytes + kWBytes, &tma_w_lo, k0, w_row, full0);
-        }
-        pdl_wait();
-        tma_2cta(pipe_base, &tma_x, k0, x_row, full0);
-        s = 1u;
-      } else {
-        pdl_wait();
-      }
-      for (uint32_t iter = 1u; iter < num_tiles; ++iter) {
+      for (uint32_t iter = 0u; iter < num_tiles; ++iter) {
         if (iter >= kStages) mbar_wait_cta(&empty_mbar[s], empty_p);
         uint8_t* st = pipe_base + s * kStageStride;
         const int32_t k_coord = static_cast<int32_t>((tile_begin + iter) * kBK);
@@ -1582,7 +1536,10 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_256m_kernel(
   }
 
   cluster_sync();
-  if (wid == 0u) tmem_dealloc_2cta<kTmemCols>(tmem_base);
+  if (wid == 0u) {
+    tmem_dealloc_2cta<kTmemCols>(tmem_base);
+    if (lane == 0u) pdl_launch_dependents();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1631,7 +1588,8 @@ __global__ __launch_bounds__(kWarps * 32u) void router_splitk_reduce_2d_kernel(R
     if (base + grid_v4 < total_v4) __syncthreads();
   }
 
-  pdl_launch_dependents();
+  __syncthreads();
+  if (threadIdx.x == 0u) pdl_launch_dependents();
 }
 
 template <uint32_t kStaticSk>

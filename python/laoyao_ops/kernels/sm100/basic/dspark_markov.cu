@@ -216,6 +216,10 @@ __device__ __forceinline__ void tc_fence_after() {
   asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
 }
 
+__device__ __forceinline__ void tc_fence_before() {
+  asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+}
+
 __device__ __forceinline__ void tc_commit_1cta(uint64_t* bar) {
   asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];"
                :: "r"(to_shared(bar)) : "memory");
@@ -1635,6 +1639,7 @@ __global__ __launch_bounds__(kEpiThreads + 64u, kMinBlocks) void dspark_markov_1
         if (vi >= 2u) {
           const uint32_t tep = ((vi - 2u) >> 1) & 1u;
           mbar_wait_sleep_cta(&tmem_empty_mbar[tbuf], tep);
+          tc_fence_after();
         }
         const uint32_t tmem_d = tmem_base + tbuf * kTmemBufCols;
 #pragma unroll 1
@@ -1734,6 +1739,7 @@ __global__ __launch_bounds__(kEpiThreads + 64u, kMinBlocks) void dspark_markov_1
             }
           }
         }
+        tc_fence_before();
       }
       bar_sync_epi<kEpiThreads>();
       if (tid == 0u) mbar_arrive_cta(&tmem_empty_mbar[tbuf]);
@@ -1897,6 +1903,7 @@ __global__ __launch_bounds__(320, 2) void dspark_markov_1cta_64b_2occ_kernel(
         if (vi >= 2u) {
           const uint32_t tep = ((vi - 2u) >> 1) & 1u;
           mbar_wait_sleep_cta(&tmem_empty_mbar[tbuf], tep);
+          tc_fence_after();
         }
         const uint32_t tmem_d = tmem_base + tbuf * kTmemBufCols;
 #pragma unroll 1
@@ -1994,6 +2001,7 @@ __global__ __launch_bounds__(320, 2) void dspark_markov_1cta_64b_2occ_kernel(
           }
         }
       }
+      if (h == 1u) tc_fence_before();
       bar_sync_epi<kEpiThreads>();
       if (h == 1u && tid == 0u) mbar_arrive_cta(&tmem_empty_mbar[tbuf]);
 

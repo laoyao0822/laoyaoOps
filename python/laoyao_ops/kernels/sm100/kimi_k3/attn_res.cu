@@ -1501,6 +1501,7 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
     }
     fence_mbarrier_init();
   }
+  pdl_wait();
   if (wid == 1) {
     tmem_allocate(Cfg::TMEM_COLS_ALLOC, &plan.tmem_base);
     tmem_release_alloc_permit();
@@ -1511,7 +1512,6 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
     // --- Producer Warp: single elected lane drives 1D TMA ---
     if (elect_one_sync()) {
       int gci = 0;
-      bool pdl_waited = false;
       for (int t = blockIdx.x; t < T; t += num_ctas) {
         const int64_t tok64 = static_cast<int64_t>(t);
         const bf16_t* const bank_tok = p.bank + tok64 * p.bank_stride_m;
@@ -1564,20 +1564,12 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
             constexpr int n = n_tok.value;
             constexpr int src_idx = NS + n;
             if constexpr (src_idx < N - 1) {
-              if (!pdl_waited) {
-                pdl_wait();
-                pdl_waited = true;
-              }
               cp_async_bulk(
                   buf_ptr(chunk_slot, n),
                   bank_tok + static_cast<int64_t>(src_idx) * p.bank_stride_r,
                   kFastH * static_cast<int>(sizeof(bf16_t)),
                   plan.bar_ready[chunk_slot]);
             } else {
-              if (!has_delta && !pdl_waited) {
-                pdl_wait();
-                pdl_waited = true;
-              }
               cp_async_bulk(
                   buf_ptr(chunk_slot, n),
                   prefix_tok,
@@ -1588,10 +1580,6 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
 
           if constexpr (HAS_PREFIX_ROW) {
             if (has_delta) {
-              if (!pdl_waited) {
-                pdl_wait();
-                pdl_waited = true;
-              }
               cp_async_bulk(
                   delta_ptr_smem(chunk_slot),
                   delta_tok,

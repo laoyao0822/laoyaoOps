@@ -1299,6 +1299,7 @@ kda_verify_bf16_tcgen05_kernel(
   __nv_bfloat16* const fa_s_base =
       reinterpret_cast<__nv_bfloat16*>(smem_bf16_raw + ((sizeof(S) + 15u) & ~15u));
 
+  pdl_wait_primary();
   if (warp == 0u) {
     __syncwarp();
     tmem_alloc_32(&smem.tmem_base);
@@ -1327,8 +1328,6 @@ kda_verify_bf16_tcgen05_kernel(
   __syncthreads();
   tc_fence_after();
   const uint32_t tmem = smem.tmem_base;
-
-  pdl_wait_primary();
 
   // Warp-0 helper: TMA-loads next item's 32KB state (L2::evict_first) + parallel L2-prefetches
   // next item's qkv, raw_g, and SD conv_state rows while warps 1..3 run TMEM load + solve!
@@ -2586,6 +2585,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
     }
   }
 
+  pdl_wait_primary();
   if (warp == 0u) {
     __syncwarp();
     if constexpr (kFuseFb) {
@@ -2652,10 +2652,6 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
       [[maybe_unused]] uint32_t c_n_pend = 0u;
       int32_t c_slot = 0, c_bos = 0, c_rec = -1;
       float c_a_exp = pre_a_exp;
-
-      if (count == 0u) {
-        pdl_wait_primary();
-      }
 
       auto issue_act_loads = [&](uint32_t head, int32_t bos, uint32_t qlen) {
         if constexpr (!kIndexed) {
@@ -2757,7 +2753,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
         bool do_fold = kDeferred && live && (n_pend > 0u);
 
         if (j == 0u) {
-          // j == 0 Pre-PDL Wave 1: ONLY static read-only weights (conv_weight + dt_bias)!
+          // j == 0 Wave 1: load item-0 static weights (conv_weight + dt_bias)
           mbar_arrive_expect_tx(&smem.act_full, kHeadWeightBytes);
 #pragma unroll
           for (uint32_t part = 0u; part < 3u; ++part) {
@@ -2771,9 +2767,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
           bulk_load_1d(&smem.bias_s[0], p.dt_bias + size_t(head) * kHeadDim, kHeadDim * 4u, &smem.act_full);
           cached_head = head;
 
-          pdl_wait_primary();
-
-          // Post-PDL: read mutable item-0 metadata, ssm_state, conv_state, token_indx & activations!
+          // Read mutable item-0 metadata, ssm_state, conv_state, token_indx & activations
           slot = p.state_indices[pre_req0];
           bos = p.query_start_loc[pre_req0];
           const int32_t qlen_r0 = p.query_start_loc[pre_req0 + 1u] - bos;
@@ -3082,7 +3076,7 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
     const uint32_t conv_part_elems = kHeadDim * conv_len;
     [[maybe_unused]] const float half_nw =
         kFuseOnorm ? (0.5f * load_norm_w(p.norm_weight, c, p.norm_w_is_fp32)) : 0.0f;
-    // Preload item-0 head's f_b_weight (32 KB) ONCE into TMEM cols [64..127] BEFORE pdl_wait_primary()!
+    // Preload item-0 head's f_b_weight (32 KB) ONCE into TMEM cols [64..127]
     [[maybe_unused]] uint32_t cached_fb_head = 0xFFFFFFFFu;
     [[maybe_unused]] uint32_t fb_phase = 0u;
     if constexpr (kFuseFb) {
@@ -3094,7 +3088,6 @@ __global__ void __launch_bounds__(160, (kQ <= 6u) ? 3 : 2) kda_verify_bf16_ds_ws
         cached_fb_head = head0;
       }
     }
-    pdl_wait_primary();
     [[maybe_unused]] const int32_t real_tokens_pre = kIndexed ? __ldg(&p.query_start_loc[p.B]) : 0;
 
     uint32_t state_phase = 0u;
