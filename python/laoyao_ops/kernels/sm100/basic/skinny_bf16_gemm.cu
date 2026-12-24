@@ -1719,16 +1719,17 @@ __global__ __launch_bounds__(192, 1) void bf16_gemm_2cta_256m_kernel(
   }
   const uint32_t num_tiles = tile_end - tile_begin;
 
-  pdl_wait();
-  if (wid == 0u) {
-    tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
-    tmem_relinquish_2cta();
-  }
   if (tid < kStages) {
     mbar_init(&full_mbar[tid], 2u);
     mbar_init(&empty_mbar[tid], 1u);
     if (tid == 0u) mbar_init(mma_done_mbar, 1u);
-    fence_barrier_init();
+  }
+  fence_barrier_init();
+  cluster_sync();
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
+    tmem_relinquish_2cta();
   }
   cluster_sync();
 
@@ -1839,6 +1840,7 @@ __global__ __launch_bounds__(192, 1) void bf16_gemm_2cta_256m_kernel(
 
   cluster_sync();
   if (wid == 0u) tmem_dealloc_2cta<kTmemCols>(tmem_base);
+  cluster_sync();
   if (tid == 0u) pdl_launch_dependents();
 }
 

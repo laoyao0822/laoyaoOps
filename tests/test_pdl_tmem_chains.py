@@ -21,6 +21,9 @@ verifying BOTH zero hang AND exact FP32 numerical parity:
    - Producer writing `logits`/`sampled_ids` -> `compute_logprobs` (Split-V Stage 2)
    - `moe_router_gemm_topk` captured on `stream_A` and immediately replayed on `stream_B`
      (validating `_GRAPH_COUNTER_SLABS` cross-stream safety).
+6. SM103 2-CTA `tcgen05.alloc.cta_group::2` race regression on the exact B300 decode live-hang
+   shape (`M=160, N=28672, K=7168`, `mxfp8_quant -> mxfp8_gemm` back-to-back in CUDA Graph x 100
+   replays + concurrent high-priority `aux_stream`).
 """
 
 from __future__ import annotations
@@ -1165,3 +1168,39 @@ def test_moe_router_gemm_topk_cross_stream_capture_and_replay(
         if mask.any():
             max_diff = (got_w[mask] - ref_w[mask]).abs().max().item()
             assert max_diff < 5e-4, f"router_cross_stream[{label}]: weights max_diff={max_diff:.3e}"
+
+
+# ---------------------------------------------------------------------------
+# 6. SM103 2-CTA tcgen05.alloc.cta_group::2 race regression (exact B300 decode shape)
+# ---------------------------------------------------------------------------
+
+
+def test_mxfp8_large_2cta_b300_decode_shape_pdl_chain(
+    aux_tmem_pressure: _AuxTmemPressure,
+) -> None:
+    """Exact B300 decode live-hang shape (`M=160, N=28672, K=7168`): back-to-back
+    `mxfp8_quant -> mxfp8_gemm` (`mxfp8_large_2cta_kernel`) inside a CUDA Graph x 100 replays
+    under concurrent high-priority `aux_stream` TMEM pressure. Permanently guards against the
+    SM103 2-CTA `tcgen05.alloc.cta_group::2` unsynchronized-cluster hardware race."""
+    torch.manual_seed(4600)
+    dev = torch.device("cuda")
+    m_rows, n_dim, k_dim = 160, 28672, 7168
+
+    a_bf16 = torch.randn((m_rows, k_dim), dtype=torch.bfloat16, device=dev) * 0.5
+    b_bf16 = torch.randn((n_dim, k_dim), dtype=torch.bfloat16, device=dev) * (k_dim**-0.5)
+    b_q, b_sf = mxfp8_quant(b_bf16, swizzled=True)
+    del b_bf16
+
+    a_q = torch.empty((m_rows, k_dim), dtype=torch.float8_e4m3fn, device=dev)
+    a_sf = torch.empty(mxfp8_swizzled_scale_shape(m_rows, k_dim), dtype=torch.uint8, device=dev)
+    out = torch.empty((m_rows, n_dim), dtype=torch.bfloat16, device=dev)
+
+    def chain() -> None:
+        mxfp8_quant(a_bf16, swizzled=True, out_q=a_q, out_scale=a_sf)
+        mxfp8_gemm(a_q, a_sf, b_q, b_sf, out=out)
+        mxfp8_gemm(a_q, a_sf, b_q, b_sf, out=out)
+
+    _capture_and_stress_replay(chain, replays=100, aux=aux_tmem_pressure)
+
+    ref_out = _mxfp8_gemm_ref(a_q, a_sf, b_q, b_sf)
+    _assert_bf16_close(out, ref_out, "mxfp8_large_2cta_160x28672x7168")

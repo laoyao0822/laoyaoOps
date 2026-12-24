@@ -2080,6 +2080,8 @@ __global__ void __launch_bounds__(kNumThreads2Sm, 1) mxfp4_mega_moe_2sm_kernel(
   local_grid_barrier(p.local_state + 0, p.local_state + 1, bar_seq);
   fence_proxy_async_global();
   exec_2sm_phase_a3(smem, p, slot, tid);
+  fence_barrier_init();
+  cluster_sync();
 
   const uint64_t* const my_recv_cnt_sum =
       reinterpret_cast<const uint64_t*>(p.peer_bases[p.ep_rank] + p.pull_recv_cnt_sum_off) +

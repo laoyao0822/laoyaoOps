@@ -2494,8 +2494,9 @@ void router_bf16_2cta_w_kernel(
       mbar_init(epi_start_mbar, 1u);
       mbar_init(pipe_free_mbar, 1u);
     }
-    fence_barrier_init();
   }
+  fence_barrier_init();
+  cluster_sync();
   pdl_wait();
   if (wid == 0u) {
     tmem_alloc_2cta<kTmemCols>(tmem_base_smem);

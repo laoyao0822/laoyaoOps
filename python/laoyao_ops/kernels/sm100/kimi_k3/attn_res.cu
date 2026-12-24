@@ -1872,86 +1872,54 @@ void attn_res_prefill_tma_tmem_kernel(FastParams p) {
           constexpr uint32_t READ_ACC_OFF = ((CI & 1) == 1) ? 64u : 92u;
           constexpr uint32_t WRITE_ACC_OFF = ((CI & 1) == 0) ? 64u : 92u;
 
-          static_for<0, 3>([&](auto si_tok) {
+          static_for<0, 4>([&](auto si_tok) {
             constexpr int SI = si_tok.value;
-            if constexpr (IS_LAST) {
-              tmem_load_f32<8>(my_v_tmem, READ_ACC_OFF + static_cast<uint32_t>(SI * 8), acc32 + SI * 4);
-              const float2 corr2 = make_float2(corr, corr);
-#pragma unroll
-              for (int j = 0; j < 4; ++j) acc32[SI * 4 + j] = f32x2_mul(acc32[SI * 4 + j], corr2);
-              static_for<0, AN>([&](auto n_tok) {
-                constexpr int n = n_tok.value;
-                float2 f_cur[4];
-                tmem_load_f32<8>(my_v_tmem, static_cast<uint32_t>((SI * NC + n) * 8), f_cur);
-                const float2 wn = make_float2(w_n[n], w_n[n]);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) acc32[SI * 4 + j] = f32x2_fma(wn, f_cur[j], acc32[SI * 4 + j]);
-              });
-            } else {
-              float2 cur[4];
+            constexpr int N_PAIRS = (SI < 3) ? 4 : 2;
+            constexpr int N_WORDS = N_PAIRS * 2;
+            constexpr uint32_t ACC_COL = static_cast<uint32_t>(SI * 8);
+
+            auto run_slice = [&](float2* dst) {
+              float2 f_cache[AN][N_PAIRS];
               if constexpr (!IS_FIRST) {
-                tmem_load_f32<8>(my_v_tmem, READ_ACC_OFF + static_cast<uint32_t>(SI * 8), cur);
+                tmem_load_f32<N_WORDS>(my_v_tmem, READ_ACC_OFF + ACC_COL, dst);
+              }
+#pragma unroll
+              for (int n = 0; n < AN; ++n) {
+                tmem_load_f32<N_WORDS>(my_v_tmem, static_cast<uint32_t>(SI * NC * 8 + n * N_WORDS), f_cache[n]);
+              }
+              tmem_load_wait();
+
+              if constexpr (IS_FIRST) {
+                const float2 w0 = make_float2(w_n[0], w_n[0]);
+#pragma unroll
+                for (int j = 0; j < N_PAIRS; ++j) dst[j] = f32x2_mul(w0, f_cache[0][j]);
+#pragma unroll
+                for (int n = 1; n < AN; ++n) {
+                  const float2 wn = make_float2(w_n[n], w_n[n]);
+#pragma unroll
+                  for (int j = 0; j < N_PAIRS; ++j) dst[j] = f32x2_fma(wn, f_cache[n][j], dst[j]);
+                }
+              } else {
                 const float2 corr2 = make_float2(corr, corr);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) cur[j] = f32x2_mul(cur[j], corr2);
-              }
-              static_for<0, AN>([&](auto n_tok) {
-                constexpr int n = n_tok.value;
-                float2 f_cur[4];
-                tmem_load_f32<8>(my_v_tmem, static_cast<uint32_t>((SI * NC + n) * 8), f_cur);
-                const float2 wn = make_float2(w_n[n], w_n[n]);
-                if constexpr (IS_FIRST && n == 0) {
+                for (int j = 0; j < N_PAIRS; ++j) dst[j] = f32x2_mul(dst[j], corr2);
 #pragma unroll
-                  for (int j = 0; j < 4; ++j) cur[j] = f32x2_mul(wn, f_cur[j]);
-                } else {
+                for (int n = 0; n < AN; ++n) {
+                  const float2 wn = make_float2(w_n[n], w_n[n]);
 #pragma unroll
-                  for (int j = 0; j < 4; ++j) cur[j] = f32x2_fma(wn, f_cur[j], cur[j]);
+                  for (int j = 0; j < N_PAIRS; ++j) dst[j] = f32x2_fma(wn, f_cache[n][j], dst[j]);
                 }
-              });
-              tmem_store_f32<8>(my_v_tmem, WRITE_ACC_OFF + static_cast<uint32_t>(SI * 8), cur);
+              }
+            };
+
+            if constexpr (IS_LAST) {
+              run_slice(acc32 + SI * 4);
+            } else {
+              float2 cur[N_PAIRS];
+              run_slice(cur);
+              tmem_store_f32<N_WORDS>(my_v_tmem, WRITE_ACC_OFF + ACC_COL, cur);
             }
           });
-
-          // Slice 3 Pass B (ACC_IN_TMEM)
-          {
-            if constexpr (IS_LAST) {
-              tmem_load_f32<4>(my_v_tmem, READ_ACC_OFF + 24u, acc32 + 12);
-              const float2 corr2 = make_float2(corr, corr);
-              acc32[12] = f32x2_mul(acc32[12], corr2);
-              acc32[13] = f32x2_mul(acc32[13], corr2);
-              static_for<0, AN>([&](auto n_tok) {
-                constexpr int n = n_tok.value;
-                float2 f_cur[2];
-                tmem_load_f32<4>(my_v_tmem, static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cur);
-                const float2 wn = make_float2(w_n[n], w_n[n]);
-                acc32[12] = f32x2_fma(wn, f_cur[0], acc32[12]);
-                acc32[13] = f32x2_fma(wn, f_cur[1], acc32[13]);
-              });
-              tmem_load_wait();
-            } else {
-              float2 cur[2];
-              if constexpr (!IS_FIRST) {
-                tmem_load_f32<4>(my_v_tmem, READ_ACC_OFF + 24u, cur);
-                const float2 corr2 = make_float2(corr, corr);
-                cur[0] = f32x2_mul(cur[0], corr2);
-                cur[1] = f32x2_mul(cur[1], corr2);
-              }
-              static_for<0, AN>([&](auto n_tok) {
-                constexpr int n = n_tok.value;
-                float2 f_cur[2];
-                tmem_load_f32<4>(my_v_tmem, static_cast<uint32_t>((3 * NC) * 8 + n * 4), f_cur);
-                const float2 wn = make_float2(w_n[n], w_n[n]);
-                if constexpr (IS_FIRST && n == 0) {
-                  cur[0] = f32x2_mul(wn, f_cur[0]);
-                  cur[1] = f32x2_mul(wn, f_cur[1]);
-                } else {
-                  cur[0] = f32x2_fma(wn, f_cur[0], cur[0]);
-                  cur[1] = f32x2_fma(wn, f_cur[1], cur[1]);
-                }
-              });
-              tmem_store_f32<4>(my_v_tmem, WRITE_ACC_OFF + 24u, cur);
-            }
-          }
         } else {
           constexpr bool STREAM_PASSB = (!STATIC_COMMON_PATH && NC >= 3);
           static_for<0, 3>([&](auto si_tok) {

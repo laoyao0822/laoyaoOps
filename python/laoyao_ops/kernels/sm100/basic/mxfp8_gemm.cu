@@ -1768,21 +1768,23 @@ __global__ __launch_bounds__(192, 1) void mxfp8_swapped_2cta_kernel(
   const uint32_t n_atom_raw = n_cl * 2u + rank;
   const uint32_t k_tiles = p.k_tiles;
 
-  pdl_wait();
-  if (wid == 0u) {
-    tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
-    tmem_relinquish_2cta();
-  } else if (wid == 1u && lane < kStages) {
+  if (wid == 1u && lane < kStages) {
     mbar_init(&full_mbar[lane], 2u);
     mbar_init(&empty_mbar[lane], 1u);
     if (lane == 0u) mbar_init(t_full_mbar, 1u);
-    fence_barrier_init();
   } else if (wid == 2u && elect_one()) {
     prefetch_tensormap(&tma_b);
     prefetch_tensormap(&tma_a0);
     if constexpr (kDual) prefetch_tensormap(&tma_a1);
     prefetch_tensormap(&tma_sfb);
     prefetch_tensormap(&tma_sfa);
+  }
+  fence_barrier_init();
+  cluster_sync();
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
+    tmem_relinquish_2cta();
   }
   cluster_sync();
 
@@ -2019,6 +2021,7 @@ __global__ __launch_bounds__(192, 1) void mxfp8_swapped_2cta_kernel(
   }
   cluster_sync();
   if (wid == 0u) tmem_dealloc_2cta<Cfg::kTmemCols>(*tmem_base_smem);
+  cluster_sync();
   if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tma_b; (void)tma_a0; (void)tma_a1; (void)tma_sfb; (void)tma_sfa; (void)p;
@@ -2079,21 +2082,23 @@ __global__ __launch_bounds__(224, 1) void mxfp8_2cta_64n_kernel(
   const uint32_t k_tiles = p.k_tiles;
   const bool need_shift = (n_tile & 1u) != 0u;
 
-  pdl_wait();
-  if (wid == 0u) {
-    tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
-    tmem_relinquish_2cta();
-  } else if (wid == 1u && lane < kStages) {
+  if (wid == 1u && lane < kStages) {
     mbar_init(&full_mbar[lane], need_shift ? 4u : 2u);
     mbar_init(&sfb_in_mbar[lane], 1u);
     mbar_init(&empty_mbar[lane], 1u);
     if (lane == 0u) mbar_init(t_full_mbar, 1u);
-    fence_barrier_init();
   } else if (wid == 2u && elect_one()) {
     prefetch_tensormap(&tma_a);
     prefetch_tensormap(&tma_b);
     prefetch_tensormap(&tma_sfa);
     prefetch_tensormap(&tma_sfb);
+  }
+  fence_barrier_init();
+  cluster_sync();
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
+    tmem_relinquish_2cta();
   }
   cluster_sync();
 
@@ -2232,6 +2237,7 @@ __global__ __launch_bounds__(224, 1) void mxfp8_2cta_64n_kernel(
   }
   cluster_sync();
   if (wid == 0u) tmem_dealloc_2cta<Cfg::kTmemCols>(*tmem_base_smem);
+  cluster_sync();
   if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tma_a; (void)tma_b; (void)tma_sfa; (void)tma_sfb; (void)p;
@@ -2294,20 +2300,22 @@ __global__ __launch_bounds__(192, 1) void mxfp8_1wave_2cta_kernel(
   const uint32_t m_cl = cl / p.n_tiles;
   const uint32_t k_tiles = p.k_tiles;
 
-  pdl_wait();
-  if (wid == 0u) {
-    tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
-    tmem_relinquish_2cta();
-  } else if (wid == 1u && lane < kStages) {
+  if (wid == 1u && lane < kStages) {
     mbar_init(&full_mbar[lane], 2u);
     mbar_init(&empty_mbar[lane], 1u);
     if (lane == 0u) mbar_init(t_full_mbar, 1u);
-    fence_barrier_init();
   } else if (wid == 2u && elect_one()) {
     prefetch_tensormap(&tma_a);
     prefetch_tensormap(&tma_b);
     prefetch_tensormap(&tma_sfa);
     prefetch_tensormap(&tma_sfb);
+  }
+  fence_barrier_init();
+  cluster_sync();
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
+    tmem_relinquish_2cta();
   }
   cluster_sync();
 
@@ -2418,6 +2426,7 @@ __global__ __launch_bounds__(192, 1) void mxfp8_1wave_2cta_kernel(
   }
   cluster_sync();
   if (wid == 0u) tmem_dealloc_2cta<Cfg::kTmemCols>(*tmem_base_smem);
+  cluster_sync();
   if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tma_a; (void)tma_b; (void)tma_sfa; (void)tma_sfb; (void)p;
@@ -2508,11 +2517,7 @@ void mxfp8_large_2cta_kernel(
   const uint32_t num_cl = gridDim.x >> 1;
   const uint32_t k_tiles = p.k_tiles;
 
-  pdl_wait();
-  if (wid == 0u) {
-    tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
-    tmem_relinquish_2cta();
-  } else if (wid == 1u && lane < kStages) {
+  if (wid == 1u && lane < kStages) {
     mbar_init(&full_mbar[lane], kShiftSf ? 4u : 2u);
     mbar_init(&sfb_in_mbar[lane], 1u);
     mbar_init(&empty_mbar[lane], 1u);
@@ -2526,10 +2531,6 @@ void mxfp8_large_2cta_kernel(
         mbar_init(&clc_empty_mbar[lane], (rank == 0u) ? (kWarpConsumers + 1u) : kWarpConsumers);
       }
     }
-    fence_barrier_init();
-    if constexpr (kUseClc) {
-      if (lane < 2u) mbar_expect_tx_local_cluster(&clc_full_mbar[lane], 16u);
-    }
   } else if (wid == 2u && elect_one()) {
     prefetch_tensormap(&tma_a);
     prefetch_tensormap(&tma_b);
@@ -2538,6 +2539,15 @@ void mxfp8_large_2cta_kernel(
     if constexpr (!kHasRes) {
       if (p.use_tma_store != 0u) prefetch_tensormap(&tma_d);
     }
+  }
+  fence_barrier_init();
+  cluster_sync();
+  pdl_wait();
+  if (wid == 0u) {
+    tmem_alloc_2cta<Cfg::kTmemCols>(tmem_base_smem);
+    tmem_relinquish_2cta();
+  } else if constexpr (kUseClc) {
+    if (wid == 1u && lane < 2u) mbar_expect_tx_local_cluster(&clc_full_mbar[lane], 16u);
   }
   cluster_sync();
 
@@ -2953,6 +2963,7 @@ void mxfp8_large_2cta_kernel(
   }
   cluster_sync();
   if (wid == 0u) tmem_dealloc_2cta<Cfg::kTmemCols>(*tmem_base_smem);
+  cluster_sync();
   if (tid == 0u) pdl_launch_dependents();
 #else
   (void)tma_a; (void)tma_b; (void)tma_sfa; (void)tma_sfb; (void)tma_d; (void)p;

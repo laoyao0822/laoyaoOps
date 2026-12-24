@@ -3,13 +3,17 @@
 Fast (<2s) CPU-only static analysis suite scanning ALL `.cu`, `.cuh`, and `.py` files under
 `python/laoyao_ops/kernels/sm100/` to permanently prevent:
 1. TMEM-vs-PDL circular hardware deadlocks (`tcgen05.alloc` before CTA-uniform `pdl_wait`).
-2. Premature dependent launches (`pdl_launch_dependents` before `tcgen05.dealloc`, or across
-   warps without an intervening CTA barrier).
+2. Premature dependent launches (`pdl_launch_dependents` before `tcgen05.dealloc`, across
+   warps without an intervening CTA barrier, or in 2-CTA kernels without a CTA-uniform
+   `cluster_sync()` between `tmem_dealloc_2cta` and `pdl_launch_dependents`).
 3. Inverted PDL ordering (`pdl_trigger_secondary` / `pdl_launch_dependents` before `pdl_wait`).
 4. 2-CTA (`cta_group::2`) cluster mbarrier scope regressions (`.cta` or `.relaxed.cluster` on
    remote `shared::cluster` arrives, or losing `.acquire.cluster` on cluster waits).
 5. CUDA Graph capture-unsafe runtime calls (`cudaMalloc`, `cudaFree`, `cudaStreamSynchronize`,
    `cudaDeviceSynchronize`, `cudaEventQuery`) and non-per-device `static bool ... smem_configured`.
+6. SM103 2-CTA `tcgen05.alloc.cta_group::2` hardware race: every 2-CTA TMEM kernel MUST execute
+   a cluster mbarrier init fence + CTA-uniform cluster barrier strictly BEFORE its first 2-CTA
+   TMEM allocation.
 """
 
 from __future__ import annotations
@@ -33,8 +37,14 @@ _CPP_COMMENT_OR_STR_RE = re.compile(
 _TMEM_ALLOC_CALL_RE = re.compile(
     r'\b(?:tcgen05\.alloc|tmem_alloc\w*|tmem_allocate|tcgen05_alloc\w*|TCGen05::alloc)\s*[<(]'
 )
+_TMEM_ALLOC_2CTA_RE = re.compile(
+    r'\b(?:tmem_alloc_2cta|tcgen05_alloc_2sm)\s*[<(]|\btcgen05\.alloc\.cta_group::2\b'
+)
 _TMEM_DEALLOC_CALL_RE = re.compile(
     r'\b(?:tcgen05\.dealloc|tmem_dealloc\w*|tmem_free|tcgen05_dealloc\w*|TCGen05::dealloc)\s*[<(]'
+)
+_TMEM_DEALLOC_2CTA_RE = re.compile(
+    r'\b(?:tmem_dealloc_2cta|tcgen05_dealloc_2sm)\s*[<(]|\btcgen05\.dealloc\.cta_group::2\b'
 )
 _PDL_WAIT_RE = re.compile(
     r'\b(?:pdl_wait\w*|griddepcontrol\.wait|griddepcontrol_wait)\b'
@@ -45,6 +55,13 @@ _PDL_TRIGGER_RE = re.compile(
 _CTA_BARRIER_RE = re.compile(
     r'\b(?:__syncthreads|cluster_sync|bar_sync\w*|sync_cluster\w*)\s*\('
 )
+_CLUSTER_BARRIER_RE = re.compile(
+    r'\b(?:cluster_sync|sync_cluster\w*)\s*\(|\bbarrier\.cluster\.wait\b'
+)
+_CLUSTER_MBAR_FENCE_RE = re.compile(
+    r'\b(?:fence_barrier_init|mbarrier_init_fence)\s*\(|\bfence\.mbarrier_init\.release\.cluster\b'
+)
+_ONE_CTA_ONLY_COND_RE = re.compile(r'\bkCtaGroup\s*==\s*1u?\b')
 _WARP_DIVERGENT_COND_RE = re.compile(
     r'\b(?:warp|warp_id|wid|tid|threadIdx|lane|lane_id|elect_one\w*|wg)\b'
 )
@@ -414,8 +431,12 @@ def _scan_scoped_events(
             line_matches: list[tuple[int, str, bool]] = []
             for m in _TMEM_ALLOC_CALL_RE.finditer(raw_line):
                 line_matches.append((m.start(), "alloc", False))
+            for m in _TMEM_ALLOC_2CTA_RE.finditer(raw_line):
+                line_matches.append((m.start(), "alloc_2cta", False))
             for m in _TMEM_DEALLOC_CALL_RE.finditer(raw_line):
                 line_matches.append((m.start(), "dealloc", False))
+            for m in _TMEM_DEALLOC_2CTA_RE.finditer(raw_line):
+                line_matches.append((m.start(), "dealloc_2cta", False))
             for m in _PDL_WAIT_RE.finditer(raw_line):
                 line_matches.append((m.start(), "pdl_wait", False))
             for m in _PDL_TRIGGER_RE.finditer(raw_line):
@@ -425,6 +446,10 @@ def _scan_scoped_events(
                     line_matches.append((m.start(), "pdl_trigger", extra_trigger_helpers[m.group(1)]))
             for m in _CTA_BARRIER_RE.finditer(raw_line):
                 line_matches.append((m.start(), "barrier", False))
+            for m in _CLUSTER_BARRIER_RE.finditer(raw_line):
+                line_matches.append((m.start(), "cluster_barrier", False))
+            for m in _CLUSTER_MBAR_FENCE_RE.finditer(raw_line):
+                line_matches.append((m.start(), "cluster_mbar_fence", False))
             for m in re.finditer(r'\breturn\b', raw_line):
                 line_matches.append((m.start(), "return", False))
 
@@ -516,6 +541,14 @@ def _collect_cute_kernel_events(fn_node: ast.FunctionDef) -> list[_PyKernelEvent
                 events.append(_PyKernelEvent("pdl_trigger", node.lineno, warp_guarded, tuple(if_tests)))
             elif callee.endswith("cute.arch.barrier") or callee.endswith(".arrive_and_wait"):
                 events.append(_PyKernelEvent("barrier", node.lineno, warp_guarded, tuple(if_tests)))
+            elif (
+                callee.endswith("pipeline_init_wait")
+                or callee.endswith("cluster_wait")
+                or callee.endswith("sync_cluster")
+            ):
+                events.append(_PyKernelEvent("cluster_barrier", node.lineno, warp_guarded, tuple(if_tests)))
+            elif callee.endswith("pipeline_init_arrive") or callee.endswith("mbarrier_init_fence"):
+                events.append(_PyKernelEvent("cluster_mbar_fence", node.lineno, warp_guarded, tuple(if_tests)))
         for child in ast.iter_child_nodes(node):
             _visit(child, if_tests)
 
@@ -523,6 +556,22 @@ def _collect_cute_kernel_events(fn_node: ast.FunctionDef) -> list[_PyKernelEvent
         _visit(stmt, [])
     events.sort(key=lambda e: e.line)
     return events
+
+
+def _is_cute_2cta_tmem_kernel(fn_node: ast.FunctionDef) -> bool:
+    """Return True if a `@cute.kernel` configures 2-CTA TMEM allocation (`is_two_cta=True`
+    or `tcgen05.alloc.cta_group::2`)."""
+    for node in ast.walk(fn_node):
+        if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == "is_two_cta" and not (
+                    isinstance(kw.value, ast.Constant) and kw.value.value is False
+                ):
+                    return True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if "tcgen05.alloc.cta_group::2" in node.value:
+                return True
+    return False
 
 
 @lru_cache(maxsize=1)
@@ -763,6 +812,65 @@ def test_pdl_launch_dependents_strictly_after_tmem_dealloc() -> None:
     )
 
 
+def test_2cta_tmem_dealloc_cluster_sync_before_pdl_launch() -> None:
+    """Every active 2-CTA `.cu`/`.cuh` kernel calling both 2-CTA TMEM dealloc
+    (`tmem_dealloc_2cta` / `tcgen05_dealloc_2sm` / `tcgen05.dealloc.cta_group::2`) and a PDL
+    trigger (`pdl_launch_dependents()` directly or via a `finish_*` helper) MUST execute a
+    CTA-uniform `cluster_sync()` strictly BETWEEN the 2-CTA TMEM dealloc and the PDL trigger so
+    CTA 0 cannot launch dependents before CTA 1 finishes `tcgen05.dealloc.cta_group::2`.
+    """
+    violations: list[str] = []
+    checked = 0
+
+    for entry_fn, body_fn, trigger_helpers, _is_pdl in _collect_tmem_cuda_units():
+        if "1-CTA only" in body_fn.body:
+            continue
+        events = _scan_scoped_events(body_fn.body, body_fn.body_start_line, trigger_helpers)
+        deallocs_2cta = [e for e in events if e.kind == "dealloc_2cta"]
+        triggers = [e for e in events if e.kind == "pdl_trigger"]
+        if not deallocs_2cta or not triggers:
+            continue
+        checked += 1
+
+        allocs_2cta = [e for e in events if e.kind == "alloc_2cta"]
+        first_alloc_off = allocs_2cta[0].offset if allocs_2cta else -1
+        for trig in triggers:
+            if first_alloc_off != -1 and trig.offset < first_alloc_off and _is_early_return_block(
+                trig, events
+            ):
+                continue
+
+            prior_deallocs = [d for d in deallocs_2cta if d.offset < trig.offset]
+            if not prior_deallocs:
+                violations.append(
+                    f"{body_fn.rel_path}:{entry_fn.name}: PDL trigger at L{trig.line} "
+                    f"appears BEFORE 2-CTA TMEM dealloc at L{deallocs_2cta[0].line}"
+                )
+                continue
+
+            last_dealloc = prior_deallocs[-1]
+            intervening_cluster_syncs = [
+                e
+                for e in events
+                if e.kind == "cluster_barrier"
+                and last_dealloc.offset < e.offset < trig.offset
+                and not any(_WARP_DIVERGENT_COND_RE.search(c) for c in e.enclosing_if_conds)
+            ]
+            if not intervening_cluster_syncs:
+                violations.append(
+                    f"{body_fn.rel_path}:{entry_fn.name}: missing CTA-uniform cluster_sync() "
+                    f"between 2-CTA TMEM dealloc at L{last_dealloc.line} and PDL trigger at L{trig.line}"
+                )
+
+    assert checked >= 12, (
+        f"Expected >= 12 active 2-CTA CUDA kernels with dealloc+PDL trigger scanned, got {checked}"
+    )
+    assert not violations, (
+        "2-CTA TMEM dealloc -> cluster_sync() -> pdl_launch_dependents violations:\n  "
+        + "\n  ".join(violations)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Invariant 3: No kernel calls pdl_trigger_secondary / pdl_launch_dependents before pdl_wait
 # ---------------------------------------------------------------------------
@@ -974,5 +1082,125 @@ def test_no_capture_unsafe_runtime_calls_or_non_per_device_smem_flags() -> None:
     assert file_count >= 50, f"Expected >= 50 files scanned under kernels/sm100/, got {file_count}"
     assert not violations, (
         "Capture-unsafe runtime call / non-per-device smem flag violations:\n  "
+        + "\n  ".join(violations)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Invariant 6: 2-CTA TMEM alloc strictly preceded by cluster mbarrier fence + cluster_sync
+# ---------------------------------------------------------------------------
+
+
+def test_2cta_tmem_alloc_preceded_by_cluster_sync() -> None:
+    """Every active 2-CTA TMEM kernel (`.cu`, `.cuh`, `.py`) MUST execute a cluster mbarrier init
+    fence (`fence_barrier_init()` / `mbarrier_init_fence` / `pipeline_init_arrive` /
+    `fence.mbarrier_init.release.cluster`) followed by a CTA-uniform cluster barrier
+    (`cluster_sync()` / `sync_cluster()` / `pipeline_init_wait` / `barrier.cluster.wait`)
+    strictly BEFORE its first 2-CTA TMEM allocation (`tmem_alloc_2cta` / `tcgen05_alloc_2sm` /
+    `tcgen05.alloc.cta_group::2` / `TmemAllocator(..., is_two_cta=True)`).
+
+    Permanently prevents the SM103 2-CTA `tcgen05.alloc.cta_group::2` hardware race when peer
+    CTAs in a 2-CTA cluster enter `tcgen05.alloc` unsynchronized.
+    """
+    violations: list[str] = []
+    checked = 0
+    seen_cuda: set[tuple[str, str]] = set()
+
+    def _check_cuda_2cta_fn(entry_name: str, body_fn: CudaFunc, trigger_helpers: dict[str, bool]) -> None:
+        nonlocal checked
+        if "1-CTA only" in body_fn.body:
+            return
+        key = (body_fn.rel_path, entry_name)
+        if key in seen_cuda:
+            return
+        events = _scan_scoped_events(body_fn.body, body_fn.body_start_line, trigger_helpers)
+        allocs_2cta = [e for e in events if e.kind == "alloc_2cta"]
+        if not allocs_2cta:
+            return
+        seen_cuda.add(key)
+        checked += 1
+
+        first_alloc = allocs_2cta[0]
+        uniform_cluster_bars = [
+            e
+            for e in events
+            if e.kind == "cluster_barrier"
+            and e.offset < first_alloc.offset
+            and not any(_WARP_DIVERGENT_COND_RE.search(c) for c in e.enclosing_if_conds)
+        ]
+        if not uniform_cluster_bars:
+            violations.append(
+                f"{body_fn.rel_path}:{entry_name}: 2-CTA TMEM alloc at L{first_alloc.line} "
+                f"is NOT preceded by a CTA-uniform cluster_sync()/sync_cluster()"
+            )
+            return
+
+        # Require a 2-CTA-path cluster mbarrier init fence strictly before a CTA-uniform
+        # cluster barrier preceding the first 2-CTA TMEM alloc.
+        valid_pairs = [
+            b
+            for b in uniform_cluster_bars
+            if any(
+                f.kind == "cluster_mbar_fence"
+                and f.offset < b.offset
+                and not any(_WARP_DIVERGENT_COND_RE.search(c) for c in f.enclosing_if_conds)
+                and not any(_ONE_CTA_ONLY_COND_RE.search(c) for c in f.enclosing_if_conds)
+                for f in events
+            )
+        ]
+        if not valid_pairs:
+            violations.append(
+                f"{body_fn.rel_path}:{entry_name}: CTA-uniform cluster_sync() at "
+                f"L{uniform_cluster_bars[0].line} before 2-CTA TMEM alloc at L{first_alloc.line} "
+                f"is NOT preceded by a CTA-uniform fence_barrier_init()/mbarrier_init_fence"
+            )
+
+    for entry_fn, body_fn, trigger_helpers, _is_pdl in _collect_tmem_cuda_units():
+        _check_cuda_2cta_fn(entry_fn.name, body_fn, trigger_helpers)
+
+    # Also catch any `__global__` using raw inline PTX `tcgen05.alloc.cta_group::2` directly.
+    for path in sorted(p for p in SM100_ROOT.rglob("*") if p.suffix in (".cu", ".cuh")):
+        for fn in _extract_cuda_functions(path):
+            if fn.qual == "global" and _TMEM_ALLOC_2CTA_RE.search(fn.body):
+                _check_cuda_2cta_fn(fn.name, fn, {})
+
+    for rel, qname, fn_node, _uses_pdl in _iter_cute_kernels():
+        if not _is_cute_2cta_tmem_kernel(fn_node):
+            continue
+        events = _collect_cute_kernel_events(fn_node)
+        allocs = [e for e in events if e.kind == "alloc"]
+        if not allocs:
+            continue
+        checked += 1
+
+        first_alloc = allocs[0]
+        uniform_cluster_bars = [
+            e for e in events if e.kind == "cluster_barrier" and e.line < first_alloc.line and not e.warp_guarded
+        ]
+        if not uniform_cluster_bars:
+            violations.append(
+                f"{rel}:{qname}: 2-CTA tmem.allocate at L{first_alloc.line} is NOT preceded by "
+                f"a CTA-uniform pipeline_init_wait / cluster_wait"
+            )
+            continue
+
+        valid_pairs = [
+            b
+            for b in uniform_cluster_bars
+            if any(
+                f.kind == "cluster_mbar_fence" and f.line < b.line and not f.warp_guarded
+                for f in events
+            )
+        ]
+        if not valid_pairs:
+            violations.append(
+                f"{rel}:{qname}: cluster barrier at L{uniform_cluster_bars[0].line} before 2-CTA "
+                f"tmem.allocate at L{first_alloc.line} is NOT preceded by pipeline_init_arrive / "
+                f"mbarrier_init_fence"
+            )
+
+    assert checked >= 15, f"Expected >= 15 active 2-CTA TMEM kernels scanned, got only {checked}"
+    assert not violations, (
+        "2-CTA TMEM alloc missing preceding fence_barrier_init + cluster_sync violations:\n  "
         + "\n  ".join(violations)
     )

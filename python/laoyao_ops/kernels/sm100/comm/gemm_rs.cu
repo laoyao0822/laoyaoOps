@@ -1560,10 +1560,14 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_direct_persist_ker
       mbar_init(&tmem_full_mbar[e], 1u);
       mbar_init(&tmem_empty_mbar[e], 128u * kCtaGroup);
     }
-    fence_barrier_init();
+    if constexpr (kCtaGroup == 1u) fence_barrier_init();
   } else if (wid == 2u && elect_one()) {
     prefetch_tensormap(&tma_a);
     prefetch_tensormap(&tma_b);
+  }
+  if constexpr (kCtaGroup == 2u) {
+    fence_barrier_init();
+    cluster_sync();
   }
   pdl_wait();
   if (wid == 0u) {
@@ -1748,6 +1752,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_direct_persist_ker
   if constexpr (kCtaGroup == 2u) {
     cluster_sync();
     if (wid == 0u) tmem_dealloc_2cta<kTmemCols>(*tmem_base_smem);
+    cluster_sync();
   } else {
     __syncthreads();
     if (wid == 0u) tmem_dealloc_1cta<kTmemCols>(*tmem_base_smem);
@@ -1929,10 +1934,14 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
       mbar_init(&tmem_full_mbar[e], 1u);
       mbar_init(&tmem_empty_mbar[e], 128u * kCtaGroup);
     }
-    fence_barrier_init();
+    if constexpr (kCtaGroup == 1u) fence_barrier_init();
   } else if (wid == 2u && elect_one()) {
     prefetch_tensormap(&tma_a);
     prefetch_tensormap(&tma_b);
+  }
+  if constexpr (kCtaGroup == 2u) {
+    fence_barrier_init();
+    cluster_sync();
   }
   pdl_wait();
   if (wid == 0u) {
@@ -2255,6 +2264,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void gemm_rs_mc_chunked_kernel(
   if constexpr (kCtaGroup == 2u) {
     cluster_sync();
     if (wid == 0u) tmem_dealloc_2cta<kTmemCols>(*tmem_base_smem);
+    cluster_sync();
   } else {
     __syncthreads();
     if (wid == 0u) tmem_dealloc_1cta<kTmemCols>(*tmem_base_smem);

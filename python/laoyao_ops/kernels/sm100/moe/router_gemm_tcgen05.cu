@@ -1301,8 +1301,9 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_w_kernel(
     } else if (lane == kStages) {
       mbar_init(mma_done_mbar, 1u);
     }
-    fence_barrier_init();
   }
+  fence_barrier_init();
+  cluster_sync();
   pdl_wait();
   if (wid == 0u) {
     tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
@@ -1406,10 +1407,9 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_w_kernel(
   }
 
   cluster_sync();
-  if (wid == 0u) {
-    tmem_dealloc_2cta<kTmemCols>(tmem_base);
-    if (lane == 0u) pdl_launch_dependents();
-  }
+  if (wid == 0u) tmem_dealloc_2cta<kTmemCols>(tmem_base);
+  cluster_sync();
+  if (tid == 0u) pdl_launch_dependents();
 }
 
 // ---------------------------------------------------------------------------
@@ -1490,8 +1490,9 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_256m_kernel(
     } else if (lane == kStages) {
       mbar_init(mma_done_mbar, 1u);
     }
-    fence_barrier_init();
   }
+  fence_barrier_init();
+  cluster_sync();
   pdl_wait();
   if (wid == 0u) {
     tmem_alloc_2cta<kTmemCols>(tmem_base_smem);
@@ -1556,10 +1557,9 @@ __global__ __launch_bounds__(192, 1) void router_bf16_2cta_256m_kernel(
   }
 
   cluster_sync();
-  if (wid == 0u) {
-    tmem_dealloc_2cta<kTmemCols>(tmem_base);
-    if (lane == 0u) pdl_launch_dependents();
-  }
+  if (wid == 0u) tmem_dealloc_2cta<kTmemCols>(tmem_base);
+  cluster_sync();
+  if (tid == 0u) pdl_launch_dependents();
 }
 
 // ---------------------------------------------------------------------------
