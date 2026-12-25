@@ -1171,11 +1171,16 @@ __device__ __forceinline__ void analyze_pass1_to_state(
 // BF16 PATH (2-Level Radix Histogram + O(1) Min==Max Fast Path)
 // ===========================================================================
 
+__device__ __forceinline__ void smem_red_add1(uint32_t* ptr) {
+  const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+  asm volatile("red.shared.add.u32 [%0], 1;" ::"r"(addr) : "memory");
+}
+
 __device__ __forceinline__ void build_coarse_hist_bf16_slice(
     const void* row_ptr,
     int32_t v_start,
     int32_t v_end,
-    uint32_t hist_16[256][kHistCopiesBf16],
+    uint32_t hist_16[257][kHistCopiesBf16],
     uint32_t coarse_out[256],
     uint32_t smem_warp_a[kNumWarps],
     uint32_t smem_warp_b[kNumWarps],
@@ -1201,11 +1206,10 @@ __device__ __forceinline__ void build_coarse_hist_bf16_slice(
 
   auto accum_bf16_raw = [&](uint16_t raw) {
     const uint32_t key = bf16_bits_to_ordered(raw);
-    if (key > kNegInfKey) {
-      if (key < local_min) local_min = key;
-      local_cnt++;
-      atomicAdd(&hist_16[key >> 8][copy_id], 1u);
-    }
+    const bool finite = (key > kNegInfKey);
+    local_min = finite ? ((key < local_min) ? key : local_min) : local_min;
+    local_cnt += finite ? 1u : 0u;
+    smem_red_add1(&hist_16[finite ? (key >> 8) : 256u][copy_id]);
   };
 
   if ((base_addr & 31u) == 0u && (v_end - v_start) >= 16) {
@@ -1240,12 +1244,11 @@ __device__ __forceinline__ void build_coarse_hist_bf16_slice(
   uint32_t local_max = (k_lo > k_hi) ? k_lo : k_hi;
   for (int32_t i = vec_end + tid; i < v_end; i += kBlockThreads) {
     const uint32_t key = bf16_bits_to_ordered(p[i]);
-    if (key > kNegInfKey) {
-      if (key > local_max) local_max = key;
-      if (key < local_min) local_min = key;
-      local_cnt++;
-      atomicAdd(&hist_16[key >> 8][copy_id], 1u);
-    }
+    const bool finite = (key > kNegInfKey);
+    local_max = finite ? ((key > local_max) ? key : local_max) : local_max;
+    local_min = finite ? ((key < local_min) ? key : local_min) : local_min;
+    local_cnt += finite ? 1u : 0u;
+    smem_red_add1(&hist_16[finite ? (key >> 8) : 256u][copy_id]);
   }
   __syncthreads();
 
@@ -2577,7 +2580,7 @@ __device__ __forceinline__ uint32_t resolve_fp32_exact_radix_fallback(
 
 struct SingleCtaSmemBf16 {
   union {
-    uint32_t hist_16[256][kHistCopiesBf16];  // 16 KiB
+    uint32_t hist_16[257][kHistCopiesBf16];  // 16 KiB + 64B sink row for branchless red.shared.add
     uint32_t fine_cnt[kFineSlotsBf16][256];  // 16 KiB
   };
   uint32_t coarse_cnt[256];                  // 1 KiB
@@ -2707,7 +2710,7 @@ topk_topp_mask_single_cta_kernel(MaskParams p) {
 // ===========================================================================
 
 struct SplitStage1SmemBf16 {
-  uint32_t hist_16[256][kHistCopiesBf16];  // 16 KiB
+  uint32_t hist_16[257][kHistCopiesBf16];  // 16 KiB + 64B sink row for branchless red.shared.add
   uint32_t coarse_cnt[256];                //  1 KiB
 };
 
