@@ -186,7 +186,7 @@ __device__ __forceinline__ uint4 ld_cs_u32x4(const uint4* ptr) {
 }
 #endif
 
-#if LAOYAO_LAMPORT_OP == 0 || !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 1000)
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 1000)
 __device__ __forceinline__ uint4 ld_volatile_u32x4(const uint4* ptr) {
   uint4 v;
   asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -245,6 +245,20 @@ __device__ __forceinline__ void ld_l2_u32x8(const uint4* ptr, uint4& a, uint4& b
 #endif
 }
 
+__device__ __forceinline__ uint4 ld_rlx_sys_l1na_u32x4(const uint4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  uint4 v;
+  asm volatile(
+      "ld.relaxed.sys.global.L1::no_allocate.v4.b32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "l"(ptr)
+      : "memory");
+  return v;
+#else
+  return ld_volatile_u32x4(ptr);
+#endif
+}
+
 #if LAOYAO_LAMPORT_OP == 1
 __device__ __forceinline__ void st_rlx_sys_p2p_u32x8(uint4* ptr, const uint4& a, const uint4& b) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
@@ -258,20 +272,6 @@ __device__ __forceinline__ void st_rlx_sys_p2p_u32x8(uint4* ptr, const uint4& a,
 #else
   st_relaxed_sys_u32x4(ptr, a);
   st_relaxed_sys_u32x4(ptr + 1, b);
-#endif
-}
-
-__device__ __forceinline__ uint4 ld_rlx_sys_l1na_u32x4(const uint4* ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-  uint4 v;
-  asm volatile(
-      "ld.relaxed.sys.global.L1::no_allocate.v4.b32 {%0, %1, %2, %3}, [%4];"
-      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-      : "l"(ptr)
-      : "memory");
-  return v;
-#else
-  return ld_volatile_u32x4(ptr);
 #endif
 }
 
@@ -328,35 +328,45 @@ __device__ __forceinline__ uint32_t atomic_add_acq_rel_gpu(uint32_t* ptr, uint32
   return old;
 }
 
+__device__ __forceinline__ void wait_ge_s32_sys_sleep(
+    const uint32_t* ptr, uint32_t target, uint32_t sleep_ns = 32u) {
+  if (static_cast<int32_t>(ld_acq_u32(ptr) - target) >= 0) return;
+  while (static_cast<int32_t>(ld_rlx_sys_u32(ptr) - target) < 0) {
+    nanosleep_ns(sleep_ns);
+  }
+  (void)ld_acq_u32(ptr);
+}
+
+#if LAOYAO_LAMPORT_OP == 0
+__device__ __forceinline__ void tma_mbar_init_pair(uint32_t m0, uint32_t m1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(m0) : "memory");
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(m1) : "memory");
+  asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#else
+  (void)m0;
+  (void)m1;
+#endif
+}
+#endif
+
 // Drain any in-flight async 2-slot NVSwitch ping-pong `gemm_reduce_scatter` before reusing
 // stages 0..1. Fast-path cost is zero when `mc_base == 0` or `kMcAsyncActiveOff == 0`.
 __device__ __forceinline__ void drain_mc_async_slots(const LamportParams& p) {
   if (p.mc_base == 0ull) return;
-  const uint64_t mc_flag_off = 3ull * p.stage_packs * 16ull + kLargeFlagBytes;
+  const uint64_t mc_flag_off = p.flag_base_bytes + kLargeFlagBytes;
   const uint32_t* const f = reinterpret_cast<const uint32_t*>(p.peer_ptrs[0] + mc_flag_off);
   if (ld_relaxed_gpu_u32(f + kMcAsyncActiveOff) == 0u) return;
   if (threadIdx.x == 0u) {
-    const uint32_t n0 = ld_relaxed_gpu_u32(f + kMcSlotNeed0Off);
-    if (static_cast<int32_t>(ld_acq_u32(f + kMcSlotDone0Off) - n0) < 0) {
-      while (static_cast<int32_t>(ld_rlx_sys_u32(f + kMcSlotDone0Off) - n0) < 0) {
-        nanosleep_ns(32u);
-      }
-      (void)ld_acq_u32(f + kMcSlotDone0Off);
-    }
-    const uint32_t n1 = ld_relaxed_gpu_u32(f + kMcSlotNeed1Off);
-    if (static_cast<int32_t>(ld_acq_u32(f + kMcSlotDone1Off) - n1) < 0) {
-      while (static_cast<int32_t>(ld_rlx_sys_u32(f + kMcSlotDone1Off) - n1) < 0) {
-        nanosleep_ns(32u);
-      }
-      (void)ld_acq_u32(f + kMcSlotDone1Off);
-    }
+    wait_ge_s32_sys_sleep(f + kMcSlotDone0Off, ld_relaxed_gpu_u32(f + kMcSlotNeed0Off));
+    wait_ge_s32_sys_sleep(f + kMcSlotDone1Off, ld_relaxed_gpu_u32(f + kMcSlotNeed1Off));
   }
   __syncthreads();
 }
 
 __device__ __forceinline__ void clear_mc_async_active(const LamportParams& p) {
   if (p.mc_base == 0ull) return;
-  const uint64_t mc_flag_off = 3ull * p.stage_packs * 16ull + kLargeFlagBytes;
+  const uint64_t mc_flag_off = p.flag_base_bytes + kLargeFlagBytes;
   uint32_t* const f = reinterpret_cast<uint32_t*>(p.peer_ptrs[0] + mc_flag_off);
   if (ld_relaxed_gpu_u32(f + kMcAsyncActiveOff) != 0u) {
     st_relaxed_gpu_u32(f + kMcAsyncActiveOff, 0u);
@@ -729,6 +739,7 @@ inline void validate_common_comm_args(
   base_params.out_ptr = static_cast<uint4*>(out.data_ptr());
   base_params.mc_base = mc_u64;
   base_params.epochs = static_cast<uint32_t*>(epochs.data_ptr());
+  base_params.flag_base_bytes = 3ull * static_cast<uint64_t>(stage_bytes);
   base_params.stage_packs = static_cast<uint64_t>(stage_bytes) / 16u;
   base_params.rank = static_cast<uint32_t>(rank);
 }
@@ -886,12 +897,6 @@ __device__ __forceinline__ void st_multimem_relaxed_sys_u32(uint32_t* ptr, uint3
 #endif
 }
 
-__device__ __forceinline__ uint32_t ld_volatile_u32(const uint32_t* ptr) {
-  uint32_t v;
-  asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-  return v;
-}
-
 __device__ __forceinline__ uint4 ld_l2_u32x4(const uint4* ptr) {
   uint4 v;
   asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -984,7 +989,7 @@ lamport_gather_indices_kernel(LamportParams p) {
         const uint32_t src = static_cast<uint32_t>(ring_peer<kWorldSize>(p.rank, s));
         if (pending & (1u << src)) {
           const uint32_t v =
-              ld_volatile_u32(cur_local_u32 + static_cast<uint64_t>(src) * rank_u32_stride + idx);
+              ld_rlx_sys_u32(cur_local_u32 + static_cast<uint64_t>(src) * rank_u32_stride + idx);
           if (v != kSentinelU32) {
             full_out[static_cast<uint64_t>(src) * p.rank_stride_packs + idx] =
                 static_cast<int32_t>(v);
@@ -1065,7 +1070,7 @@ lamport_all_gather_kernel(LamportParams p) {
       for (int s = 1; s < kWorldSize; ++s) {
         const uint32_t src = static_cast<uint32_t>(ring_peer<kWorldSize>(p.rank, s));
         if (pending & (1u << src)) {
-          const uint4 v = ld_volatile_u32x4(ctx.cur_local + static_cast<uint64_t>(src) * n + idx);
+          const uint4 v = ld_rlx_sys_l1na_u32x4(ctx.cur_local + static_cast<uint64_t>(src) * n + idx);
           if (!is_dirty_pack(v)) {
             if constexpr (kHasScatter) {
               const IdxT* const idx_map = static_cast<const IdxT*>(p.dst_idx_ptr);
@@ -1223,7 +1228,8 @@ __device__ __forceinline__ void tma_copy_pipe(
           "{ .reg .pred p; mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], %2; "
           "selp.u32 %0, 1, 0, p; }"
           : "=r"(done)
-          : "r"(cm), "r"(cph));
+          : "r"(cm), "r"(cph)
+          : "memory");
     }
     if (stg) ph1 ^= 1u;
     else ph0 ^= 1u;
@@ -1564,7 +1570,7 @@ lamport_all_gather_mc_kernel(LamportParams p) {
   constexpr uint32_t kHops = static_cast<uint32_t>(kWorldSize - 1);
   pdl_wait();
 
-  const uint64_t flag_off = 3ull * p.stage_packs * 16ull;
+  const uint64_t flag_off = p.flag_base_bytes;
   const uint64_t cta_cap_packs = compute_cta_cap_packs(p.stage_packs);
   const uint64_t cta_cap_bytes = cta_cap_packs * 16ull;
   const uint64_t cta_base_off = static_cast<uint64_t>(blockIdx.x) * cta_cap_bytes;
@@ -1648,10 +1654,7 @@ lamport_all_gather_mc_kernel(LamportParams p) {
         const uint32_t m1 = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar[1]));
         const uint32_t s0 = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
         const uint32_t s1 = static_cast<uint32_t>(__cvta_generic_to_shared(smem + kAgMcProdChunk));
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(m0));
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(m1));
-#endif
+        tma_mbar_init_pair(m0, m1);
         uint32_t ph0 = 0u, ph1 = 0u, stg = 0u;
         for (uint32_t k = 0u; k < total_steps; ++k) {
           const uint32_t w = k / kHops;
@@ -1668,9 +1671,7 @@ lamport_all_gather_mc_kernel(LamportParams p) {
             const uint32_t need_f =
                 select_u32_4(base_seq, slot) + ((k - kAgMcSlots) / kAgMcSlots) + 1u;
             const uint32_t* const ff = mc_fflag(self_base + flag_off, blockIdx.x, dst_rk, slot);
-            while (static_cast<int32_t>(ld_rlx_sys_u32(ff) - need_f) < 0) {
-            }
-            (void)ld_acq_u32(ff);
+            wait_ge_s32_sys_sleep(ff, need_f);
           }
           if (w_cnt > 0u) {
             char* const dst_p = reinterpret_cast<char*>(
@@ -1695,10 +1696,7 @@ lamport_all_gather_mc_kernel(LamportParams p) {
       const uint32_t s1 =
           static_cast<uint32_t>(__cvta_generic_to_shared(smem + sm_off + kAgMcConsChunk));
       if (lane == 0u) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(m0));
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(m1));
-#endif
+        tma_mbar_init_pair(m0, m1);
       }
       uint32_t ph0 = 0u, ph1 = 0u, stg = 0u;
 
@@ -1711,15 +1709,11 @@ lamport_all_gather_mc_kernel(LamportParams p) {
 
         if (sub == 0u && lane == 0u) {
           const uint32_t* const rf = mc_rflag(self_base + flag_off, blockIdx.x, slot);
-          while (static_cast<int32_t>(ld_rlx_sys_u32(rf) - seq) < 0) {
-          }
-          (void)ld_acq_u32(rf);
+          wait_ge_s32_sys_sleep(rf, seq);
           if constexpr (std::is_same_v<IdxT, int32_t>) {
             if (p.local_idx_ptr != nullptr && k < kHops) {
               const uint32_t* const irf = mc_idx_rflag(self_base + flag_off, blockIdx.x, src_rk);
-              while (static_cast<int32_t>(ld_rlx_sys_u32(irf) - ep_idx) < 0) {
-              }
-              (void)ld_acq_u32(irf);
+              wait_ge_s32_sys_sleep(irf, ep_idx);
             }
           }
         }
@@ -1861,7 +1855,7 @@ lamport_all_gather_ring_kernel(LamportParams p) {
   constexpr uint32_t kHops = static_cast<uint32_t>(kWorldSize - 1);
   pdl_wait();
 
-  const uint64_t flag_off = 3ull * p.stage_packs * 16ull;
+  const uint64_t flag_off = p.flag_base_bytes;
   // Strict per-CTA arena `[cta * cta_cap_bytes .. (cta + 1) * cta_cap_bytes)` matching RS Large:
   // data/slots occupy `[0 .. cta_avail_bytes)`, 10 ring flags occupy the final 1280 B of the CTA slice.
   const uint64_t cta_cap_packs = compute_cta_cap_packs(p.stage_packs);
@@ -2006,10 +2000,7 @@ lamport_all_gather_ring_kernel(LamportParams p) {
             __cvta_generic_to_shared(smem + (pwid * 2u) * kAgRingTmaChunk));
         const uint32_t s1 = static_cast<uint32_t>(
             __cvta_generic_to_shared(smem + (pwid * 2u + 1u) * kAgRingTmaChunk));
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(m0));
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(m1));
-#endif
+        tma_mbar_init_pair(m0, m1);
         uint32_t ph0 = 0u, ph1 = 0u, stg = 0u;
         uint32_t sep0 = 0u, sep1 = 0u;
         uint32_t rep0 = 0u, rep1 = 0u;
@@ -2035,16 +2026,14 @@ lamport_all_gather_ring_kernel(LamportParams p) {
             const uint32_t prev_use = dst_b ? sep1 : sep0;
             if (prev_use > 0u) {
               const uint32_t* const lf = ring_flag_ptr(self_base + cta_rflag_off, 4u + dst_slot);
-              while (static_cast<int32_t>(ld_acq_u32(lf) - prev_use) < 0) {
-              }
+              wait_ge_s32_sys_sleep(lf, prev_use);
             }
 
             const char* src_ptr = my_in;
             if (s >= 1u) {
               const uint32_t need_r = (src_b ? rep1 : rep0) + 1u;
               const uint32_t* const rf = ring_flag_ptr(self_base + cta_rflag_off, src_slot);
-              while (static_cast<int32_t>(ld_acq_u32(rf) - need_r) < 0) {
-              }
+              wait_ge_s32_sys_sleep(rf, need_r);
               src_ptr = reinterpret_cast<const char*>(self_base + cta_base_off) +
                         static_cast<uint64_t>(src_slot) * slot_stride_bytes;
             }
@@ -2122,8 +2111,7 @@ lamport_all_gather_ring_kernel(LamportParams p) {
             }
             if (ctid == 0u) {
               const uint32_t* const rf = ring_flag_ptr(self_base + cta_rflag_off, slot);
-              while (static_cast<int32_t>(ld_acq_u32(rf) - need) < 0) {
-              }
+              wait_ge_s32_sys_sleep(rf, need);
             }
             asm volatile("barrier.sync 2, 512;" ::: "memory");
 
@@ -3069,7 +3057,7 @@ template <int kWorldSize>
 __global__ void __launch_bounds__(kLargeThreads, 1)
 lamport_reduce_scatter_large_kernel(LamportParams p) {
   pdl_wait();
-  const uint64_t flag_off = 3ull * p.stage_packs * 16ull;
+  const uint64_t flag_off = p.flag_base_bytes;
   const uint64_t cta_cap_packs = compute_cta_cap_packs(p.stage_packs);
   const uint64_t cta_off = static_cast<uint64_t>(blockIdx.x) * cta_cap_packs;
   const uint64_t self_base = p.peer_ptrs[0];
@@ -3112,9 +3100,7 @@ lamport_reduce_scatter_large_kernel(LamportParams p) {
     const uint64_t peer_base = select_peer_ptr<kWorldSize>(p, threadIdx.x);
     st_release_sys_u32(large_flag_ptr(peer_base + flag_off, blockIdx.x, p.rank), ep);
     const int src = ring_peer<kWorldSize>(p.rank, static_cast<int>(threadIdx.x));
-    while (static_cast<int32_t>(
-               ld_acq_u32(large_flag_ptr(self_base + flag_off, blockIdx.x, src)) - ep) < 0) {
-    }
+    wait_ge_s32_sys_sleep(large_flag_ptr(self_base + flag_off, blockIdx.x, src), ep);
   }
   __syncthreads();
 

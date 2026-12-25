@@ -367,6 +367,14 @@ __device__ __forceinline__ void red_async_release_add(uint32_t* addr, uint32_t v
   asm volatile("red.async.release.gpu.global.add.u32 [%0], %1;" ::"l"(addr), "r"(value) : "memory");
 }
 
+__device__ __forceinline__ void nanosleep_ns(uint32_t ns) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("nanosleep.u32 %0;" ::"r"(ns));
+#else
+  (void)ns;
+#endif
+}
+
 __device__ __forceinline__ uint32_t load_acquire_u32(const uint32_t* addr) {
   uint32_t res;
   asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(res) : "l"(addr) : "memory");
@@ -1846,6 +1854,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) moe_kernel(
 
           const VInfo vi = p.vinfo[v];
           while (load_acquire_u32(p.counters + v) < num_fc1_tiles) {
+            nanosleep_ns(64u);
           }
 
           mbar_wait_parity(&smem.info_empty[iring.stage], iring.phase ^ 1u);
@@ -1900,6 +1909,7 @@ __global__ void __launch_bounds__(kNumThreads, 1) moe_kernel(
           const uint32_t rb = vi.row_base;
 
           while (load_acquire_u32(p.counters + v) < num_fc1_tiles) {
+            nanosleep_ns(64u);
           }
 
           mbar_wait_parity(&smem.info_empty[iring.stage], iring.phase ^ 1u);
