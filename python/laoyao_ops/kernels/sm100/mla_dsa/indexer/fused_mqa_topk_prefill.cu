@@ -147,6 +147,7 @@ struct alignas(16) WgMatch {
 
 struct alignas(128) WgSelBase {
   uint32_t hist[2048u];      // 8 KiB: 1024/2048-bin hist | 2x1024 SMEM samples | coalesced output staging
+  uint32_t hist_sink[32u];   // 128 B: bank-conflict-free sink for branchless red.shared.add.u32
   uint32_t tie_keys[128u];   // 512 B: bitonic tie-sort keys for eq <= 128
   uint32_t tie_buf[128u];    // 512 B: bitonic tie-sort rel indices for eq <= 128
   uint32_t warp_sum[4u];
@@ -465,6 +466,22 @@ __device__ __forceinline__ bool pass_tau_k(bool valid, float v, uint32_t k_idx, 
 template <typename T>
 __device__ __forceinline__ uint32_t to_shared(T* ptr) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+// Branchless SMEM histogram increment (`red.shared.add.u32` -> unconditional ATOMS.POPC.INC.32).
+// Redirects inactive lanes to per-lane `hist[2048 + lane]` (`hist_sink[32]`), eliminating all
+// divergent BSSY/BRA/BSYNC (and ptxas 13.2 NOP-before-BSYNC) in unrolled radix passes.
+__device__ __forceinline__ void smem_hist_add_pred(uint32_t* hist, uint32_t bin, bool pred) {
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t addr = to_shared(hist + (pred ? bin : (2048u + lane)));
+  asm volatile("red.shared.add.u32 [%0], 1;" ::"r"(addr) : "memory");
+}
+
+__device__ __forceinline__ void smem_hist_add_pred(
+    uint32_t* hist, uint32_t bin, bool pred, uint32_t val) {
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t addr = to_shared(hist + (pred ? bin : (2048u + lane)));
+  asm volatile("red.shared.add.u32 [%0], %1;" ::"r"(addr), "r"(val) : "memory");
 }
 
 __device__ __forceinline__ uint32_t get_lane_id() {
@@ -1315,12 +1332,10 @@ __device__ __forceinline__ uint32_t estimate_stratified_tau_128(
     if (T > L::kS) L::compute_lens(T, body_len, near_len);
 #pragma unroll
     for (uint32_t u = 0u; u < L::kS; ++u) {
-      if (u < S_tiles && ((vmask >> u) & 1u) != 0u) {
-        const uint32_t ok = r_ok[u];
-        if (ok >= lo_key) {
-          atomicAdd(&hist[(ok - lo_key) >> shift0], samp_tile_weight_pre<kShort>(u, T, body_len, near_len));
-        }
-      }
+      const uint32_t ok = r_ok[u];
+      const bool hit = (u < S_tiles) && (((vmask >> u) & 1u) != 0u) && (ok >= lo_key);
+      smem_hist_add_pred(
+          hist, (ok - lo_key) >> shift0, hit, samp_tile_weight_pre<kShort>(u, T, body_len, near_len));
     }
     bar_sync(bar_id, 128u);
     find_threshold_bin_128<1024u>(hist, s.warp_sum, w_target, s.match, tid_wg, bar_id);
@@ -1452,15 +1467,11 @@ __device__ __forceinline__ uint32_t estimate_stratified_tau_128(
     if (T > L::kS) L::compute_lens(T, body_len, near_len);
 #pragma unroll
     for (uint32_t u = 0u; u < L::kS; ++u) {
-      if (u < S_tiles && ((vmask >> u) & 1u) != 0u) {
-        const uint32_t ok = r_ok[u];
-        if (ok >= lo_key) {
-          const uint32_t d = ok - lo_key;
-          if ((d >> shift0) == sb0) {
-            atomicAdd(&hist[(d - (sb0 << shift0)) >> shift1], samp_tile_weight_pre<kShort>(u, T, body_len, near_len));
-          }
-        }
-      }
+      const uint32_t ok = r_ok[u];
+      const uint32_t d = ok - lo_key;
+      const bool hit = (u < S_tiles) && (((vmask >> u) & 1u) != 0u) && (ok >= lo_key) && ((d >> shift0) == sb0);
+      smem_hist_add_pred(
+          hist, (d - (sb0 << shift0)) >> shift1, hit, samp_tile_weight_pre<kShort>(u, T, body_len, near_len));
     }
     bar_sync(bar_id, 128u);
     find_threshold_bin_128<1024u>(hist, s.warp_sum, s_rem, s.match, tid_wg, bar_id);
@@ -1620,7 +1631,7 @@ __device__ __forceinline__ uint32_t find_max_rel_pivot_128_impl(
   const uint32_t shift0 = (bits > 11u) ? (bits - 11u) : 0u;
 
   for_each([&](uint32_t ok, uint32_t rel) {
-    if (match_all || ok == pivot) atomicAdd(&hist[(r_max - rel) >> shift0], 1u);
+    smem_hist_add_pred(hist, (r_max - rel) >> shift0, match_all || ok == pivot);
   });
   bar_sync(bar_id, 128u);
   find_threshold_bin_128<2048u>(hist, s.warp_sum, need_ties, s.match, tid_wg, bar_id);
@@ -1633,10 +1644,8 @@ __device__ __forceinline__ uint32_t find_max_rel_pivot_128_impl(
     zero_hist_128<2048u>(hist, tid_wg);
     bar_sync(bar_id, 128u);
     for_each([&](uint32_t ok, uint32_t rel) {
-      if (match_all || ok == pivot) {
-        const uint32_t d = r_max - rel;
-        if ((d >> shift0) == ib0) atomicAdd(&hist[(d - (ib0 << shift0)) >> shift1], 1u);
-      }
+      const uint32_t d = r_max - rel;
+      smem_hist_add_pred(hist, (d - (ib0 << shift0)) >> shift1, (match_all || ok == pivot) && ((d >> shift0) == ib0));
     });
     bar_sync(bar_id, 128u);
     find_threshold_bin_128<2048u>(hist, s.warp_sum, irem, s.match, tid_wg, bar_id);
@@ -1649,10 +1658,8 @@ __device__ __forceinline__ uint32_t find_max_rel_pivot_128_impl(
       bar_sync(bar_id, 128u);
       const uint32_t p22 = (ib0 << 11) | ib1;
       for_each([&](uint32_t ok, uint32_t rel) {
-        if (match_all || ok == pivot) {
-          const uint32_t d = r_max - rel;
-          if ((d >> shift1) == p22) atomicAdd(&hist[d - (p22 << shift1)], 1u);
-        }
+        const uint32_t d = r_max - rel;
+        smem_hist_add_pred(hist, d - (p22 << shift1), (match_all || ok == pivot) && ((d >> shift1) == p22));
       });
       bar_sync(bar_id, 128u);
       find_threshold_bin_128<1024u>(hist, s.warp_sum, irem, s.match, tid_wg, bar_id);
@@ -1728,10 +1735,8 @@ __device__ __forceinline__ void refine_radix_pivot_128(
   zero_hist_128<2048u>(hist, tid_wg);
   bar_sync(bar_id, 128u);
   for_each_key([&](uint32_t ok) {
-    if (ok >= lo_key) {
-      const uint32_t d = ok - lo_key;
-      if ((d >> shift0) == b0) atomicAdd(&hist[(d - (b0 << shift0)) >> shift1], 1u);
-    }
+    const uint32_t d = ok - lo_key;
+    smem_hist_add_pred(hist, (d - (b0 << shift0)) >> shift1, (ok >= lo_key) && ((d >> shift0) == b0));
   });
   bar_sync(bar_id, 128u);
   find_threshold_bin_128<2048u>(hist, s.warp_sum, rem, s.match, tid_wg, bar_id);
@@ -1747,10 +1752,8 @@ __device__ __forceinline__ void refine_radix_pivot_128(
     bar_sync(bar_id, 128u);
     const uint32_t p22 = (b0 << 11) | b1;
     for_each_key([&](uint32_t ok) {
-      if (ok >= lo_key) {
-        const uint32_t d = ok - lo_key;
-        if ((d >> shift1) == p22) atomicAdd(&hist[d - (p22 << shift1)], 1u);
-      }
+      const uint32_t d = ok - lo_key;
+      smem_hist_add_pred(hist, d - (p22 << shift1), (ok >= lo_key) && ((d >> shift1) == p22));
     });
     bar_sync(bar_id, 128u);
     find_threshold_bin_128<1024u>(hist, s.warp_sum, rem, s.match, tid_wg, bar_id);
@@ -1820,7 +1823,7 @@ __device__ __noinline__ TauResult compact_slab_128(
         for (uint32_t j = lane; j < my_cnt; j += 32u) fn(f32_bits_to_ordered(ld_global_u2(w_cand + j).x));
       };
       for_each_ok([&](uint32_t ok) {
-        if (ok >= lo_key) atomicAdd(&hist[(ok - lo_key) >> shift0], 1u);
+        smem_hist_add_pred(hist, (ok - lo_key) >> shift0, ok >= lo_key);
       });
       bar_sync(bar_id, 128u);
       find_threshold_bin_128<2048u>(hist, s.warp_sum, top_k, s.match, tid_wg, bar_id);
@@ -2083,7 +2086,7 @@ __device__ __noinline__ void select_cand_128(
           }
         };
         for_each_rk([&](uint32_t ok) {
-          if (ok >= lo_key) atomicAdd(&hist[(ok - lo_key) >> shift0], 1u);
+          smem_hist_add_pred(hist, (ok - lo_key) >> shift0, ok >= lo_key);
         });
         bar_sync(bar_id, 128u);
         find_threshold_bin_128<2048u>(hist, s.warp_sum, top_k, s.match, tid_wg, bar_id);
@@ -2233,7 +2236,7 @@ __device__ __noinline__ void select_cand_128(
         for (uint32_t j = lane; j < my_cnt; j += 32u) fn(w_cand[j].x);
       };
       for_each_ok([&](uint32_t ok) {
-        if (ok >= lo_key) atomicAdd(&hist[(ok - lo_key) >> shift0], 1u);
+        smem_hist_add_pred(hist, (ok - lo_key) >> shift0, ok >= lo_key);
       });
       bar_sync(bar_id, 128u);
       find_threshold_bin_128<2048u>(hist, s.warp_sum, top_k, s.match, tid_wg, bar_id);
@@ -2443,7 +2446,7 @@ __device__ __noinline__ uint32_t exact_recover_4pass_128(
   for (uint32_t t = 0u; t < num_k_tiles; ++t) {
     const uint32_t k_idx = block_ks + t * kKTile + tid_wg;
     const float sc = load_score(k_idx);
-    if ((k_idx - my_lo) < my_len) atomicAdd(&hist[f32_to_ordered(sc) >> 21], 1u);
+    smem_hist_add_pred(hist, f32_to_ordered(sc) >> 21, (k_idx - my_lo) < my_len);
   }
   bar_sync(bar_id, 128u);
   find_threshold_bin_128<2048u>(hist, s.warp_sum, top_k, s.match, tid_wg, bar_id);
@@ -2456,10 +2459,8 @@ __device__ __noinline__ uint32_t exact_recover_4pass_128(
   for (uint32_t t = 0u; t < num_k_tiles; ++t) {
     const uint32_t k_idx = block_ks + t * kKTile + tid_wg;
     const float sc = load_score(k_idx);
-    if ((k_idx - my_lo) < my_len) {
-      const uint32_t uk = f32_to_ordered(sc);
-      if ((uk >> 21) == b0) atomicAdd(&hist[(uk >> 10) & 0x7FFu], 1u);
-    }
+    const uint32_t uk = f32_to_ordered(sc);
+    smem_hist_add_pred(hist, (uk >> 10) & 0x7FFu, ((k_idx - my_lo) < my_len) && ((uk >> 21) == b0));
   }
   bar_sync(bar_id, 128u);
   find_threshold_bin_128<2048u>(hist, s.warp_sum, rem, s.match, tid_wg, bar_id);
@@ -2473,10 +2474,8 @@ __device__ __noinline__ uint32_t exact_recover_4pass_128(
   for (uint32_t t = 0u; t < num_k_tiles; ++t) {
     const uint32_t k_idx = block_ks + t * kKTile + tid_wg;
     const float sc = load_score(k_idx);
-    if ((k_idx - my_lo) < my_len) {
-      const uint32_t uk = f32_to_ordered(sc);
-      if ((uk >> 10) == p22) atomicAdd(&hist[uk & 0x3FFu], 1u);
-    }
+    const uint32_t uk = f32_to_ordered(sc);
+    smem_hist_add_pred(hist, uk & 0x3FFu, ((k_idx - my_lo) < my_len) && ((uk >> 10) == p22));
   }
   bar_sync(bar_id, 128u);
   find_threshold_bin_128<1024u>(hist, s.warp_sum, rem, s.match, tid_wg, bar_id);
@@ -3972,6 +3971,7 @@ __global__ void __launch_bounds__(512u, 1) fused_mqa_topk_unified_kernel(
 
 struct alignas(128) MergeSmem {
   uint32_t hist[2048u];       // 8 KiB: 1024/2048-bin hist | coalesced output staging `sh_out[2048]`
+  uint32_t hist_sink[32u];    // 128 B: bank-conflict-free sink for branchless red.shared.add.u32
   uint32_t tie_keys[128u];    // 512 B
   uint32_t tie_buf[128u];     // 512 B
   uint32_t warp_sum[16u];
@@ -4080,7 +4080,7 @@ __device__ __forceinline__ void emit_inv_rel_ties_512(
   __syncthreads();
 #pragma unroll
   for (uint32_t c = 0u; c < kRegChunks; ++c) {
-    if (is_cand(c)) atomicAdd(&hist[(~ri[c]) >> 21], 1u);
+    smem_hist_add_pred(hist, (~ri[c]) >> 21, is_cand(c));
   }
   __syncthreads();
   find_threshold_bin_512<2048u>(hist, s.warp_sum, need_ties, s.match, tid);
@@ -4092,10 +4092,8 @@ __device__ __forceinline__ void emit_inv_rel_ties_512(
     __syncthreads();
 #pragma unroll
     for (uint32_t c = 0u; c < kRegChunks; ++c) {
-      if (is_cand(c)) {
-        const uint32_t ik = ~ri[c];
-        if ((ik >> 21) == ib0) atomicAdd(&hist[(ik >> 10) & 0x7FFu], 1u);
-      }
+      const uint32_t ik = ~ri[c];
+      smem_hist_add_pred(hist, (ik >> 10) & 0x7FFu, is_cand(c) && ((ik >> 21) == ib0));
     }
     __syncthreads();
     find_threshold_bin_512<2048u>(hist, s.warp_sum, irem, s.match, tid);
@@ -4108,10 +4106,8 @@ __device__ __forceinline__ void emit_inv_rel_ties_512(
       const uint32_t ip22 = (ib0 << 11) | ib1;
 #pragma unroll
       for (uint32_t c = 0u; c < kRegChunks; ++c) {
-        if (is_cand(c)) {
-          const uint32_t ik = ~ri[c];
-          if ((ik >> 10) == ip22) atomicAdd(&hist[ik & 0x3FFu], 1u);
-        }
+        const uint32_t ik = ~ri[c];
+        smem_hist_add_pred(hist, ik & 0x3FFu, is_cand(c) && ((ik >> 10) == ip22));
       }
       __syncthreads();
       find_threshold_bin_512<1024u>(hist, s.warp_sum, irem, s.match, tid);
@@ -4244,9 +4240,8 @@ __global__ void __launch_bounds__(512u, 1) merge_splits_topk_kernel(
 
 #pragma unroll
     for (uint32_t c = 0u; c < kRegChunks; ++c) {
-      if ((((vmask >> c) & 1u) != 0u) && rk[c] >= lo_key) {
-        atomicAdd(&hist[(rk[c] - lo_key) >> shift0], 1u);
-      }
+      const bool hit = (((vmask >> c) & 1u) != 0u) && (rk[c] >= lo_key);
+      smem_hist_add_pred(hist, (rk[c] - lo_key) >> shift0, hit);
     }
     __syncthreads();
     find_threshold_bin_512<2048u>(hist, s.warp_sum, top_k, s.match, tid);
@@ -4316,10 +4311,9 @@ __global__ void __launch_bounds__(512u, 1) merge_splits_topk_kernel(
       __syncthreads();
 #pragma unroll
       for (uint32_t c = 0u; c < kRegChunks; ++c) {
-        if ((((vmask >> c) & 1u) != 0u) && rk[c] >= lo_key) {
-          const uint32_t d = rk[c] - lo_key;
-          if ((d >> shift0) == b0) atomicAdd(&hist[(d - (b0 << shift0)) >> shift1], 1u);
-        }
+        const uint32_t d = rk[c] - lo_key;
+        const bool hit = (((vmask >> c) & 1u) != 0u) && (rk[c] >= lo_key) && ((d >> shift0) == b0);
+        smem_hist_add_pred(hist, (d - (b0 << shift0)) >> shift1, hit);
       }
       __syncthreads();
       find_threshold_bin_512<2048u>(hist, s.warp_sum, rem, s.match, tid);
@@ -4336,10 +4330,9 @@ __global__ void __launch_bounds__(512u, 1) merge_splits_topk_kernel(
         const uint32_t p22 = (b0 << 11) | b1;
 #pragma unroll
         for (uint32_t c = 0u; c < kRegChunks; ++c) {
-          if ((((vmask >> c) & 1u) != 0u) && rk[c] >= lo_key) {
-            const uint32_t d = rk[c] - lo_key;
-            if ((d >> shift1) == p22) atomicAdd(&hist[d - (p22 << shift1)], 1u);
-          }
+          const uint32_t d = rk[c] - lo_key;
+          const bool hit = (((vmask >> c) & 1u) != 0u) && (rk[c] >= lo_key) && ((d >> shift1) == p22);
+          smem_hist_add_pred(hist, d - (p22 << shift1), hit);
         }
         __syncthreads();
         find_threshold_bin_512<1024u>(hist, s.warp_sum, rem, s.match, tid);

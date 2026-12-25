@@ -1269,9 +1269,20 @@ __global__ void __launch_bounds__(192, 1) dsa_mqa_prefill_general_kernel(
             TCGen05::wait_ld();
             const uint32_t lim = (h_cnt - c < 32u) ? (h_cnt - c) : 32u;
             const float* w_base = p.weights + int64_t(row) * int64_t(p.H) + int64_t(h0 + c);
-            for (uint32_t j = 0u; j < lim; ++j) {
-              const float relu_s = (s_vals[j] > 0.0f) ? s_vals[j] : 0.0f;
-              row_logit = fmaf(relu_s, __ldg(w_base + j), row_logit);
+            if (lim == 32u) {
+#pragma unroll
+              for (uint32_t j = 0u; j < 32u; ++j) {
+                const float relu_s = (s_vals[j] > 0.0f) ? s_vals[j] : 0.0f;
+                row_logit = fmaf(relu_s, __ldg(w_base + j), row_logit);
+              }
+            } else {
+#pragma unroll
+              for (uint32_t j = 0u; j < 32u; ++j) {
+                if (j < lim) {
+                  const float relu_s = (s_vals[j] > 0.0f) ? s_vals[j] : 0.0f;
+                  row_logit = fmaf(relu_s, __ldg(w_base + j), row_logit);
+                }
+              }
             }
           }
           TCGen05::fence_before_thread_sync();
