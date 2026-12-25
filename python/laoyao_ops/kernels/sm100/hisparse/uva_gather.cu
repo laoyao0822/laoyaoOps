@@ -356,10 +356,17 @@ void RunHisparseGatherCompact(
 
   cudaStream_t stream = static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, dev_id));
 
+  // Give each row its own blockIdx.x (up to a prime cap) so empty rows (mc == 0) exit
+  // immediately without even/odd or stride-q CTA aliasing when misses concentrate on
+  // first_row = q * r (e.g. q = 6 for K=5 MTP). Keep grid_y high enough to saturate
+  // PCIe Gen5 in-flight UVA reads across bs=1..48 (T=6..288).
+  constexpr int32_t kMaxGridX = 1021;
   const int32_t T = static_cast<int32_t>(T64);
-  constexpr int32_t kTargetBlocks = 64;
-  const int32_t grid_x = std::min(T, kTargetBlocks);
-  const int32_t grid_y = std::min(8, std::max(1, kTargetBlocks / std::max(1, T)));
+  const int32_t K = static_cast<int32_t>(K64);
+  const int32_t grid_x = std::min(T, kMaxGridX);
+  const int32_t target_y = (T <= 64) ? 8 : 4;
+  const int64_t max_chunks = (K64 + kCompactWarps - 1) / kCompactWarps;
+  const int32_t grid_y = static_cast<int32_t>(std::min<int64_t>(target_y, max_chunks));
   const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y), 1u);
 
   const uint32_t bs = static_cast<uint32_t>(block_size);
@@ -380,7 +387,7 @@ void RunHisparseGatherCompact(
   p.mh_stride0 = miss_host_rows.stride(0);
   p.mg_stride0 = miss_gpu_rows.stride(0);
   p.T = T;
-  p.K = static_cast<int32_t>(K64);
+  p.K = K;
   p.block_size = block_size;
   p.block_shift = is_pow2 ? static_cast<int32_t>(__builtin_ctz(bs)) : 0;
   p.block_mask = is_pow2 ? static_cast<int32_t>(bs - 1u) : 0;

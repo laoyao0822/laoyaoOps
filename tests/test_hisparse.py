@@ -523,7 +523,7 @@ def test_resolve_residency_fail_fast():
     [
         (1, 64, 0),
         (8, 16, 256),   # custom packed block stride
-        (65, 64, 512),  # > 64 rows grid wraparound + custom stride
+        (65, 64, 512),  # > 64 rows (grid_y=4) + custom stride
         (17, 12, 64),   # non-pow2 block_size + custom stride
     ],
 )
@@ -577,6 +577,72 @@ def test_gather_compact_uva(
     )
     torch.cuda.synchronize()
     # Check full backing slab including sentinel padding bytes!
+    torch.testing.assert_close(backing_got, backing_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("bs", "q_per_req", "top_k", "extra_stride_bytes"),
+    [
+        (16, 6, 192, 0),    # T=96 (>64), MTP first_row=6*r, grid_y=4 col wraparound
+        (175, 6, 80, 256),  # T=1050 (>1021 prime grid_x cap), MTP first_row=6*r + wraparound
+    ],
+)
+def test_gather_compact_mtp_concentrated_rows(
+    bs: int, q_per_req: int, top_k: int, extra_stride_bytes: int
+):
+    """Verify gather_compact when misses concentrate on even first_row = q * r (T >= 72 and > 1021)."""
+    row_bytes, block_size = 576, 64
+    num_rows = bs * q_per_req
+    counts = torch.zeros((num_rows,), dtype=torch.int32)
+    src = torch.full((num_rows, top_k), -1, dtype=torch.int32)
+    dst = torch.full((num_rows, top_k), -1, dtype=torch.int32)
+
+    next_slot = 0
+    for r in range(bs):
+        first_row = r * q_per_req
+        mc_first = top_k - (r % 17)
+        counts[first_row] = mc_first
+        slots = torch.arange(next_slot, next_slot + mc_first, dtype=torch.int32)
+        dst[first_row, :mc_first] = slots
+        src[first_row, :mc_first] = slots.flip(0)
+        next_slot += mc_first
+        if r % 4 == 0 and q_per_req > 1:
+            sec_row = first_row + 1
+            mc_sec = 7
+            counts[sec_row] = mc_sec
+            sec_slots = torch.arange(next_slot, next_slot + mc_sec, dtype=torch.int32)
+            dst[sec_row, :mc_sec] = sec_slots
+            src[sec_row, :mc_sec] = sec_slots
+            next_slot += mc_sec
+
+    host = (
+        torch.arange(next_slot * row_bytes, dtype=torch.int64)
+        .remainder_(251)
+        .to(torch.uint8)
+        .view(next_slot, row_bytes)
+        .pin_memory()
+    )
+    gpu_num_blocks = math.ceil(next_slot / block_size)
+    stride_bytes = block_size * row_bytes + extra_stride_bytes
+    backing_got = torch.full((gpu_num_blocks, stride_bytes), 0x5A, dtype=torch.uint8, device=_DEV)
+    backing_ref = backing_got.clone()
+    gpu_got = backing_got.as_strided((gpu_num_blocks, block_size, row_bytes), (stride_bytes, row_bytes, 1))
+    gpu_ref = backing_ref.as_strided((gpu_num_blocks, block_size, row_bytes), (stride_bytes, row_bytes, 1))
+
+    src_gpu = src.to(_DEV)
+    dst_gpu = dst.to(_DEV)
+    counts_gpu = counts.to(_DEV)
+    hisparse_gather_compact(
+        host, gpu_got, src_gpu, dst_gpu, counts_gpu,
+        block_size=block_size,
+        gpu_block_stride_bytes=stride_bytes if extra_stride_bytes > 0 else None,
+    )
+    hisparse_gather_compact_ref(
+        host, gpu_ref, src_gpu, dst_gpu, counts_gpu,
+        block_size=block_size,
+        gpu_block_stride_bytes=stride_bytes if extra_stride_bytes > 0 else None,
+    )
+    torch.cuda.synchronize()
     torch.testing.assert_close(backing_got, backing_ref, rtol=0, atol=0)
 
 
