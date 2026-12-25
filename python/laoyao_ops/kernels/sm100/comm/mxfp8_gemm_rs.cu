@@ -583,10 +583,17 @@ __device__ __forceinline__ uint4 ld_cg_u32x4(const uint4* ptr) {
 
 __device__ __forceinline__ uint4 ld_vol_u32x4(const uint4* ptr) {
   uint4 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  asm volatile("ld.relaxed.sys.global.L1::no_allocate.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr)
+               : "memory");
+#else
   asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                : "l"(ptr)
                : "memory");
+#endif
   return v;
 }
 
@@ -859,6 +866,7 @@ __device__ __forceinline__ DirectStageCtx enter_direct_stage(const Mxfp8GemmRsPa
         st_release_gpu_u32(&p.local_ws[kWsDirectClearGen], target_gen);
       } else {
         while (ld_acq_gpu_u32(&p.local_ws[kWsDirectClearGen]) != target_gen) {
+          nanosleep_ns(32u);
         }
       }
     }
@@ -2395,6 +2403,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void mxfp8_gemm_rs_direct_chunk
             st_release_gpu_u32(&p.local_ws[kWsChunkBarGen], target_gen);
           } else {
             while (ld_acq_gpu_u32(&p.local_ws[kWsChunkBarGen]) != target_gen) {
+              nanosleep_ns(32u);
             }
           }
         }

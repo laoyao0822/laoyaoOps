@@ -457,10 +457,18 @@ __device__ __forceinline__ void multimem_red_add1_rel_sys(uint32_t* mc_ptr) {
 }
 
 __device__ __forceinline__ void ld_vol_256b(const void* ptr, uint4& lo, uint4& hi) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  asm volatile(
+      "ld.relaxed.sys.global.L1::no_allocate.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+      : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+        "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+      : "l"(ptr) : "memory");
+#else
   asm volatile("ld.volatile.global.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
                : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
                  "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
                : "l"(ptr) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void st_256b(void* dst, const uint4& lo, const uint4& hi) {
@@ -508,10 +516,17 @@ __device__ __forceinline__ uint4 ld_cg_u32x4(const uint4* ptr) {
 
 __device__ __forceinline__ uint4 ld_vol_u32x4(const uint4* ptr) {
   uint4 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  asm volatile("ld.relaxed.sys.global.L1::no_allocate.v4.b32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr)
+               : "memory");
+#else
   asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                : "l"(ptr)
                : "memory");
+#endif
   return v;
 }
 
@@ -797,6 +812,7 @@ __device__ __forceinline__ DirectStageCtx enter_direct_stage(const GemmRsParams&
         st_release_gpu_u32(&p.local_ws[kWsDirectClearGen], target_gen);
       } else {
         while (ld_acq_gpu_u32(&p.local_ws[kWsDirectClearGen]) != target_gen) {
+          nanosleep_ns(32u);
         }
       }
     }
